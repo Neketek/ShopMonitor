@@ -71,6 +71,8 @@ class UpdateResult:
     new_commit: str
     commits_behind: int = 0
     backup_path: Path | None = None
+    remote_commit: str = ""
+    update_available: bool = False
 
 
 def _subprocess_kwargs(env: dict[str, str] | None = None) -> dict:
@@ -246,6 +248,19 @@ def is_placeholder_url(url: str) -> bool:
     return "YOUR_USERNAME" in url or not url.strip()
 
 
+def is_ssh_remote_url(url: str) -> bool:
+    cleaned = url.strip()
+    if not cleaned:
+        return False
+    lower = cleaned.lower()
+    if lower.startswith(("http://", "https://")):
+        return False
+    if lower.startswith("ssh://"):
+        return True
+    # Standard SCP-like Git SSH syntax: user@host:org/repo.git
+    return bool(re.match(r"^[^/\s]+@[^/\s:]+:.+", cleaned))
+
+
 def _resolve_db_path() -> Path:
     # Respect app.config.settings if available (including test monkeypatches)
     try:
@@ -387,6 +402,11 @@ def check_or_update(
             f"({DEFAULT_REPO_URL}). Configure 'git remote add origin <url>' "
             "or update DEFAULT_REPO_URL in scripts/updater.py."
         )
+    if is_ssh_remote_url(resolved_url):
+        raise RuntimeError(
+            "Automatic update unavailable: remote uses SSH "
+            f"({resolved_url}). Switch remote to HTTPS to enable automatic updates."
+        )
 
     _ensure_origin_remote(resolved_url, log)
 
@@ -397,6 +417,34 @@ def check_or_update(
             f"git fetch failed: {fetch.stderr.strip() or fetch.stdout.strip()}"
         )
 
+    local_hash_res = _run(["git", "rev-parse", "HEAD"])
+    remote_hash_res = _run(["git", "rev-parse", f"origin/{branch}"])
+    if local_hash_res.returncode != 0 or remote_hash_res.returncode != 0:
+        err = (
+            local_hash_res.stderr.strip()
+            or remote_hash_res.stderr.strip()
+            or f"Could not resolve HEAD or origin/{branch}"
+        )
+        raise RuntimeError(err)
+
+    local_hash = local_hash_res.stdout.strip()
+    remote_hash = remote_hash_res.stdout.strip()
+    remote_short = remote_hash[:7]
+
+    if local_hash == remote_hash:
+        log(f"You are already up to date (v{old_version} @ {old_commit}).")
+        return UpdateResult(
+            updated=False,
+            update_available=False,
+            message=f"You are already up to date (v{old_version} @ {old_commit}).",
+            old_version=old_version,
+            new_version=old_version,
+            old_commit=old_commit,
+            new_commit=old_commit,
+            remote_commit=remote_short,
+            commits_behind=0,
+        )
+
     behind_res = _run(["git", "rev-list", "--count", f"HEAD..origin/{branch}"])
     if behind_res.returncode != 0:
         raise RuntimeError(
@@ -405,26 +453,35 @@ def check_or_update(
 
     commits_behind = int(behind_res.stdout.strip() or "0")
     if commits_behind == 0:
-        log(f"Already up to date (v{old_version} @ {old_commit}).")
+        log(
+            f"Already up to date (local {old_commit} is ahead of origin/{branch} @ {remote_short})."
+        )
         return UpdateResult(
             updated=False,
-            message=f"Already up to date (v{old_version}).",
+            update_available=False,
+            message=f"You are already up to date (v{old_version} @ {old_commit}).",
             old_version=old_version,
             new_version=old_version,
             old_commit=old_commit,
             new_commit=old_commit,
+            remote_commit=remote_short,
             commits_behind=0,
         )
 
-    log(f"Found {commits_behind} new commit(s) on origin/{branch}.")
+    log(
+        f"Update available: {commits_behind} new commit(s) on origin/{branch} "
+        f"({old_commit} -> {remote_short})."
+    )
     if not apply_update:
         return UpdateResult(
             updated=False,
-            message=f"{commits_behind} update(s) available.",
+            update_available=True,
+            message=f"Update available ({commits_behind} new commit(s), {old_commit} -> {remote_short}).",
             old_version=old_version,
             new_version=old_version,
             old_commit=old_commit,
             new_commit=old_commit,
+            remote_commit=remote_short,
             commits_behind=commits_behind,
         )
 
@@ -501,11 +558,13 @@ def check_or_update(
 
     return UpdateResult(
         updated=True,
+        update_available=False,
         message=f"Updated to v{new_version} ({new_commit}).",
         old_version=old_version,
         new_version=new_version,
         old_commit=old_commit,
         new_commit=new_commit,
+        remote_commit=new_commit,
         commits_behind=commits_behind,
         backup_path=backup_path,
     )

@@ -20,7 +20,7 @@ import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
-from tkinter import scrolledtext
+from tkinter import messagebox, scrolledtext
 import webbrowser
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -35,6 +35,7 @@ from scripts.updater import (
     get_venv_python,
     has_venv,
     install_environment,
+    is_ssh_remote_url,
 )
 
 STRINGS: dict[str, dict[str, str]] = {
@@ -49,15 +50,31 @@ STRINGS: dict[str, dict[str, str]] = {
         "install": "Встановити",
         "installing": "Встановлення...",
         "statusReady": "Готово до запуску",
+        "statusChecking": "Перевірка оновлень...",
+        "statusUpToDate": "Ви вже на останній версії",
+        "statusUpdateAvailable": "Доступне оновлення",
+        "statusCheckFailed": "Не вдалося перевірити оновлення",
+        "statusUpdateDone": "Оновлення завершено",
+        "statusSshDisabled": "Автооновлення недоступне (SSH)",
+        "sshNotice": "Автоматичне оновлення недоступне для SSH remote — перемкніть remote на HTTPS.",
         "statusNeedsInstall": "Потрібне встановлення (.venv відсутнє)",
         "statusStarting": "Запуск сервера...",
         "statusRunning": "Сервер працює",
-        "statusUpdating": "Перевірка та завантаження оновлень...",
+        "statusUpdating": "Оновлення репозиторію, бекап та міграція БД...",
         "statusInstalling": "Встановлення uv, локального Python та .venv...",
         "statusStopped": "Сервер зупинено",
         "stopBeforeUpdate": "Спочатку зупиніть сервер перед оновленням.",
         "updateFailed": "Помилка оновлення",
         "installFailed": "Помилка встановлення",
+        "popupUpdateDoneTitle": "Оновлення завершено",
+        "popupUpdateDoneBody": "ShopMonitor успішно оновлено ({old} → {new}).\nБазу даних оновлено та застосовано міграції.",
+        "popupBackupLine": "Резервна копія БД: {path}",
+        "popupUpToDateTitle": "Актуальна версія",
+        "popupUpToDateBody": "Ви вже використовуєте останню версію ShopMonitor (v{version} @ {commit}).",
+        "popupInstallDoneTitle": "Встановлення завершено",
+        "popupInstallDoneBody": "Середовище ShopMonitor успішно встановлено. Тепер можна запускати застосунок.",
+        "popupErrorTitle": "Помилка оновлення",
+        "popupInstallErrorTitle": "Помилка встановлення",
         "logTitle": "Журнал",
     },
     "en": {
@@ -71,15 +88,31 @@ STRINGS: dict[str, dict[str, str]] = {
         "install": "Install",
         "installing": "Installing...",
         "statusReady": "Ready to launch",
+        "statusChecking": "Checking for updates...",
+        "statusUpToDate": "You are already up to date",
+        "statusUpdateAvailable": "Update available",
+        "statusCheckFailed": "Could not check for updates",
+        "statusUpdateDone": "Update complete",
+        "statusSshDisabled": "Auto-update unavailable (SSH)",
+        "sshNotice": "Automatic update unavailable for SSH remote — switch remote to HTTPS.",
         "statusNeedsInstall": "Installation required (.venv missing)",
         "statusStarting": "Starting server...",
         "statusRunning": "Server running",
-        "statusUpdating": "Checking & applying updates...",
+        "statusUpdating": "Updating repo, backing up & migrating DB...",
         "statusInstalling": "Installing uv, local Python & .venv...",
         "statusStopped": "Server stopped",
         "stopBeforeUpdate": "Stop the running server before updating.",
         "updateFailed": "Update failed",
         "installFailed": "Installation failed",
+        "popupUpdateDoneTitle": "Update Complete",
+        "popupUpdateDoneBody": "ShopMonitor has been updated ({old} → {new}).\nDatabase backup and migrations completed.",
+        "popupBackupLine": "Database backup: {path}",
+        "popupUpToDateTitle": "Up to Date",
+        "popupUpToDateBody": "You are already on the latest version of ShopMonitor (v{version} @ {commit}).",
+        "popupInstallDoneTitle": "Installation Complete",
+        "popupInstallDoneBody": "ShopMonitor environment is installed and ready to run.",
+        "popupErrorTitle": "Update Error",
+        "popupInstallErrorTitle": "Installation Error",
         "logTitle": "Log",
     },
 }
@@ -104,10 +137,14 @@ def _read_dotenv_values() -> dict[str, str]:
 
 def _get_host_and_port() -> tuple[str, int]:
     dotenv = _read_dotenv_values()
-    host = os.environ.get("SHOPMONITOR_HOST", dotenv.get("SHOPMONITOR_HOST", "127.0.0.1")).strip()
+    host = os.environ.get(
+        "SHOPMONITOR_HOST", dotenv.get("SHOPMONITOR_HOST", "127.0.0.1")
+    ).strip()
     if host in ("0.0.0.0", "::", ""):
         host = "127.0.0.1"
-    raw_port = os.environ.get("SHOPMONITOR_PORT", dotenv.get("SHOPMONITOR_PORT", "8000")).strip()
+    raw_port = os.environ.get(
+        "SHOPMONITOR_PORT", dotenv.get("SHOPMONITOR_PORT", "8000")
+    ).strip()
     try:
         port = int(raw_port)
     except ValueError:
@@ -128,11 +165,17 @@ class ShopMonitorLauncher:
         self.lang = "uk"
         self.server_proc: subprocess.Popen[str] | None = None
         self.busy_mode: str | None = None  # "install" | "update" | None
+        # Remote check status: "idle" | "checking" | "up_to_date" | "available" | "check_failed" | "updated" | "ssh_disabled" | "error"
+        self.remote_status: str = "idle"
+        self.remote_commits_behind: int = 0
+        self.remote_short_commit: str = ""
+        self.repo_url: str = get_configured_repo_url()
+        self.ssh_remote: bool = is_ssh_remote_url(self.repo_url)
 
         self.root = tk.Tk()
         self.root.title("ShopMonitor")
-        self.root.geometry("500x400")
-        self.root.minsize(460, 360)
+        self.root.geometry("520x430")
+        self.root.minsize(480, 380)
         self.root.configure(bg="#f7f4ef")
 
         ico_path = ROOT_DIR / "assets" / "shopmonitor.ico"
@@ -142,12 +185,19 @@ class ShopMonitorLauncher:
             except Exception:
                 pass
 
+        if self.ssh_remote:
+            self.remote_status = "ssh_disabled"
+
         self._build_ui()
         self._refresh_texts()
         self._log(f"ShopMonitor v{get_app_version()} ({get_git_short_commit()})")
-        self._log(f"Repo: {get_configured_repo_url()}")
+        self._log(f"Repo: {self.repo_url}")
         if not has_venv():
             self._log("Virtual environment (.venv) not found — click Install to set up.")
+        elif self.ssh_remote:
+            self._log("Automatic update unavailable for SSH remote. Switch remote to HTTPS.")
+        else:
+            self.root.after(150, self._check_updates_on_startup)
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -289,6 +339,22 @@ class ShopMonitorLauncher:
             cursor="hand2",
         )
 
+        # Notice banner when SSH remote disables automatic updates
+        self.ssh_notice_lbl = tk.Label(
+            body,
+            text="",
+            font=("Segoe UI", 8),
+            fg="#9a5b13",
+            bg="#fdf3e7",
+            highlightbackground="#f0d5b3",
+            highlightthickness=1,
+            padx=10,
+            pady=5,
+            anchor="w",
+            justify="left",
+            wraplength=460,
+        )
+
         # Log area
         self.log_title_lbl = tk.Label(
             body,
@@ -316,6 +382,35 @@ class ShopMonitorLauncher:
     def _toggle_lang(self) -> None:
         self.lang = "en" if self.lang == "uk" else "uk"
         self._refresh_texts()
+
+    def _apply_idle_status(self, installed: bool) -> None:
+        if not installed:
+            self.status_lbl.config(text=self.t("statusNeedsInstall"), fg="#9a5b13")
+            return
+
+        if self.remote_status == "checking":
+            self.status_lbl.config(text=self.t("statusChecking"), fg="#6e6357")
+        elif self.remote_status == "up_to_date":
+            self.status_lbl.config(text=f"✓ {self.t('statusUpToDate')}", fg="#246c49")
+        elif self.remote_status == "available":
+            suffix = (
+                f" ({self.remote_commits_behind})"
+                if self.remote_commits_behind > 0
+                else ""
+            )
+            self.status_lbl.config(
+                text=f"⬆ {self.t('statusUpdateAvailable')}{suffix}", fg="#b45309"
+            )
+        elif self.remote_status == "updated":
+            self.status_lbl.config(text=f"✓ {self.t('statusUpdateDone')}", fg="#246c49")
+        elif self.remote_status == "ssh_disabled":
+            self.status_lbl.config(text=self.t("statusSshDisabled"), fg="#9a5b13")
+        elif self.remote_status == "check_failed":
+            self.status_lbl.config(text=self.t("statusCheckFailed"), fg="#9a5b13")
+        elif self.remote_status == "error":
+            self.status_lbl.config(text=self.t("updateFailed"), fg="#b42318")
+        else:
+            self.status_lbl.config(text=self.t("statusReady"), fg="#734227")
 
     def _refresh_texts(self) -> None:
         installed = has_venv()
@@ -350,12 +445,17 @@ class ShopMonitorLauncher:
             if self.open_btn.winfo_ismapped():
                 self.open_btn.pack_forget()
             if not is_busy:
-                if installed:
-                    self.status_lbl.config(text=self.t("statusReady"), fg="#734227")
-                else:
-                    self.status_lbl.config(
-                        text=self.t("statusNeedsInstall"), fg="#9a5b13"
-                    )
+                self._apply_idle_status(installed)
+
+        # Show/hide SSH remote notice banner
+        if installed and self.ssh_remote:
+            self.ssh_notice_lbl.config(text=self.t("sshNotice"))
+            if not self.ssh_notice_lbl.winfo_ismapped():
+                self.ssh_notice_lbl.pack(
+                    fill="x", pady=(0, 6), before=self.log_title_lbl
+                )
+        elif self.ssh_notice_lbl.winfo_ismapped():
+            self.ssh_notice_lbl.pack_forget()
 
         # Action button switches between Install (when .venv missing) and Update
         if self.busy_mode == "install":
@@ -364,13 +464,15 @@ class ShopMonitorLauncher:
                 state="disabled",
                 bg="#734227",
                 fg="#ffffff",
+                cursor="arrow",
             )
         elif self.busy_mode == "update":
             self.update_btn.config(
                 text=self.t("updating"),
                 state="disabled",
-                bg="#ffffff",
-                fg="#241e19",
+                bg="#b45309",
+                fg="#ffffff",
+                cursor="arrow",
             )
         elif not installed:
             self.update_btn.config(
@@ -380,6 +482,26 @@ class ShopMonitorLauncher:
                 activebackground="#5c341f",
                 fg="#ffffff",
                 activeforeground="#ffffff",
+                cursor="hand2",
+            )
+        elif self.ssh_remote:
+            self.update_btn.config(
+                text=f"↻  {self.t('update')}",
+                state="disabled",
+                bg="#ece6dc",
+                fg="#8c8175",
+                disabledforeground="#8c8175",
+                cursor="arrow",
+            )
+        elif self.remote_status == "available":
+            self.update_btn.config(
+                text=f"⬇  {self.t('update')}",
+                state="normal",
+                bg="#b45309",
+                activebackground="#92400e",
+                fg="#ffffff",
+                activeforeground="#ffffff",
+                cursor="hand2",
             )
         else:
             self.update_btn.config(
@@ -389,11 +511,50 @@ class ShopMonitorLauncher:
                 activebackground="#ede6db",
                 fg="#241e19",
                 activeforeground="#241e19",
+                cursor="hand2",
             )
 
         self.run_btn.config(
             state="disabled" if (is_busy or not installed) else "normal"
         )
+
+    def _check_updates_on_startup(self) -> None:
+        if self.busy_mode is not None or not has_venv() or self.ssh_remote:
+            return
+
+        self.remote_status = "checking"
+        self._refresh_texts()
+
+        def worker() -> None:
+            try:
+                res = check_or_update(apply_update=False, log=self._log)
+
+                def on_done() -> None:
+                    if self.busy_mode is not None:
+                        return
+                    if res.update_available:
+                        self.remote_status = "available"
+                        self.remote_commits_behind = res.commits_behind
+                        self.remote_short_commit = res.remote_commit
+                    else:
+                        self.remote_status = "up_to_date"
+                        self.remote_commits_behind = 0
+                        self.remote_short_commit = res.remote_commit
+                    self._refresh_texts()
+
+                self.root.after(0, on_done)
+            except Exception as exc:
+                self._log(f"Startup update check skipped/failed: {exc}")
+
+                def on_err() -> None:
+                    if self.busy_mode is not None:
+                        return
+                    self.remote_status = "check_failed"
+                    self._refresh_texts()
+
+                self.root.after(0, on_err)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _browser_url(self) -> str:
         host, port = _get_host_and_port()
@@ -492,6 +653,8 @@ class ShopMonitorLauncher:
             self._stop_server()
 
         mode = "install" if not has_venv() else "update"
+        if mode == "update" and self.ssh_remote:
+            return
         self.busy_mode = mode
         self.status_lbl.config(
             text=self.t("statusInstalling" if mode == "install" else "statusUpdating"),
@@ -500,27 +663,83 @@ class ShopMonitorLauncher:
         self._refresh_texts()
 
         def worker() -> None:
+            error_msg: str | None = None
+            result = None
             try:
                 if mode == "install":
                     result = install_environment(log=self._log)
                 else:
                     result = check_or_update(apply_update=True, log=self._log)
                 self._log(result.message)
-                status_text = result.message
-                status_color = "#246c49"
             except Exception as exc:
-                self._log(f"ERROR: {exc}")
-                status_text = self.t(
-                    "installFailed" if mode == "install" else "updateFailed"
-                )
-                status_color = "#b42318"
-            finally:
-                def finish() -> None:
-                    self.busy_mode = None
-                    self._refresh_texts()
-                    self.status_lbl.config(text=status_text, fg=status_color)
+                error_msg = str(exc)
+                self._log(f"ERROR: {error_msg}")
 
-                self.root.after(0, finish)
+            def finish() -> None:
+                self.busy_mode = None
+                if error_msg is not None:
+                    self.remote_status = "error"
+                    self._refresh_texts()
+                    self.status_lbl.config(
+                        text=self.t(
+                            "installFailed" if mode == "install" else "updateFailed"
+                        ),
+                        fg="#b42318",
+                    )
+                    popup_title = self.t(
+                        "popupInstallErrorTitle"
+                        if mode == "install"
+                        else "popupErrorTitle"
+                    )
+                    messagebox.showerror(popup_title, error_msg, parent=self.root)
+                    return
+
+                assert result is not None
+                if mode == "install":
+                    self.remote_status = "ssh_disabled" if self.ssh_remote else "idle"
+                    self._refresh_texts()
+                    messagebox.showinfo(
+                        self.t("popupInstallDoneTitle"),
+                        self.t("popupInstallDoneBody"),
+                        parent=self.root,
+                    )
+                    if not self.ssh_remote:
+                        self.root.after(150, self._check_updates_on_startup)
+                elif result.updated:
+                    self.remote_status = "updated"
+                    self.remote_commits_behind = 0
+                    self.remote_short_commit = result.new_commit
+                    self._refresh_texts()
+                    body = self.t("popupUpdateDoneBody").format(
+                        old=f"v{result.old_version} ({result.old_commit})",
+                        new=f"v{result.new_version} ({result.new_commit})",
+                    )
+                    if result.backup_path is not None:
+                        try:
+                            rel_backup = str(result.backup_path.relative_to(ROOT_DIR))
+                        except ValueError:
+                            rel_backup = str(result.backup_path)
+                        body = f"{body}\n\n{self.t('popupBackupLine').format(path=rel_backup)}"
+                    messagebox.showinfo(
+                        self.t("popupUpdateDoneTitle"),
+                        body,
+                        parent=self.root,
+                    )
+                else:
+                    self.remote_status = "up_to_date"
+                    self.remote_commits_behind = 0
+                    self.remote_short_commit = result.remote_commit
+                    self._refresh_texts()
+                    messagebox.showinfo(
+                        self.t("popupUpToDateTitle"),
+                        self.t("popupUpToDateBody").format(
+                            version=result.new_version,
+                            commit=result.new_commit,
+                        ),
+                        parent=self.root,
+                    )
+
+            self.root.after(0, finish)
 
         threading.Thread(target=worker, daemon=True).start()
 

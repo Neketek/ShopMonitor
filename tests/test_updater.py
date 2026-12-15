@@ -22,13 +22,14 @@ from scripts.updater import (
     has_venv,
     install_environment,
     is_placeholder_url,
+    is_ssh_remote_url,
 )
 
 
 def test_updater_version_placeholder_and_backup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert get_app_version() == "1.0.0"
+    assert get_app_version() == "1.0.1"
     assert DEFAULT_REPO_URL == "https://github.com/Neketek/ShopMonitor.git"
     assert is_placeholder_url(DEFAULT_REPO_URL) is False
     assert is_placeholder_url("https://github.com/YOUR_USERNAME/ShopMonitor.git") is True
@@ -162,3 +163,89 @@ def test_icon_generator_produces_valid_ico(tmp_path: Path) -> None:
     # ICO header starts with 0x0000 0x0001 (type=1 icon) and count=4
     assert data[:6] == b"\x00\x00\x01\x00\x04\x00"
     assert len(data) > 500
+
+
+def test_remote_commit_comparison_and_update_with_backup_and_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_file = tmp_path / "shopmonitor.db"
+    monkeypatch.setattr(settings, "db_path", db_file)
+    init_db(db_file)
+
+    local_sha = "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    remote_sha = "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    state = {"remote": local_sha, "pulled": False, "migrated": False}
+
+    def fake_run(
+        cmd: list[str],
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["git", "remote", "get-url"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="https://github.com/Neketek/ShopMonitor.git\n", stderr=""
+            )
+        if cmd[:2] == ["git", "fetch"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd == ["git", "rev-parse", "--short", "HEAD"]:
+            cur = remote_sha[:7] if state["pulled"] else local_sha[:7]
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{cur}\n", stderr="")
+        if cmd == ["git", "rev-parse", "HEAD"]:
+            cur = remote_sha if state["pulled"] else local_sha
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{cur}\n", stderr="")
+        if cmd == ["git", "rev-parse", "origin/main"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{state['remote']}\n", stderr="")
+        if cmd[:3] == ["git", "rev-list", "--count"]:
+            count = "0" if state["remote"] == local_sha else "2"
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{count}\n", stderr="")
+        if cmd == ["git", "status", "--porcelain"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:3] == ["git", "diff", "--name-only"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="app/main.py\n", stderr="")
+        if cmd[:3] == ["git", "pull", "--ff-only"]:
+            state["pulled"] = True
+            return subprocess.CompletedProcess(cmd, 0, stdout="Updating...\n", stderr="")
+        if len(cmd) >= 3 and "init_db()" in cmd[2]:
+            state["migrated"] = True
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr("scripts.updater._run", fake_run)
+
+    # 1. Same commit hash -> already up to date
+    up_to_date = check_or_update(apply_update=False, log=lambda _: None)
+    assert up_to_date.updated is False
+    assert up_to_date.update_available is False
+    assert "already up to date" in up_to_date.message.lower()
+
+    # 2. Remote has newer commit hash -> update available
+    state["remote"] = remote_sha
+    available = check_or_update(apply_update=False, log=lambda _: None)
+    assert available.updated is False
+    assert available.update_available is True
+    assert available.commits_behind == 2
+    assert available.remote_commit == remote_sha[:7]
+
+    # 3. Apply update -> backs up DB, pulls repo, runs DB migrations
+    applied = check_or_update(apply_update=True, log=lambda _: None)
+    assert applied.updated is True
+    assert applied.update_available is False
+    assert state["pulled"] is True
+    assert state["migrated"] is True
+    assert applied.backup_path is not None and applied.backup_path.exists()
+    assert applied.new_commit == remote_sha[:7]
+
+
+def test_ssh_remote_disables_automatic_update() -> None:
+    assert is_ssh_remote_url("git@github.com:Neketek/ShopMonitor.git") is True
+    assert is_ssh_remote_url("git@github.com-personal:Neketek/ShopMonitor.git") is True
+    assert is_ssh_remote_url("ssh://git@github.com/Neketek/ShopMonitor.git") is True
+    assert is_ssh_remote_url("https://github.com/Neketek/ShopMonitor.git") is False
+    assert is_ssh_remote_url("http://example.com/ShopMonitor.git") is False
+
+    with pytest.raises(RuntimeError, match="SSH"):
+        check_or_update(
+            apply_update=False,
+            repo_url="git@github.com:Neketek/ShopMonitor.git",
+            log=lambda _: None,
+        )
