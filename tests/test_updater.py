@@ -29,7 +29,7 @@ from scripts.updater import (
 def test_updater_version_placeholder_and_backup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert get_app_version() == "1.0.1"
+    assert get_app_version() != "unknown"
     assert DEFAULT_REPO_URL == "https://github.com/Neketek/ShopMonitor.git"
     assert is_placeholder_url(DEFAULT_REPO_URL) is False
     assert is_placeholder_url("https://github.com/YOUR_USERNAME/ShopMonitor.git") is True

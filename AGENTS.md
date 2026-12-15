@@ -13,7 +13,7 @@ description: Project rules, architecture conventions, and workflow guidelines fo
 ## 2. Database & Migration Rules
 - **Schema source of truth:** Define all tables, constraints, and indexes in `app/models.py` (SQLAlchemy 2.0 declarative models) with explicit naming conventions.
 - **Migrations via Alembic:** All schema changes are managed with Alembic (`alembic/`, configured with `render_as_batch=True` for SQLite compatibility and future Postgres portability). `init_db()` runs `alembic upgrade head` on startup.
-- **Zero schema drift & release gate:** Keep `app/models.py` and Alembic migrations in sync so `alembic check` passes cleanly on a fresh database. **Migrations must always be generated and verified before any version bump or release commit.**
+- **Zero schema drift & release gate:** Keep `app/models.py` and Alembic migrations in sync so `alembic check` passes cleanly on a fresh database. **Migrations must always be generated and verified before any version bump or release commit.** Use `.venv\Scripts\python.exe scripts/set_version.py <version>` to bump the version consistently across all versioned files (`pyproject.toml`, `app/main.py`, `frontend/package.json`, `frontend/package-lock.json`, `uv.lock`).
 - **Protect user data:** Never delete, overwrite, or reset `data/shopmonitor.db` without explicit user permission. Never modify files in `examples/`.
 
 ## 3. Tech Stack & Code Conventions
