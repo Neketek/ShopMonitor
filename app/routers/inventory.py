@@ -56,6 +56,4 @@ def get_period_report(
     date_to: str | None = Query(default=None),
 ) -> PeriodInventoryReportResponse:
     with db_session() as conn:
-        return inventory_service.get_period_inventory_report(
-            conn, date_from=date_from, date_to=date_to
-        )
+        return inventory_service.get_period_inventory_report(conn, date_from=date_from, date_to=date_to)

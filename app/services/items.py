@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+
 from fastapi import HTTPException
 
 from app.db import utc_now_iso
@@ -129,9 +130,7 @@ def list_items_paged(
         clauses.append("i.category_id = ?")
         params.append(category_id)
     if search and search.strip():
-        clauses.append(
-            "(LOWER(i.name) LIKE ? OR LOWER(i.notes) LIKE ? OR LOWER(COALESCE(c.name, '')) LIKE ?)"
-        )
+        clauses.append("(LOWER(i.name) LIKE ? OR LOWER(i.notes) LIKE ? OR LOWER(COALESCE(c.name, '')) LIKE ?)")
         like = f"%{search.strip().lower()}%"
         params.extend([like, like, like])
 
@@ -229,11 +228,11 @@ def create_item(conn: sqlite3.Connection, payload: ItemCreate) -> ItemResponse:
                 now,
             ),
         )
-    except sqlite3.IntegrityError:
+    except sqlite3.IntegrityError as exc:
         raise HTTPException(
             status_code=409,
             detail=f"An item named '{payload.name}' already exists",
-        )
+        ) from exc
 
     item_id = int(cursor.lastrowid)
 
@@ -297,9 +296,7 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
         else (float(payload.current_stock) if payload.current_stock is not None else float(existing["current_stock"]))
     )
     new_purchase = (
-        float(payload.purchase_price)
-        if payload.purchase_price is not None
-        else float(existing["purchase_price"])
+        float(payload.purchase_price) if payload.purchase_price is not None else float(existing["purchase_price"])
     )
     if payload.clear_sale_price:
         new_sale = None
@@ -342,11 +339,11 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
                 item_id,
             ),
         )
-    except sqlite3.IntegrityError:
+    except sqlite3.IntegrityError as exc:
         raise HTTPException(
             status_code=409,
             detail=f"An item named '{new_name}' already exists",
-        )
+        ) from exc
 
     return get_item(conn, item_id)
 
@@ -365,9 +362,9 @@ def delete_item(conn: sqlite3.Connection, item_id: int) -> None:
             detail="Item is used in one or more recipes. Remove it from recipes or archive it instead.",
         )
 
-    in_movements = conn.execute(
-        "SELECT COUNT(*) AS cnt FROM stock_movements WHERE item_id = ?", (item_id,)
-    ).fetchone()["cnt"]
+    in_movements = conn.execute("SELECT COUNT(*) AS cnt FROM stock_movements WHERE item_id = ?", (item_id,)).fetchone()[
+        "cnt"
+    ]
     if in_movements > 0:
         raise HTTPException(
             status_code=409,

@@ -13,6 +13,7 @@ Usage:
     python scripts/updater.py             # Pull & apply updates
     python scripts/updater.py --check     # Check only
 """
+
 from __future__ import annotations
 
 import argparse
@@ -26,10 +27,10 @@ import sys
 import tempfile
 import urllib.request
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -43,14 +44,8 @@ DEFAULT_BRANCH = "main"
 PYTHON_VERSION = "3.12.10"
 
 # Direct official uv release archives (keeps uv & Python self-contained under .tools/)
-UV_DOWNLOAD_URL_X64 = (
-    "https://github.com/astral-sh/uv/releases/latest/download/"
-    "uv-x86_64-pc-windows-msvc.zip"
-)
-UV_DOWNLOAD_URL_ARM64 = (
-    "https://github.com/astral-sh/uv/releases/latest/download/"
-    "uv-aarch64-pc-windows-msvc.zip"
-)
+UV_DOWNLOAD_URL_X64 = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip"
+UV_DOWNLOAD_URL_ARM64 = "https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-pc-windows-msvc.zip"
 # ==============================================================================
 
 TOOLS_DIR = ROOT_DIR / ".tools"
@@ -144,12 +139,8 @@ def ensure_local_uv(log: LogFn = print, root_dir: Path = ROOT_DIR) -> Path:
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 zip_path = Path(tmp) / "uv.zip"
-                req = urllib.request.Request(
-                    url, headers={"User-Agent": "ShopMonitor-Updater/1.0"}
-                )
-                with urllib.request.urlopen(req, timeout=60) as resp, zip_path.open(
-                    "wb"
-                ) as out:
+                req = urllib.request.Request(url, headers={"User-Agent": "ShopMonitor-Updater/1.0"})
+                with urllib.request.urlopen(req, timeout=60) as resp, zip_path.open("wb") as out:
                     shutil.copyfileobj(resp, out)
 
                 with zipfile.ZipFile(zip_path) as zf:
@@ -207,8 +198,7 @@ def ensure_local_python(
     )
     if res.returncode != 0:
         raise RuntimeError(
-            f"uv could not install local Python {PYTHON_VERSION}: "
-            f"{res.stderr.strip() or res.stdout.strip()}"
+            f"uv could not install local Python {PYTHON_VERSION}: {res.stderr.strip() or res.stdout.strip()}"
         )
     return local_python_dir
 
@@ -283,7 +273,7 @@ def backup_database(log: LogFn = print) -> Path | None:
 
     backups_dir = db_path.parent / "backups"
     backups_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     backup_file = backups_dir / f"shopmonitor-pre-update-{stamp}.db"
 
     src = sqlite3.connect(str(db_path))
@@ -321,9 +311,7 @@ def _run_migrations(log: LogFn, root_dir: Path = ROOT_DIR) -> None:
         cwd=root_dir,
     )
     if mig.returncode != 0:
-        raise RuntimeError(
-            f"Database migration failed: {mig.stderr.strip() or mig.stdout.strip()}"
-        )
+        raise RuntimeError(f"Database migration failed: {mig.stderr.strip() or mig.stdout.strip()}")
 
 
 def install_environment(
@@ -343,9 +331,7 @@ def install_environment(
     log("Creating virtual environment (.venv) with local Python via uv sync...")
     sync = _run([str(uv_exe), "sync", "--managed-python"], cwd=root_dir, env=uv_env)
     if sync.returncode != 0:
-        raise RuntimeError(
-            f"uv sync failed: {sync.stderr.strip() or sync.stdout.strip()}"
-        )
+        raise RuntimeError(f"uv sync failed: {sync.stderr.strip() or sync.stdout.strip()}")
 
     if not has_venv(root_dir):
         raise RuntimeError("uv sync finished but .venv Python was not found.")
@@ -413,9 +399,7 @@ def check_or_update(
     log(f"Fetching updates from {resolved_url} ({branch})...")
     fetch = _run(["git", "fetch", "--tags", "origin", branch])
     if fetch.returncode != 0:
-        raise RuntimeError(
-            f"git fetch failed: {fetch.stderr.strip() or fetch.stdout.strip()}"
-        )
+        raise RuntimeError(f"git fetch failed: {fetch.stderr.strip() or fetch.stdout.strip()}")
 
     local_hash_res = _run(["git", "rev-parse", "HEAD"])
     remote_hash_res = _run(["git", "rev-parse", f"origin/{branch}"])
@@ -447,15 +431,11 @@ def check_or_update(
 
     behind_res = _run(["git", "rev-list", "--count", f"HEAD..origin/{branch}"])
     if behind_res.returncode != 0:
-        raise RuntimeError(
-            f"Could not compare against origin/{branch}: {behind_res.stderr.strip()}"
-        )
+        raise RuntimeError(f"Could not compare against origin/{branch}: {behind_res.stderr.strip()}")
 
     commits_behind = int(behind_res.stdout.strip() or "0")
     if commits_behind == 0:
-        log(
-            f"Already up to date (local {old_commit} is ahead of origin/{branch} @ {remote_short})."
-        )
+        log(f"Already up to date (local {old_commit} is ahead of origin/{branch} @ {remote_short}).")
         return UpdateResult(
             updated=False,
             update_available=False,
@@ -468,10 +448,7 @@ def check_or_update(
             commits_behind=0,
         )
 
-    log(
-        f"Update available: {commits_behind} new commit(s) on origin/{branch} "
-        f"({old_commit} -> {remote_short})."
-    )
+    log(f"Update available: {commits_behind} new commit(s) on origin/{branch} ({old_commit} -> {remote_short}).")
     if not apply_update:
         return UpdateResult(
             updated=False,
@@ -488,34 +465,23 @@ def check_or_update(
     # Ensure working tree has no uncommitted edits before pulling
     dirty = _run(["git", "status", "--porcelain"])
     if dirty.stdout.strip():
-        raise RuntimeError(
-            "Working directory has local uncommitted changes. "
-            "Commit or stash them before updating."
-        )
+        raise RuntimeError("Working directory has local uncommitted changes. Commit or stash them before updating.")
 
     # Inspect changed files before pull so we know which build steps are needed
     diff_res = _run(["git", "diff", "--name-only", f"HEAD..origin/{branch}"])
-    changed_files = {
-        line.strip() for line in diff_res.stdout.splitlines() if line.strip()
-    }
+    changed_files = {line.strip() for line in diff_res.stdout.splitlines() if line.strip()}
 
     backup_path = backup_database(log)
 
     log(f"Pulling latest changes (fast-forward from origin/{branch})...")
     pull = _run(["git", "pull", "--ff-only", "origin", branch])
     if pull.returncode != 0:
-        raise RuntimeError(
-            f"git pull failed: {pull.stderr.strip() or pull.stdout.strip()}"
-        )
+        raise RuntimeError(f"git pull failed: {pull.stderr.strip() or pull.stdout.strip()}")
 
     # Re-sync Python dependencies if manifests changed or .venv is missing
-    if not has_venv() or (
-        changed_files & {"pyproject.toml", "uv.lock", "requirements.txt", ".python-version"}
-    ):
+    if not has_venv() or (changed_files & {"pyproject.toml", "uv.lock", "requirements.txt", ".python-version"}):
         uv_exe = ensure_local_uv(log=log)
-        local_python_present = LOCAL_PYTHON_DIR.exists() and any(
-            LOCAL_PYTHON_DIR.iterdir()
-        )
+        local_python_present = LOCAL_PYTHON_DIR.exists() and any(LOCAL_PYTHON_DIR.iterdir())
         if not has_venv() or local_python_present:
             ensure_local_python(uv_exe, log=log)
             uv_env = get_uv_env(only_managed=True)
@@ -571,9 +537,7 @@ def check_or_update(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Git-based updater & local environment installer for ShopMonitor."
-    )
+    parser = argparse.ArgumentParser(description="Git-based updater & local environment installer for ShopMonitor.")
     parser.add_argument(
         "--install",
         action="store_true",

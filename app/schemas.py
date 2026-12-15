@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Annotated, Generic, Literal, TypeVar
-from pydantic import BaseModel, Field, field_validator, model_validator
+from typing import Annotated, Literal
 
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 ItemType = Literal["ingredient", "consumable", "resale", "utility"]
 CurrencyPosition = Literal["prefix", "suffix"]
@@ -12,15 +12,14 @@ TargetType = Literal["recipe", "item"]
 ExpenseCategory = Literal["recurring", "purchases", "one_off"]
 SortDir = Literal["asc", "desc"]
 
-T = TypeVar("T")
 
-
-class PaginatedResponse(BaseModel, Generic[T]):
+class PaginatedResponse[T](BaseModel):
     items: list[T]
     total: int
     page: int
     page_size: int
     total_pages: int
+
 
 # Finite numeric type aliases — reject NaN / Infinity everywhere
 FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
@@ -291,6 +290,7 @@ class DashboardSummaryResponse(BaseModel):
 
 # --- Stage 2: Write-offs ---
 
+
 class WriteoffLineInput(BaseModel):
     item_id: PosInt
     quantity: PosFloat
@@ -309,6 +309,7 @@ class WriteoffBatchInput(BaseModel):
 
 
 # --- Stage 2: Sales & POS Excel Import ---
+
 
 class PosNameMappingResponse(BaseModel):
     id: int
@@ -383,7 +384,7 @@ class SaleLineInput(BaseModel):
         return _strip_non_empty(v)
 
     @model_validator(mode="after")
-    def check_target_pair(self) -> "SaleLineInput":
+    def check_target_pair(self) -> SaleLineInput:
         if (self.target_type is None) != (self.target_id is None):
             raise ValueError("target_type and target_id must both be set or both omitted")
         return self
@@ -411,7 +412,7 @@ class SaleBatchCreateInput(BaseModel):
         return _validate_optional_iso_date(v)
 
     @model_validator(mode="after")
-    def check_date_range(self) -> "SaleBatchCreateInput":
+    def check_date_range(self) -> SaleBatchCreateInput:
         if self.date_from and self.date_to and self.date_from > self.date_to:
             raise ValueError("date_from must not be after date_to")
         return self
@@ -450,6 +451,7 @@ class SaleBatchResponse(BaseModel):
 
 
 # --- Stage 3: Stocktake (Inventory Count) & Period Report ---
+
 
 class StocktakeLineInput(BaseModel):
     item_id: PosInt
@@ -506,6 +508,7 @@ class PeriodInventoryReportResponse(BaseModel):
 
 
 # --- Stage 3: Finances (Daily Revenue & Operating Expenses) ---
+
 
 class DailyRevenueUpsertInput(BaseModel):
     revenue_date: str

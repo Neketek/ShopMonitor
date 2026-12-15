@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+
 from fastapi import HTTPException
 
 from app.db import utc_now_iso
@@ -14,9 +15,7 @@ from app.schemas import (
 from app.services.categories import ensure_category_exists
 
 
-def _load_recipe_ingredients(
-    conn: sqlite3.Connection, recipe_id: int
-) -> list[RecipeIngredientResponse]:
+def _load_recipe_ingredients(conn: sqlite3.Connection, recipe_id: int) -> list[RecipeIngredientResponse]:
     rows = conn.execute(
         """
         SELECT ri.item_id, ri.quantity,
@@ -79,9 +78,7 @@ def _row_to_recipe(conn: sqlite3.Connection, row: sqlite3.Row) -> RecipeResponse
     )
 
 
-def _validate_ingredients(
-    conn: sqlite3.Connection, ingredients: list[RecipeIngredientInput]
-) -> None:
+def _validate_ingredients(conn: sqlite3.Connection, ingredients: list[RecipeIngredientInput]) -> None:
     seen: set[int] = set()
     for ing in ingredients:
         if ing.item_id in seen:
@@ -121,9 +118,7 @@ def list_recipes(
         clauses.append("r.category_id = ?")
         params.append(category_id)
     if search and search.strip():
-        clauses.append(
-            "(LOWER(r.name) LIKE ? OR LOWER(COALESCE(c.name, '')) LIKE ? OR LOWER(r.notes) LIKE ?)"
-        )
+        clauses.append("(LOWER(r.name) LIKE ? OR LOWER(COALESCE(c.name, '')) LIKE ? OR LOWER(r.notes) LIKE ?)")
         like = f"%{search.strip().lower()}%"
         params.extend([like, like, like])
 
@@ -177,11 +172,11 @@ def create_recipe(conn: sqlite3.Connection, payload: RecipeCreate) -> RecipeResp
                 now,
             ),
         )
-    except sqlite3.IntegrityError:
+    except sqlite3.IntegrityError as exc:
         raise HTTPException(
             status_code=409,
             detail=f"A recipe named '{payload.name}' already exists",
-        )
+        ) from exc
 
     recipe_id = int(cursor.lastrowid)
     for ing in payload.ingredients:
@@ -196,9 +191,7 @@ def create_recipe(conn: sqlite3.Connection, payload: RecipeCreate) -> RecipeResp
     return get_recipe(conn, recipe_id)
 
 
-def update_recipe(
-    conn: sqlite3.Connection, recipe_id: int, payload: RecipeUpdate
-) -> RecipeResponse:
+def update_recipe(conn: sqlite3.Connection, recipe_id: int, payload: RecipeUpdate) -> RecipeResponse:
     existing = conn.execute("SELECT * FROM recipes WHERE id = ?", (recipe_id,)).fetchone()
     if not existing:
         raise HTTPException(status_code=404, detail="Recipe not found")
@@ -215,11 +208,7 @@ def update_recipe(
     else:
         new_category_id = existing["category_id"]
 
-    new_sale = (
-        float(payload.sale_price)
-        if payload.sale_price is not None
-        else float(existing["sale_price"])
-    )
+    new_sale = float(payload.sale_price) if payload.sale_price is not None else float(existing["sale_price"])
     new_notes = payload.notes.strip() if payload.notes is not None else existing["notes"]
     new_active = int(payload.is_active) if payload.is_active is not None else int(existing["is_active"])
     now = utc_now_iso()
@@ -233,11 +222,11 @@ def update_recipe(
             """,
             (new_name, new_category_id, new_sale, new_notes, new_active, now, recipe_id),
         )
-    except sqlite3.IntegrityError:
+    except sqlite3.IntegrityError as exc:
         raise HTTPException(
             status_code=409,
             detail=f"A recipe named '{new_name}' already exists",
-        )
+        ) from exc
 
     if payload.ingredients is not None:
         conn.execute("DELETE FROM recipe_ingredients WHERE recipe_id = ?", (recipe_id,))

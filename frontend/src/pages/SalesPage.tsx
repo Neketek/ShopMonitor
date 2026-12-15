@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useCallback, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import {
   Upload,
   Plus,
@@ -32,7 +32,8 @@ import { useT } from "../lib/i18n";
 import { useUiStore, type DraftSaleRow } from "../store/uiStore";
 import { RecipeModal } from "../components/RecipeModal";
 import { ItemModal } from "../components/ItemModal";
-import { PaginationBar, SortableTh, toggleSort } from "../components/TableControls";
+import { PaginationBar, SortableTh } from "../components/TableControls";
+import { toggleSort } from "../lib/table";
 import type { ExcelImportPreview, Item, Recipe, SortDir, TargetType } from "../types/api";
 
 type SalesTab = "new" | "history" | "mappings";
@@ -83,10 +84,6 @@ export function SalesPage() {
   const [mapSortBy, setMapSortBy] = useState("pos_name");
   const [mapSortDir, setMapSortDir] = useState<SortDir>("asc");
   const [mapSearch, setMapSearch] = useState("");
-
-  useEffect(() => {
-    setMapPage(1);
-  }, [mapSearch]);
 
   const { data: pagedMappings, isFetching: mapFetching } = useMappingsPaged({
     page: mapPage,
@@ -377,20 +374,23 @@ export function SalesPage() {
       rows: prev.rows.filter((r) => r.key !== key),
     }));
 
-  const getRowEstCogs = (row: DraftSaleRow): number => {
-    const qty = Number(row.quantity);
-    if (!(qty > 0)) return 0;
-    const { target_type, target_id } = decodeTarget(row.target);
-    if (target_type === "recipe" && target_id) {
-      const rec = recipeById.get(target_id);
-      return rec ? qty * rec.cost_price : 0;
-    }
-    if (target_type === "item" && target_id) {
-      const it = itemById.get(target_id);
-      return it ? qty * it.purchase_price : 0;
-    }
-    return 0;
-  };
+  const getRowEstCogs = useCallback(
+    (row: DraftSaleRow): number => {
+      const qty = Number(row.quantity);
+      if (!(qty > 0)) return 0;
+      const { target_type, target_id } = decodeTarget(row.target);
+      if (target_type === "recipe" && target_id) {
+        const rec = recipeById.get(target_id);
+        return rec ? qty * rec.cost_price : 0;
+      }
+      if (target_type === "item" && target_id) {
+        const it = itemById.get(target_id);
+        return it ? qty * it.purchase_price : 0;
+      }
+      return 0;
+    },
+    [recipeById, itemById],
+  );
 
   const summary = useMemo(() => {
     let revenue = 0;
@@ -402,7 +402,7 @@ export function SalesPage() {
       if (!r.target) unmapped++;
     }
     return { revenue, cogs, profit: revenue - cogs, unmapped };
-  }, [rows, recipeById, itemById]);
+  }, [rows, getRowEstCogs]);
 
   const visibleRows = useMemo(() => {
     const filtered = onlyUnmapped ? rows.filter((r) => !r.target) : [...rows];
@@ -424,7 +424,7 @@ export function SalesPage() {
       return (Number(a.line_total || 0) - Number(b.line_total || 0)) * mult;
     });
     return filtered;
-  }, [rows, onlyUnmapped, stagedSortBy, stagedSortDir, lang, recipeById, itemById]);
+  }, [rows, onlyUnmapped, stagedSortBy, stagedSortDir, lang, getRowEstCogs]);
 
   const stagedTotalPages = Math.max(1, Math.ceil(visibleRows.length / stagedPageSize));
   const safeStagedPage = Math.min(stagedPage, stagedTotalPages);
@@ -1267,7 +1267,10 @@ export function SalesPage() {
               <input
                 type="search"
                 value={mapSearch}
-                onChange={(e) => setMapSearch(e.target.value)}
+                onChange={(e) => {
+                  setMapSearch(e.target.value);
+                  setMapPage(1);
+                }}
                 placeholder={t("wh.searchPlaceholder")}
                 className="h-8 w-full rounded-lg border border-stone-300 bg-white pr-2.5 pl-8 text-xs focus:border-espresso-700 focus:outline-none"
               />

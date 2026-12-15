@@ -47,9 +47,7 @@ def create_category(payload: CategoryCreate) -> CategoryResponse:
 
 
 @router.patch("/{category_id}", response_model=CategoryResponse)
-def update_category(
-    category_id: int, payload: CategoryUpdate
-) -> CategoryResponse:
+def update_category(category_id: int, payload: CategoryUpdate) -> CategoryResponse:
     with db_session() as conn:
         return category_service.update_category(conn, category_id, payload)
 

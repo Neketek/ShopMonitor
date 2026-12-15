@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import sqlite3
 from datetime import date
+
 from fastapi import HTTPException
 
 from app.db import utc_now_iso
@@ -92,11 +93,7 @@ def list_daily_revenues_paged(
         params.append(date_to.strip())
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    total = int(
-        conn.execute(
-            f"SELECT COUNT(*) AS cnt FROM daily_revenues {where_sql}", params
-        ).fetchone()["cnt"]
-    )
+    total = int(conn.execute(f"SELECT COUNT(*) AS cnt FROM daily_revenues {where_sql}", params).fetchone()["cnt"])
     page = max(1, page)
     page_size = max(1, min(page_size, 200))
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
@@ -125,9 +122,7 @@ def list_daily_revenues_paged(
     )
 
 
-def upsert_daily_revenue(
-    conn: sqlite3.Connection, payload: DailyRevenueUpsertInput
-) -> DailyRevenueResponse:
+def upsert_daily_revenue(conn: sqlite3.Connection, payload: DailyRevenueUpsertInput) -> DailyRevenueResponse:
     now = utc_now_iso()
     cash = round(float(payload.cash_amount), 2)
     card = round(float(payload.card_amount), 2)
@@ -168,9 +163,7 @@ def upsert_daily_revenue(
 
 
 def delete_daily_revenue(conn: sqlite3.Connection, rev_id: int) -> None:
-    existing = conn.execute(
-        "SELECT id FROM daily_revenues WHERE id = ?", (rev_id,)
-    ).fetchone()
+    existing = conn.execute("SELECT id FROM daily_revenues WHERE id = ?", (rev_id,)).fetchone()
     if not existing:
         raise HTTPException(status_code=404, detail="Daily revenue entry not found")
     conn.execute("DELETE FROM daily_revenues WHERE id = ?", (rev_id,))
@@ -238,11 +231,7 @@ def list_expenses_paged(
         params.append(category.strip())
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    total = int(
-        conn.execute(
-            f"SELECT COUNT(*) AS cnt FROM operating_expenses {where_sql}", params
-        ).fetchone()["cnt"]
-    )
+    total = int(conn.execute(f"SELECT COUNT(*) AS cnt FROM operating_expenses {where_sql}", params).fetchone()["cnt"])
     page = max(1, page)
     page_size = max(1, min(page_size, 200))
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
@@ -271,9 +260,7 @@ def list_expenses_paged(
     )
 
 
-def create_expense(
-    conn: sqlite3.Connection, payload: OperatingExpenseCreateInput
-) -> OperatingExpenseResponse:
+def create_expense(conn: sqlite3.Connection, payload: OperatingExpenseCreateInput) -> OperatingExpenseResponse:
     now = utc_now_iso()
     cursor = conn.execute(
         """
@@ -292,18 +279,14 @@ def create_expense(
             now,
         ),
     )
-    row = conn.execute(
-        "SELECT * FROM operating_expenses WHERE id = ?", (int(cursor.lastrowid),)
-    ).fetchone()
+    row = conn.execute("SELECT * FROM operating_expenses WHERE id = ?", (int(cursor.lastrowid),)).fetchone()
     return _row_to_expense(row)
 
 
 def update_expense(
     conn: sqlite3.Connection, exp_id: int, payload: OperatingExpenseUpdateInput
 ) -> OperatingExpenseResponse:
-    existing = conn.execute(
-        "SELECT * FROM operating_expenses WHERE id = ?", (exp_id,)
-    ).fetchone()
+    existing = conn.execute("SELECT * FROM operating_expenses WHERE id = ?", (exp_id,)).fetchone()
     if not existing:
         raise HTTPException(status_code=404, detail="Expense not found")
 
@@ -318,24 +301,18 @@ def update_expense(
             payload.expense_date or existing["expense_date"],
             payload.category or existing["category"],
             payload.title if payload.title is not None else existing["title"],
-            round(float(payload.amount), 2)
-            if payload.amount is not None
-            else float(existing["amount"]),
+            round(float(payload.amount), 2) if payload.amount is not None else float(existing["amount"]),
             payload.note.strip() if payload.note is not None else existing["note"],
             now,
             exp_id,
         ),
     )
-    row = conn.execute(
-        "SELECT * FROM operating_expenses WHERE id = ?", (exp_id,)
-    ).fetchone()
+    row = conn.execute("SELECT * FROM operating_expenses WHERE id = ?", (exp_id,)).fetchone()
     return _row_to_expense(row)
 
 
 def delete_expense(conn: sqlite3.Connection, exp_id: int) -> None:
-    existing = conn.execute(
-        "SELECT id FROM operating_expenses WHERE id = ?", (exp_id,)
-    ).fetchone()
+    existing = conn.execute("SELECT id FROM operating_expenses WHERE id = ?", (exp_id,)).fetchone()
     if not existing:
         raise HTTPException(status_code=404, detail="Expense not found")
     conn.execute("DELETE FROM operating_expenses WHERE id = ?", (exp_id,))
@@ -352,8 +329,8 @@ def get_finance_summary(
     try:
         parsed_from = date.fromisoformat(d_from)
         parsed_to = date.fromisoformat(d_to)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid date format (expected YYYY-MM-DD)")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid date format (expected YYYY-MM-DD)") from exc
     if parsed_from > parsed_to:
         raise HTTPException(status_code=400, detail="date_from must not be after date_to")
     d_from = parsed_from.isoformat()

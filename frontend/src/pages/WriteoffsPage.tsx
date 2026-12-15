@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { Plus, Trash2, RotateCcw } from "lucide-react";
 import {
   useAppSettings,
@@ -15,7 +15,8 @@ import {
 } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
-import { PaginationBar, SortableTh, toggleSort } from "../components/TableControls";
+import { PaginationBar, SortableTh } from "../components/TableControls";
+import { toggleSort } from "../lib/table";
 import type { SortDir } from "../types/api";
 
 interface WriteoffDraftLine {
@@ -73,20 +74,23 @@ export function WriteoffsPage() {
 
   const [occurredAt, setOccurredAt] = useState(currentLocalDateTimeInput);
   const [defaultReason, setDefaultReason] = useState("");
-  const [lines, setLines] = useState<WriteoffDraftLine[]>([]);
+  const [rawLines, setRawLines] = useState<WriteoffDraftLine[]>(() => [
+    {
+      key: woSeq++,
+      item_id: "",
+      quantity: "",
+      reason: "",
+    },
+  ]);
 
-  useEffect(() => {
-    if (stockItems.length > 0 && lines.length === 0) {
-      setLines([
-        {
-          key: woSeq++,
-          item_id: String(stockItems[0].id),
-          quantity: "",
-          reason: "",
-        },
-      ]);
-    }
-  }, [stockItems, lines.length]);
+  const defaultItemId = stockItems[0] ? String(stockItems[0].id) : "";
+  const lines = useMemo(
+    () =>
+      rawLines.map((l) =>
+        l.item_id || !defaultItemId ? l : { ...l, item_id: defaultItemId },
+      ),
+    [rawLines, defaultItemId],
+  );
 
   const totalLoss = useMemo(() => {
     let sum = 0;
@@ -101,11 +105,11 @@ export function WriteoffsPage() {
   }, [lines, itemById]);
 
   const addLine = () => {
-    setLines((prev) => [
+    setRawLines((prev) => [
       ...prev,
       {
         key: woSeq++,
-        item_id: stockItems[0] ? String(stockItems[0].id) : "",
+        item_id: defaultItemId,
         quantity: "",
         reason: "",
       },
@@ -117,13 +121,17 @@ export function WriteoffsPage() {
     field: keyof Omit<WriteoffDraftLine, "key">,
     value: string,
   ) => {
-    setLines((prev) =>
-      prev.map((l) => (l.key === key ? { ...l, [field]: value } : l)),
+    setRawLines((prev) =>
+      prev.map((l) =>
+        l.key === key
+          ? { ...l, item_id: l.item_id || defaultItemId, [field]: value }
+          : l,
+      ),
     );
   };
 
   const removeLine = (key: number) => {
-    setLines((prev) => (prev.length > 1 ? prev.filter((l) => l.key !== key) : prev));
+    setRawLines((prev) => (prev.length > 1 ? prev.filter((l) => l.key !== key) : prev));
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -151,18 +159,14 @@ export function WriteoffsPage() {
       });
       setOccurredAt(currentLocalDateTimeInput());
       setDefaultReason("");
-      setLines(
-        stockItems[0]
-          ? [
-              {
-                key: woSeq++,
-                item_id: String(stockItems[0].id),
-                quantity: "",
-                reason: "",
-              },
-            ]
-          : [],
-      );
+      setRawLines([
+        {
+          key: woSeq++,
+          item_id: defaultItemId,
+          quantity: "",
+          reason: "",
+        },
+      ]);
       pushToast(t("toast.writeoffDone"), "success");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");

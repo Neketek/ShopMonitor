@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import math
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -19,9 +18,9 @@ from app.routers import (
     items,
     recipes,
     sales,
-    settings as settings_router,
     stock,
 )
+from app.routers import settings as settings_router
 
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 
@@ -52,13 +51,9 @@ def create_app() -> FastAPI:
     )
 
     @app.exception_handler(RequestValidationError)
-    async def validation_exception_handler(
-        _request: Request, exc: RequestValidationError
-    ) -> JSONResponse:
+    async def validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
         errors = _sanitize_json_value(exc.errors())
-        first_msg = (
-            errors[0].get("msg", "Validation error") if errors else "Validation error"
-        )
+        first_msg = errors[0].get("msg", "Validation error") if errors else "Validation error"
         return JSONResponse(
             status_code=422,
             content={"detail": first_msg, "errors": errors},
@@ -94,11 +89,7 @@ def create_app() -> FastAPI:
             )
 
         candidate = (FRONTEND_DIST / full_path).resolve()
-        if (
-            full_path
-            and candidate.is_file()
-            and FRONTEND_DIST.resolve() in candidate.parents
-        ):
+        if full_path and candidate.is_file() and FRONTEND_DIST.resolve() in candidate.parents:
             return FileResponse(candidate)
 
         return FileResponse(index_file)

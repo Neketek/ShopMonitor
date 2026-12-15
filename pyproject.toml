@@ -23,6 +23,7 @@ dependencies = [
 dev = [
     "pytest==8.3.5",
     "httpx==0.28.1",
+    "ruff>=0.17.7",
 ]
 
 [project.scripts]
@@ -35,3 +36,30 @@ packages = ["app"]
 [tool.uv]
 python-preference = "managed"
 python-downloads = "automatic"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+exclude = [".venv", ".tools", "frontend", "alembic/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.isort]
+known-third-party = ["alembic"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Depends",
+    "fastapi.Query",
+    "fastapi.File",
+    "fastapi.Form",
+    "fastapi.Path",
+    "fastapi.Body",
+    "fastapi.Header",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Standalone scripts add ROOT_DIR to sys.path before importing project modules
+"scripts/*.py" = ["E402"]
+"alembic/env.py" = ["E402"]

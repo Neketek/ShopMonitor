@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Modal } from "./Modal";
 import { CategorySelectWithCreate } from "./CategorySelectWithCreate";
@@ -35,7 +35,15 @@ interface RecipeModalProps {
 
 let rowSeq = 1;
 
-export function RecipeModal({
+export function RecipeModal(props: RecipeModalProps) {
+  if (!props.open) return null;
+  const formKey = props.recipe
+    ? `edit-${props.recipe.id}`
+    : `new-${props.initialValues?.name ?? ""}-${props.initialValues?.sale_price ?? ""}`;
+  return <RecipeModalForm key={formKey} {...props} />;
+}
+
+function RecipeModalForm({
   open,
   recipe,
   initialValues,
@@ -51,11 +59,33 @@ export function RecipeModal({
   const updateRecipe = useUpdateRecipe();
   const deleteRecipe = useDeleteRecipe();
 
-  const [name, setName] = useState("");
-  const [categoryId, setCategoryId] = useState("");
-  const [salePrice, setSalePrice] = useState("0");
-  const [notes, setNotes] = useState("");
-  const [rows, setRows] = useState<DraftRow[]>([]);
+  const [name, setName] = useState(recipe ? recipe.name : (initialValues?.name ?? ""));
+  const [categoryId, setCategoryId] = useState(
+    recipe
+      ? recipe.category_id != null
+        ? String(recipe.category_id)
+        : ""
+      : initialValues?.category_id != null
+        ? String(initialValues.category_id)
+        : "",
+  );
+  const [salePrice, setSalePrice] = useState(
+    recipe
+      ? String(recipe.sale_price)
+      : initialValues?.sale_price != null
+        ? String(initialValues.sale_price)
+        : "0",
+  );
+  const [notes, setNotes] = useState(recipe ? recipe.notes : "");
+  const [rows, setRows] = useState<DraftRow[]>(() =>
+    recipe && recipe.ingredients.length > 0
+      ? recipe.ingredients.map((ing) => ({
+          key: rowSeq++,
+          item_id: String(ing.item_id),
+          quantity: String(ing.quantity),
+        }))
+      : [{ key: rowSeq++, item_id: "", quantity: "" }],
+  );
   const [validationError, setValidationError] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState(false);
 
@@ -64,37 +94,6 @@ export function RecipeModal({
     () => new Map(items.map((i) => [i.id, i])),
     [items],
   );
-
-  useEffect(() => {
-    if (!open) return;
-    if (recipe) {
-      setName(recipe.name);
-      setCategoryId(recipe.category_id != null ? String(recipe.category_id) : "");
-      setSalePrice(String(recipe.sale_price));
-      setNotes(recipe.notes);
-      setRows(
-        recipe.ingredients.length > 0
-          ? recipe.ingredients.map((ing) => ({
-              key: rowSeq++,
-              item_id: String(ing.item_id),
-              quantity: String(ing.quantity),
-            }))
-          : [{ key: rowSeq++, item_id: "", quantity: "" }],
-      );
-    } else {
-      setName(initialValues?.name ?? "");
-      setCategoryId(
-        initialValues?.category_id != null ? String(initialValues.category_id) : "",
-      );
-      setSalePrice(
-        initialValues?.sale_price != null ? String(initialValues.sale_price) : "0",
-      );
-      setNotes("");
-      setRows([{ key: rowSeq++, item_id: "", quantity: "" }]);
-    }
-    setValidationError(null);
-    setSubmitted(false);
-  }, [open, recipe, initialValues]);
 
   const liveTotals = useMemo(() => {
     let cost = 0;

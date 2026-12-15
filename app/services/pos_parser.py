@@ -9,7 +9,6 @@ from typing import Any
 from fastapi import HTTPException
 from openpyxl import load_workbook
 
-
 EXCEL_EPOCH = datetime(1899, 12, 30)
 
 SUMMARY_LABELS = {
@@ -220,9 +219,7 @@ def _find_generic_columns(header_row: tuple[Any, ...]) -> dict[str, int] | None:
             qty_idx = i
         elif price_idx is None and any(k in text for k in ("ціна", "цена", "price")):
             price_idx = i
-        elif total_idx is None and any(
-            k in text for k in ("сума", "сумма", "total", "cost", "виторг")
-        ):
+        elif total_idx is None and any(k in text for k in ("сума", "сумма", "total", "cost", "виторг")):
             total_idx = i
 
     if name_idx is not None and qty_idx is not None:
@@ -266,16 +263,8 @@ def _parse_generic(all_rows: list[tuple[Any, ...]]) -> ParsedExcelResult:
             continue
 
         qty = _to_float(row[col_map["qty"]]) if col_map["qty"] < len(row) else None
-        price = (
-            _to_float(row[col_map["price"]])
-            if 0 <= col_map["price"] < len(row)
-            else None
-        )
-        total = (
-            _to_float(row[col_map["total"]])
-            if 0 <= col_map["total"] < len(row)
-            else None
-        )
+        price = _to_float(row[col_map["price"]]) if 0 <= col_map["price"] < len(row) else None
+        total = _to_float(row[col_map["total"]]) if 0 <= col_map["total"] < len(row) else None
 
         if qty is None or qty <= 0:
             skipped += 1
@@ -322,7 +311,7 @@ def parse_sales_excel(
         raise HTTPException(
             status_code=400,
             detail=f"Could not read Excel file (.xlsx expected): {exc}",
-        )
+        ) from exc
 
     try:
         ws = wb["Transactions"] if "Transactions" in wb.sheetnames else wb.active
@@ -336,9 +325,7 @@ def parse_sales_excel(
     # Detect UA Tax Office PRRO format by checking first 5 rows for WareName + Amount + Price
     for idx, row in enumerate(all_rows[:5]):
         header_map = {
-            _to_str(cell).lower(): col_i
-            for col_i, cell in enumerate(row)
-            if cell is not None and _to_str(cell)
+            _to_str(cell).lower(): col_i for col_i, cell in enumerate(row) if cell is not None and _to_str(cell)
         }
         if {"warename", "amount", "price"}.issubset(header_map.keys()):
             return _parse_ua_prro(all_rows[idx + 1 :], header_map, date_from, date_to)

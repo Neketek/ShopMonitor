@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+
 from fastapi import HTTPException
 
 from app.db import utc_now_iso
@@ -33,9 +34,7 @@ def _row_to_movement(row: sqlite3.Row) -> StockMovementResponse:
         unit_cost=round(float(row["unit_cost"]), 6),
         total_cost=round(float(row["total_cost"]), 4),
         sale_price_snapshot=(
-            round(float(row["sale_price_snapshot"]), 4)
-            if row["sale_price_snapshot"] is not None
-            else None
+            round(float(row["sale_price_snapshot"]), 4) if row["sale_price_snapshot"] is not None else None
         ),
         reason=row["reason"],
         is_reversed=bool(row["is_reversed"]),
@@ -134,21 +133,15 @@ def list_movements_paged(
     )
 
 
-def create_receipt_batch(
-    conn: sqlite3.Connection, payload: StockReceiptBatchInput
-) -> list[StockMovementResponse]:
+def create_receipt_batch(conn: sqlite3.Connection, payload: StockReceiptBatchInput) -> list[StockMovementResponse]:
     now = utc_now_iso()
     occurred_at = (payload.occurred_at or "").strip() or now
     created_ids: list[int] = []
 
     for line in payload.lines:
-        item = conn.execute(
-            "SELECT * FROM items WHERE id = ?", (line.item_id,)
-        ).fetchone()
+        item = conn.execute("SELECT * FROM items WHERE id = ?", (line.item_id,)).fetchone()
         if not item:
-            raise HTTPException(
-                status_code=404, detail=f"Item {line.item_id} not found"
-            )
+            raise HTTPException(status_code=404, detail=f"Item {line.item_id} not found")
         if not int(item["is_active"]):
             raise HTTPException(
                 status_code=400,
@@ -157,7 +150,10 @@ def create_receipt_batch(
         if not int(item["track_stock"]):
             raise HTTPException(
                 status_code=400,
-                detail=f"Cannot receive physical stock for utility item '{item['name']}'. Edit its cost directly in the catalog.",
+                detail=(
+                    f"Cannot receive physical stock for utility item '{item['name']}'. "
+                    "Edit its cost directly in the catalog."
+                ),
             )
 
         qty = float(line.quantity)
@@ -175,11 +171,7 @@ def create_receipt_batch(
             total_cost = round(unit_cost * qty, 4)
 
         new_stock = round(float(item["current_stock"]) + qty, 4)
-        new_sale = (
-            float(line.sale_price)
-            if line.sale_price is not None
-            else item["sale_price"]
-        )
+        new_sale = float(line.sale_price) if line.sale_price is not None else item["sale_price"]
 
         # Latest purchase price rule: update item's purchase_price to this delivery's unit_cost
         conn.execute(
@@ -231,21 +223,15 @@ def create_receipt_batch(
     return [_row_to_movement(r) for r in rows]
 
 
-def create_writeoff_batch(
-    conn: sqlite3.Connection, payload: WriteoffBatchInput
-) -> list[StockMovementResponse]:
+def create_writeoff_batch(conn: sqlite3.Connection, payload: WriteoffBatchInput) -> list[StockMovementResponse]:
     now = utc_now_iso()
     occurred_at = (payload.occurred_at or "").strip() or now
     created_ids: list[int] = []
 
     for line in payload.lines:
-        item = conn.execute(
-            "SELECT * FROM items WHERE id = ?", (line.item_id,)
-        ).fetchone()
+        item = conn.execute("SELECT * FROM items WHERE id = ?", (line.item_id,)).fetchone()
         if not item:
-            raise HTTPException(
-                status_code=404, detail=f"Item {line.item_id} not found"
-            )
+            raise HTTPException(status_code=404, detail=f"Item {line.item_id} not found")
         if not int(item["is_active"]):
             raise HTTPException(
                 status_code=400,
@@ -304,9 +290,7 @@ def create_writeoff_batch(
 
 
 def reverse_receipt(conn: sqlite3.Connection, movement_id: int) -> StockMovementResponse:
-    orig = conn.execute(
-        "SELECT * FROM stock_movements WHERE id = ?", (movement_id,)
-    ).fetchone()
+    orig = conn.execute("SELECT * FROM stock_movements WHERE id = ?", (movement_id,)).fetchone()
     if not orig:
         raise HTTPException(status_code=404, detail="Stock movement not found")
     if orig["movement_type"] not in ("receipt", "writeoff"):
@@ -317,16 +301,12 @@ def reverse_receipt(conn: sqlite3.Connection, movement_id: int) -> StockMovement
     if int(orig["is_reversed"]):
         raise HTTPException(status_code=409, detail="Movement is already reversed")
 
-    item = conn.execute(
-        "SELECT * FROM items WHERE id = ?", (orig["item_id"],)
-    ).fetchone()
+    item = conn.execute("SELECT * FROM items WHERE id = ?", (orig["item_id"],)).fetchone()
     if not item:
         raise HTTPException(status_code=404, detail="Item not found")
 
     now = utc_now_iso()
-    conn.execute(
-        "UPDATE stock_movements SET is_reversed = 1 WHERE id = ?", (movement_id,)
-    )
+    conn.execute("UPDATE stock_movements SET is_reversed = 1 WHERE id = ?", (movement_id,))
 
     delta = -float(orig["quantity_delta"])
     new_stock = round(float(item["current_stock"]) + delta, 4)

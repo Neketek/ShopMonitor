@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { Calculator } from "lucide-react";
 import { Modal } from "./Modal";
 import { CategorySelectWithCreate } from "./CategorySelectWithCreate";
@@ -22,7 +22,15 @@ interface ItemModalProps {
   onClose: () => void;
 }
 
-export function ItemModal({
+export function ItemModal(props: ItemModalProps) {
+  if (!props.open) return null;
+  const formKey = props.item
+    ? `edit-${props.item.id}`
+    : `new-${props.initialValues?.name ?? ""}-${props.initialValues?.item_type ?? ""}`;
+  return <ItemModalForm key={formKey} {...props} />;
+}
+
+function ItemModalForm({
   open,
   item,
   initialValues,
@@ -37,56 +45,36 @@ export function ItemModal({
   const updateItem = useUpdateItem();
   const deleteItem = useDeleteItem();
 
-  const [name, setName] = useState("");
-  const [itemType, setItemType] = useState<ItemType>("ingredient");
-  const [categoryId, setCategoryId] = useState("");
-  const [unitPreset, setUnitPreset] = useState<string>("g");
-  const [customUnit, setCustomUnit] = useState("");
-  const [currentStock, setCurrentStock] = useState("0");
-  const [minStock, setMinStock] = useState("0");
-  const [purchasePrice, setPurchasePrice] = useState("0");
-  const [salePrice, setSalePrice] = useState("");
-  const [notes, setNotes] = useState("");
+  const initType = item ? item.item_type : (initialValues?.item_type ?? "ingredient");
+  const initUnit = item
+    ? item.unit
+    : (initialValues?.unit ?? (initType === "resale" ? "pcs" : "g"));
+  const initUnitIsPreset = PRESET_UNITS.includes(initUnit as (typeof PRESET_UNITS)[number]);
+
+  const [name, setName] = useState(item ? item.name : (initialValues?.name ?? ""));
+  const [itemType, setItemType] = useState<ItemType>(initType);
+  const [categoryId, setCategoryId] = useState(
+    item?.category_id != null ? String(item.category_id) : "",
+  );
+  const [unitPreset, setUnitPreset] = useState<string>(
+    initUnitIsPreset ? initUnit : "__custom",
+  );
+  const [customUnit, setCustomUnit] = useState(initUnitIsPreset ? "" : initUnit);
+  const [currentStock, setCurrentStock] = useState(item ? String(item.current_stock) : "0");
+  const [minStock, setMinStock] = useState(item ? String(item.min_stock) : "0");
+  const [purchasePrice, setPurchasePrice] = useState(item ? String(item.purchase_price) : "0");
+  const [salePrice, setSalePrice] = useState(
+    item
+      ? item.sale_price != null
+        ? String(item.sale_price)
+        : ""
+      : initialValues?.sale_price != null
+        ? String(initialValues.sale_price)
+        : "",
+  );
+  const [notes, setNotes] = useState(item ? item.notes : "");
   const [packQty, setPackQty] = useState("");
   const [packTotal, setPackTotal] = useState("");
-
-  useEffect(() => {
-    if (!open) return;
-    if (item) {
-      setName(item.name);
-      setItemType(item.item_type);
-      setCategoryId(item.category_id != null ? String(item.category_id) : "");
-      const isPreset = PRESET_UNITS.includes(item.unit as (typeof PRESET_UNITS)[number]);
-      setUnitPreset(isPreset ? item.unit : "__custom");
-      setCustomUnit(isPreset ? "" : item.unit);
-      setCurrentStock(String(item.current_stock));
-      setMinStock(String(item.min_stock));
-      setPurchasePrice(String(item.purchase_price));
-      setSalePrice(item.sale_price != null ? String(item.sale_price) : "");
-      setNotes(item.notes);
-    } else {
-      const initType = initialValues?.item_type ?? "ingredient";
-      const initUnit =
-        initialValues?.unit ?? (initType === "resale" ? "pcs" : "g");
-      const isPreset = PRESET_UNITS.includes(
-        initUnit as (typeof PRESET_UNITS)[number],
-      );
-      setName(initialValues?.name ?? "");
-      setItemType(initType);
-      setCategoryId("");
-      setUnitPreset(isPreset ? initUnit : "__custom");
-      setCustomUnit(isPreset ? "" : initUnit);
-      setCurrentStock("0");
-      setMinStock("0");
-      setPurchasePrice("0");
-      setSalePrice(
-        initialValues?.sale_price != null ? String(initialValues.sale_price) : "",
-      );
-      setNotes("");
-    }
-    setPackQty("");
-    setPackTotal("");
-  }, [open, item, initialValues]);
 
   const isEdit = Boolean(item);
   const isUtility = itemType === "utility";

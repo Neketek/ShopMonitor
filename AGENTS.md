@@ -23,6 +23,10 @@ description: Project rules, architecture conventions, and workflow guidelines fo
 - **Bilingual UI (UA / EN):** Every user-facing string must be added to both `uk` and `en` in `frontend/src/lib/i18n.ts`. Never hardcode single-language labels in components.
 - **Currency-agnostic:** Never hardcode `$`, `₴`, or any currency symbol in UI components. Always format amounts via `formatMoney()` using `/api/settings` (default `$` / `USD`).
 - **Searchable, alphabetically sorted pickers:** Component/item selectors over growing catalog lists (e.g., recipe ingredients, stocktakes) must use locale-aware alphabetical sorting and search/filtering rather than plain unsorted `<select>` lists.
+- **Python style (Ruff):** Configured in `pyproject.toml` with `line-length = 120`, `target-version = "py312"`, and rules `E, F, I, UP, B, SIM`. Keep `alembic/versions/` excluded — never reformat already-released migrations.
+- **TypeScript / React style (ESLint):** Configured in `frontend/eslint.config.js` (`typescript-eslint`, `react-hooks`, `react-refresh`). Avoid synchronous `setState` inside `useEffect` (prefer keyed subcomponents, event-handler resets, or derived state), attach `{ cause: err }` when rethrowing caught errors, and keep non-component utilities in `frontend/src/lib/` rather than `.tsx` component files.
+- **Localized error messages:** All form validation and API errors shown to the user must be localized in both `uk` and `en` (`frontend/src/lib/errors.ts` & `i18n.ts`). Never expose raw English-only error popups when `uk` is selected.
+- **Server-side sorting & pagination:** Growing catalog/history tables must use server-side sorting and pagination (`PaginatedResponse[T]`, `SortableTh`, `PaginationBar`, `toggleSort` from `frontend/src/lib/table.ts`).
 
 ## 4. Domain & Accounting Rules
 - **Latest purchase price rule:** Recording a stock delivery updates `items.purchase_price` to the latest delivery's unit cost; recipe COGS recalculates live from current ingredient costs.
@@ -31,12 +35,19 @@ description: Project rules, architecture conventions, and workflow guidelines fo
 - **Immutable ledger & undo:** Every stock-affecting operation (receipts, sales, write-offs, stocktakes) writes immutable `stock_movements` entries and must support clean reversal/undo.
 - **POS Excel import:** Primary bulk data input (based on UA Tax Office ПРРО exports in `examples/`). Always skip non-sale fiscal events (`OpenShift`, `CloseShift`, `ServiceDeposit`, `ServiceIssue`, `Offline*`, `Revoked`, `Storned`), track `NumFiscal` to warn on duplicate imports, persist POS name aliases in `pos_name_mappings`, preserve staged import state across route navigation, and support on-the-fly recipe/item creation with a refresh/rematch action.
 
-## 5. Verification Checklist
-- Run backend & migration tests after Python changes:
+## 5. Packaging, Setup & Git Remotes
+- **SSH dev remote vs. HTTPS public URL:** Keep the local development git remote (`origin`) on SSH (`git@github.com:Neketek/ShopMonitor.git`). Use the public HTTPS URL (`https://github.com/Neketek/ShopMonitor.git`) strictly as the default in `scripts/setup.ps1` and `scripts/updater.py`. Never overwrite the local SSH remote with HTTPS, and keep automatic updates disabled whenever the configured remote uses SSH.
+- **Stdlib-only launcher & updater:** `scripts/launcher.py` and `scripts/updater.py` must depend strictly on the Python standard library (no `.venv` / third-party imports) so the desktop launcher can open cleanly in **Install** mode when `.venv` is missing. Keep full OS prerequisite installation (`git`, `node`, repo clone) in `scripts/setup.ps1`, not in `scripts/launcher.py`.
+- **Visible download constants & isolated Python:** Keep all direct download URLs and `winget` package IDs as clearly visible constants at the top of `scripts/setup.ps1` and `scripts/updater.py`. Install `uv` and a project-local Python copy under `.tools/` (`UV_PYTHON_INSTALL_DIR`, `UV_PYTHON_PREFERENCE=only-managed`) so `.venv` never relies on a global system Python.
+
+## 6. Verification Checklist
+- Lint, format-check, and run backend & migration tests after Python changes:
   ```powershell
+  .venv\Scripts\ruff.exe check .
+  .venv\Scripts\ruff.exe format --check .
   .venv\Scripts\python.exe -m pytest -v
   ```
-- Typecheck and build frontend after React/TS/CSS changes:
+- Lint, typecheck, and build frontend after React/TS/CSS changes:
   ```powershell
-  Set-Location frontend; npm run build
+  Set-Location frontend; npm run lint; npm run build
   ```

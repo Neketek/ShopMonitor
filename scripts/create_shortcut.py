@@ -4,6 +4,7 @@ Usage:
     .venv\\Scripts\\python.exe scripts/create_shortcut.py
     .venv\\Scripts\\python.exe scripts/create_shortcut.py --desktop --start-menu
 """
+
 from __future__ import annotations
 
 import argparse
@@ -102,12 +103,10 @@ def generate_icon(path: Path = ICON_PATH) -> Path:
     header = struct.pack("<HHH", 0, 1, len(sizes))
     offset = 6 + 16 * len(sizes)
     directory = bytearray()
-    for s, png_data in zip(sizes, images):
+    for s, png_data in zip(sizes, images, strict=True):
         w = 0 if s >= 256 else s
         h = 0 if s >= 256 else s
-        directory.extend(
-            struct.pack("<BBBBHHII", w, h, 0, 0, 1, 32, len(png_data), offset)
-        )
+        directory.extend(struct.pack("<BBBBHHII", w, h, 0, 0, 1, 32, len(png_data), offset))
         offset += len(png_data)
 
     path.write_bytes(header + bytes(directory) + b"".join(images))
@@ -168,9 +167,7 @@ def create_windows_shortcut(shortcut_path: Path, icon_path: Path = ICON_PATH) ->
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Create ShopMonitor Windows shortcut(s) pinnable to the taskbar."
-    )
+    parser = argparse.ArgumentParser(description="Create ShopMonitor Windows shortcut(s) pinnable to the taskbar.")
     parser.add_argument(
         "--desktop",
         action="store_true",
@@ -206,14 +203,7 @@ def main() -> None:
         targets.append(Path.home() / "Desktop" / "ShopMonitor.lnk")
     if args.start_menu:
         appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
-        targets.append(
-            appdata
-            / "Microsoft"
-            / "Windows"
-            / "Start Menu"
-            / "Programs"
-            / "ShopMonitor.lnk"
-        )
+        targets.append(appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "ShopMonitor.lnk")
     if not targets:
         # Default: create in project root for easy pinning/copying
         targets.append(ROOT_DIR / "ShopMonitor.lnk")

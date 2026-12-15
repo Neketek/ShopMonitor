@@ -1,31 +1,32 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { Download } from "lucide-react";
 import { useAppSettings, useUpdateSettings } from "../lib/queries";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
-import type { CurrencyPosition, LanguageCode } from "../types/api";
+import type { AppSettings, CurrencyPosition, LanguageCode } from "../types/api";
 
 export function SettingsPage() {
-  const { t } = useT();
   const { data: settings } = useAppSettings();
+  const settingsKey = settings
+    ? `${settings.shop_name}|${settings.currency_symbol}|${settings.currency_name}|${settings.currency_position}|${settings.default_language}`
+    : "default";
+  return <SettingsForm key={settingsKey} settings={settings} />;
+}
+
+function SettingsForm({ settings }: { settings?: AppSettings }) {
+  const { t } = useT();
   const updateSettings = useUpdateSettings();
   const pushToast = useUiStore((s) => s.pushToast);
 
-  const [shopName, setShopName] = useState("Coffee Shop");
-  const [currencySymbol, setCurrencySymbol] = useState("$");
-  const [currencyName, setCurrencyName] = useState("USD");
-  const [currencyPosition, setCurrencyPosition] =
-    useState<CurrencyPosition>("prefix");
-  const [defaultLanguage, setDefaultLanguage] = useState<LanguageCode>("uk");
-
-  useEffect(() => {
-    if (!settings) return;
-    setShopName(settings.shop_name);
-    setCurrencySymbol(settings.currency_symbol);
-    setCurrencyName(settings.currency_name);
-    setCurrencyPosition(settings.currency_position);
-    setDefaultLanguage(settings.default_language);
-  }, [settings]);
+  const [shopName, setShopName] = useState(settings?.shop_name ?? "Coffee Shop");
+  const [currencySymbol, setCurrencySymbol] = useState(settings?.currency_symbol ?? "$");
+  const [currencyName, setCurrencyName] = useState(settings?.currency_name ?? "USD");
+  const [currencyPosition, setCurrencyPosition] = useState<CurrencyPosition>(
+    settings?.currency_position ?? "prefix",
+  );
+  const [defaultLanguage, setDefaultLanguage] = useState<LanguageCode>(
+    settings?.default_language ?? "uk",
+  );
 
   const preview =
     currencyPosition === "suffix"

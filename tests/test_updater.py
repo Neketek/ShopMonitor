@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+
 import pytest
 
 from app.config import settings
@@ -26,9 +27,7 @@ from scripts.updater import (
 )
 
 
-def test_updater_version_placeholder_and_backup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_updater_version_placeholder_and_backup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert get_app_version() != "unknown"
     assert DEFAULT_REPO_URL == "https://github.com/Neketek/ShopMonitor.git"
     assert is_placeholder_url(DEFAULT_REPO_URL) is False
@@ -52,9 +51,7 @@ def test_updater_version_placeholder_and_backup(
     assert bkp.read_bytes().startswith(b"SQLite format 3\x00")
 
 
-def test_local_uv_config_venv_detection_and_install_flow(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_local_uv_config_venv_detection_and_install_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Venv detection switches Install vs Update mode
     assert has_venv(tmp_path) is False
     venv_py = get_venv_python(tmp_path)
@@ -116,9 +113,7 @@ def test_local_uv_config_venv_detection_and_install_flow(
     # 2. uv sync --managed-python
     sync_cmd, sync_env = install_cmds[1]
     assert sync_cmd == [str(fake_uv), "sync", "--managed-python"]
-    assert sync_env is not None and sync_env["UV_PYTHON_INSTALL_DIR"] == str(
-        install_root / ".tools" / "python"
-    )
+    assert sync_env is not None and sync_env["UV_PYTHON_INSTALL_DIR"] == str(install_root / ".tools" / "python")
 
     # 3. DB migrations via freshly created .venv python
     mig_cmd, _ = install_cmds[2]
@@ -144,9 +139,7 @@ def test_setup_ps1_exposes_top_level_download_constants() -> None:
 
 
 def test_shortcut_prefers_local_managed_pythonw(tmp_path: Path) -> None:
-    local_pyw = (
-        tmp_path / ".tools" / "python" / "cpython-3.12.10-windows-x86_64-none" / "pythonw.exe"
-    )
+    local_pyw = tmp_path / ".tools" / "python" / "cpython-3.12.10-windows-x86_64-none" / "pythonw.exe"
     local_pyw.parent.mkdir(parents=True, exist_ok=True)
     local_pyw.write_bytes(b"")
 
@@ -182,9 +175,7 @@ def test_remote_commit_comparison_and_update_with_backup_and_migration(
         env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["git", "remote", "get-url"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout="https://github.com/Neketek/ShopMonitor.git\n", stderr=""
-            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/Neketek/ShopMonitor.git\n", stderr="")
         if cmd[:2] == ["git", "fetch"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--short", "HEAD"]:

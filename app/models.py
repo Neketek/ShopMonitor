@@ -1,4 +1,5 @@
 """SQLAlchemy 2.0 declarative schema models (single source of truth for Alembic)."""
+
 from __future__ import annotations
 
 from sqlalchemy import (
@@ -13,7 +14,6 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-
 
 NAMING_CONVENTION = {
     "ix": "ix_%(column_0_label)s",
@@ -39,9 +39,7 @@ class CategoryModel(Base):
     __tablename__ = "categories"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(
-        String(80, collation="NOCASE"), nullable=False, unique=True
-    )
+    name: Mapped[str] = mapped_column(String(80, collation="NOCASE"), nullable=False, unique=True)
     notes: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
     created_at: Mapped[str] = mapped_column(Text, nullable=False)
     updated_at: Mapped[str] = mapped_column(Text, nullable=False)
@@ -64,9 +62,7 @@ class ItemModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(
-        String(120, collation="NOCASE"), nullable=False, unique=True
-    )
+    name: Mapped[str] = mapped_column(String(120, collation="NOCASE"), nullable=False, unique=True)
     item_type: Mapped[str] = mapped_column(Text, nullable=False)
     category_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("categories.id", ondelete="SET NULL"), nullable=True
@@ -92,9 +88,7 @@ class RecipeModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(
-        String(120, collation="NOCASE"), nullable=False, unique=True
-    )
+    name: Mapped[str] = mapped_column(String(120, collation="NOCASE"), nullable=False, unique=True)
     category_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("categories.id", ondelete="SET NULL"), nullable=True
     )
@@ -115,12 +109,8 @@ class RecipeIngredientModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    recipe_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("recipes.id", ondelete="CASCADE"), nullable=False
-    )
-    item_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("items.id", ondelete="RESTRICT"), nullable=False
-    )
+    recipe_id: Mapped[int] = mapped_column(Integer, ForeignKey("recipes.id", ondelete="CASCADE"), nullable=False)
+    item_id: Mapped[int] = mapped_column(Integer, ForeignKey("items.id", ondelete="RESTRICT"), nullable=False)
     quantity: Mapped[float] = mapped_column(Float, nullable=False)
 
 
@@ -144,9 +134,7 @@ class StockMovementModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    item_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("items.id", ondelete="RESTRICT"), nullable=False
-    )
+    item_id: Mapped[int] = mapped_column(Integer, ForeignKey("items.id", ondelete="RESTRICT"), nullable=False)
     movement_type: Mapped[str] = mapped_column(Text, nullable=False)
     quantity_delta: Mapped[float] = mapped_column(Float, nullable=False)
     unit_cost: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
@@ -162,14 +150,10 @@ class StockMovementModel(Base):
 
 class PosNameMappingModel(Base):
     __tablename__ = "pos_name_mappings"
-    __table_args__ = (
-        CheckConstraint("target_type IN ('recipe', 'item')", name="target_type"),
-    )
+    __table_args__ = (CheckConstraint("target_type IN ('recipe', 'item')", name="target_type"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    pos_name: Mapped[str] = mapped_column(
-        String(200, collation="NOCASE"), nullable=False, unique=True
-    )
+    pos_name: Mapped[str] = mapped_column(String(200, collation="NOCASE"), nullable=False, unique=True)
     target_type: Mapped[str] = mapped_column(Text, nullable=False)
     target_id: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[str] = mapped_column(Text, nullable=False)
@@ -211,9 +195,7 @@ class SalesLineModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    batch_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("sales_batches.id", ondelete="CASCADE"), nullable=False
-    )
+    batch_id: Mapped[int] = mapped_column(Integer, ForeignKey("sales_batches.id", ondelete="CASCADE"), nullable=False)
     pos_name: Mapped[str] = mapped_column(Text, nullable=False)
     target_type: Mapped[str | None] = mapped_column(Text, nullable=True)
     target_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -229,9 +211,7 @@ class ImportedFiscalReceiptModel(Base):
     __tablename__ = "imported_fiscal_receipts"
 
     num_fiscal: Mapped[str] = mapped_column(Text, primary_key=True)
-    batch_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("sales_batches.id", ondelete="CASCADE"), nullable=False
-    )
+    batch_id: Mapped[int] = mapped_column(Integer, ForeignKey("sales_batches.id", ondelete="CASCADE"), nullable=False)
     created_at: Mapped[str] = mapped_column(Text, nullable=False)
 
 
@@ -257,12 +237,8 @@ class StocktakeLineModel(Base):
     __table_args__ = (Index("idx_stocktake_lines_st", "stocktake_id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    stocktake_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("stocktakes.id", ondelete="CASCADE"), nullable=False
-    )
-    item_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("items.id", ondelete="RESTRICT"), nullable=False
-    )
+    stocktake_id: Mapped[int] = mapped_column(Integer, ForeignKey("stocktakes.id", ondelete="CASCADE"), nullable=False)
+    item_id: Mapped[int] = mapped_column(Integer, ForeignKey("items.id", ondelete="RESTRICT"), nullable=False)
     item_name: Mapped[str] = mapped_column(Text, nullable=False)
     item_unit: Mapped[str] = mapped_column(Text, nullable=False)
     expected_qty: Mapped[float] = mapped_column(Float, nullable=False)

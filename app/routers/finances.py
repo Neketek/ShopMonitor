@@ -24,9 +24,7 @@ def get_summary(
     date_to: str | None = Query(default=None),
 ) -> FinanceSummaryResponse:
     with db_session() as conn:
-        return finance_service.get_finance_summary(
-            conn, date_from=date_from, date_to=date_to
-        )
+        return finance_service.get_finance_summary(conn, date_from=date_from, date_to=date_to)
 
 
 @router.get("/revenues", response_model=list[DailyRevenueResponse])
@@ -35,9 +33,7 @@ def list_revenues(
     date_to: str | None = Query(default=None),
 ) -> list[DailyRevenueResponse]:
     with db_session() as conn:
-        return finance_service.list_daily_revenues(
-            conn, date_from=date_from, date_to=date_to
-        )
+        return finance_service.list_daily_revenues(conn, date_from=date_from, date_to=date_to)
 
 
 @router.get("/revenues/paged", response_model=PaginatedResponse[DailyRevenueResponse])
@@ -81,9 +77,7 @@ def list_expenses(
     category: str | None = Query(default=None),
 ) -> list[OperatingExpenseResponse]:
     with db_session() as conn:
-        return finance_service.list_expenses(
-            conn, date_from=date_from, date_to=date_to, category=category
-        )
+        return finance_service.list_expenses(conn, date_from=date_from, date_to=date_to, category=category)
 
 
 @router.get("/expenses/paged", response_model=PaginatedResponse[OperatingExpenseResponse])
@@ -116,9 +110,7 @@ def create_expense(payload: OperatingExpenseCreateInput) -> OperatingExpenseResp
 
 
 @router.patch("/expenses/{exp_id}", response_model=OperatingExpenseResponse)
-def update_expense(
-    exp_id: int, payload: OperatingExpenseUpdateInput
-) -> OperatingExpenseResponse:
+def update_expense(exp_id: int, payload: OperatingExpenseUpdateInput) -> OperatingExpenseResponse:
     with db_session() as conn:
         return finance_service.update_expense(conn, exp_id, payload)
 

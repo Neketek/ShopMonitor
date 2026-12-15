@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { Pencil, Trash2, X } from "lucide-react";
 import {
   useAppSettings,
@@ -14,7 +14,8 @@ import {
 import { formatMoney, formatNumber } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
-import { PaginationBar, SortableTh, toggleSort } from "../components/TableControls";
+import { PaginationBar, SortableTh } from "../components/TableControls";
+import { toggleSort } from "../lib/table";
 import type {
   DailyRevenue,
   ExpenseCategory,
@@ -75,15 +76,6 @@ export function FinancesPage() {
   const [expPageSize, setExpPageSize] = useState(20);
   const [expSortBy, setExpSortBy] = useState("expense_date");
   const [expSortDir, setExpSortDir] = useState<SortDir>("desc");
-
-  useEffect(() => {
-    setRevPage(1);
-    setExpPage(1);
-  }, [month]);
-
-  useEffect(() => {
-    setExpPage(1);
-  }, [catFilter]);
 
   const { data: summary } = useFinanceSummary(dateFrom, dateTo);
   const { data: pagedRevenues, isFetching: revFetching } = useDailyRevenuesPaged({
@@ -317,7 +309,11 @@ export function FinancesPage() {
           <input
             type="month"
             value={month}
-            onChange={(e) => setMonth(e.target.value)}
+            onChange={(e) => {
+              setMonth(e.target.value);
+              setRevPage(1);
+              setExpPage(1);
+            }}
             className="h-9 rounded-lg border border-stone-300 bg-white px-3 text-sm"
           />
         </div>
@@ -733,7 +729,10 @@ export function FinancesPage() {
                   <button
                     key={cat || "all"}
                     type="button"
-                    onClick={() => setCatFilter(cat)}
+                    onClick={() => {
+                      setCatFilter(cat);
+                      setExpPage(1);
+                    }}
                     className={`rounded-md px-3 py-1.5 text-xs font-medium ${
                       catFilter === cat
                         ? "bg-espresso-100 font-semibold text-espresso-800"

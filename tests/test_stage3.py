@@ -185,7 +185,10 @@ def test_daily_revenues_operating_expenses_and_summary(client: TestClient) -> No
             "receipts_count": 30,
         },
     ).json()
-    assert len(client.get("/api/finances/revenues", params={"date_from": "2026-05-01", "date_to": "2026-05-31"}).json()) == 2
+    assert (
+        len(client.get("/api/finances/revenues", params={"date_from": "2026-05-01", "date_to": "2026-05-31"}).json())
+        == 2
+    )
 
     # Create operating expenses in all 3 categories
     e_rent = client.post(

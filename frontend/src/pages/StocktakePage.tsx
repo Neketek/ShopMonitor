@@ -24,7 +24,8 @@ import {
 } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
-import { PaginationBar, SortableTh, toggleSort } from "../components/TableControls";
+import { PaginationBar, SortableTh } from "../components/TableControls";
+import { toggleSort } from "../lib/table";
 import type { ItemType, SortDir } from "../types/api";
 
 type StocktakeTab = "new" | "history" | "report";

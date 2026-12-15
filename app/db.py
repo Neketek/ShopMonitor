@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Iterator
 
 from alembic import command
 from alembic.config import Config
@@ -12,7 +12,6 @@ from sqlalchemy import create_engine
 
 from app.config import BASE_DIR, settings
 from app.models import Base
-
 
 INITIAL_REVISION = "0001_initial_schema"
 
@@ -26,7 +25,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
 
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 
 def get_db_path() -> Path:
@@ -72,12 +71,7 @@ def _is_legacy_untracked_db(db_path: Path) -> bool:
         return False
     conn = sqlite3.connect(str(db_path))
     try:
-        tables = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            ).fetchall()
-        }
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
     finally:
         conn.close()
     return "items" in tables and "alembic_version" not in tables

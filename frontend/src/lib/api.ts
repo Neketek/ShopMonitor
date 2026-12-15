@@ -48,7 +48,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     });
   } catch (err) {
     const raw = err instanceof Error ? err.message : "Failed to fetch";
-    throw new Error(localizeErrorMessage(raw, lang));
+    throw new Error(localizeErrorMessage(raw, lang), { cause: err });
   }
 
   if (res.status === 204) {
@@ -239,7 +239,7 @@ export const api = {
       });
     } catch (err) {
       const raw = err instanceof Error ? err.message : "Failed to fetch";
-      throw new Error(localizeErrorMessage(raw, lang));
+      throw new Error(localizeErrorMessage(raw, lang), { cause: err });
     }
     const text = await res.text();
     let data: unknown = null;

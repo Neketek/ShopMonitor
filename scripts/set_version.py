@@ -13,6 +13,7 @@ Usage:
     .venv\\Scripts\\python.exe scripts/set_version.py --current
     .venv\\Scripts\\python.exe scripts/set_version.py --check
 """
+
 from __future__ import annotations
 
 import argparse
@@ -33,9 +34,7 @@ def normalize_version(raw: str) -> str:
     if cleaned.startswith(("v", "V")):
         cleaned = cleaned[1:]
     if not SEMVER_RE.fullmatch(cleaned):
-        raise ValueError(
-            f"Invalid version '{raw}'. Expected SemVer format like 1.0.2 or 1.1.0-rc.1."
-        )
+        raise ValueError(f"Invalid version '{raw}'. Expected SemVer format like 1.0.2 or 1.1.0-rc.1.")
     return cleaned
 
 
@@ -187,9 +186,7 @@ def set_version(
                 text=True,
             )
             if res.returncode != 0:
-                raise RuntimeError(
-                    f"uv lock --offline failed: {res.stderr.strip() or res.stdout.strip()}"
-                )
+                raise RuntimeError(f"uv lock --offline failed: {res.stderr.strip() or res.stdout.strip()}")
             updated_files.append("uv.lock")
 
     return updated_files

@@ -8,8 +8,10 @@ Launch via:
     .venv\\Scripts\\pythonw.exe scripts\\launcher.py
     uv run python scripts/launcher.py
 """
+
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import socket
@@ -18,10 +20,10 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox, scrolledtext
-import webbrowser
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -67,7 +69,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "updateFailed": "Помилка оновлення",
         "installFailed": "Помилка встановлення",
         "popupUpdateDoneTitle": "Оновлення завершено",
-        "popupUpdateDoneBody": "ShopMonitor успішно оновлено ({old} → {new}).\nБазу даних оновлено та застосовано міграції.",
+        "popupUpdateDoneBody": (
+            "ShopMonitor успішно оновлено ({old} → {new}).\nБазу даних оновлено та застосовано міграції."
+        ),
         "popupBackupLine": "Резервна копія БД: {path}",
         "popupUpToDateTitle": "Актуальна версія",
         "popupUpToDateBody": "Ви вже використовуєте останню версію ShopMonitor (v{version} @ {commit}).",
@@ -105,7 +109,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "updateFailed": "Update failed",
         "installFailed": "Installation failed",
         "popupUpdateDoneTitle": "Update Complete",
-        "popupUpdateDoneBody": "ShopMonitor has been updated ({old} → {new}).\nDatabase backup and migrations completed.",
+        "popupUpdateDoneBody": (
+            "ShopMonitor has been updated ({old} → {new}).\nDatabase backup and migrations completed."
+        ),
         "popupBackupLine": "Database backup: {path}",
         "popupUpToDateTitle": "Up to Date",
         "popupUpToDateBody": "You are already on the latest version of ShopMonitor (v{version} @ {commit}).",
@@ -137,14 +143,10 @@ def _read_dotenv_values() -> dict[str, str]:
 
 def _get_host_and_port() -> tuple[str, int]:
     dotenv = _read_dotenv_values()
-    host = os.environ.get(
-        "SHOPMONITOR_HOST", dotenv.get("SHOPMONITOR_HOST", "127.0.0.1")
-    ).strip()
+    host = os.environ.get("SHOPMONITOR_HOST", dotenv.get("SHOPMONITOR_HOST", "127.0.0.1")).strip()
     if host in ("0.0.0.0", "::", ""):
         host = "127.0.0.1"
-    raw_port = os.environ.get(
-        "SHOPMONITOR_PORT", dotenv.get("SHOPMONITOR_PORT", "8000")
-    ).strip()
+    raw_port = os.environ.get("SHOPMONITOR_PORT", dotenv.get("SHOPMONITOR_PORT", "8000")).strip()
     try:
         port = int(raw_port)
     except ValueError:
@@ -155,17 +157,13 @@ def _get_host_and_port() -> tuple[str, int]:
 class ShopMonitorLauncher:
     def __init__(self) -> None:
         if os.name == "nt":
-            try:
-                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                    "ShopMonitor.Launcher.1"
-                )
-            except Exception:
-                pass
+            with contextlib.suppress(Exception):
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ShopMonitor.Launcher.1")
 
         self.lang = "uk"
         self.server_proc: subprocess.Popen[str] | None = None
         self.busy_mode: str | None = None  # "install" | "update" | None
-        # Remote check status: "idle" | "checking" | "up_to_date" | "available" | "check_failed" | "updated" | "ssh_disabled" | "error"
+        # Remote status: idle | checking | up_to_date | available | check_failed | updated | ssh_disabled | error
         self.remote_status: str = "idle"
         self.remote_commits_behind: int = 0
         self.remote_short_commit: str = ""
@@ -180,10 +178,8 @@ class ShopMonitorLauncher:
 
         ico_path = ROOT_DIR / "assets" / "shopmonitor.ico"
         if ico_path.exists():
-            try:
+            with contextlib.suppress(Exception):
                 self.root.iconbitmap(str(ico_path))
-            except Exception:
-                pass
 
         if self.ssh_remote:
             self.remote_status = "ssh_disabled"
@@ -393,14 +389,8 @@ class ShopMonitorLauncher:
         elif self.remote_status == "up_to_date":
             self.status_lbl.config(text=f"✓ {self.t('statusUpToDate')}", fg="#246c49")
         elif self.remote_status == "available":
-            suffix = (
-                f" ({self.remote_commits_behind})"
-                if self.remote_commits_behind > 0
-                else ""
-            )
-            self.status_lbl.config(
-                text=f"⬆ {self.t('statusUpdateAvailable')}{suffix}", fg="#b45309"
-            )
+            suffix = f" ({self.remote_commits_behind})" if self.remote_commits_behind > 0 else ""
+            self.status_lbl.config(text=f"⬆ {self.t('statusUpdateAvailable')}{suffix}", fg="#b45309")
         elif self.remote_status == "updated":
             self.status_lbl.config(text=f"✓ {self.t('statusUpdateDone')}", fg="#246c49")
         elif self.remote_status == "ssh_disabled":
@@ -419,9 +409,7 @@ class ShopMonitorLauncher:
 
         self.subtitle_lbl.config(text=self.t("subtitle"))
         self.lang_btn.config(text="EN" if self.lang == "uk" else "UA")
-        self.version_lbl.config(
-            text=f"{self.t('version')}: v{get_app_version()} ({get_git_short_commit()})"
-        )
+        self.version_lbl.config(text=f"{self.t('version')}: v{get_app_version()} ({get_git_short_commit()})")
         self.log_title_lbl.config(text=self.t("logTitle"))
 
         if is_running:
@@ -451,9 +439,7 @@ class ShopMonitorLauncher:
         if installed and self.ssh_remote:
             self.ssh_notice_lbl.config(text=self.t("sshNotice"))
             if not self.ssh_notice_lbl.winfo_ismapped():
-                self.ssh_notice_lbl.pack(
-                    fill="x", pady=(0, 6), before=self.log_title_lbl
-                )
+                self.ssh_notice_lbl.pack(fill="x", pady=(0, 6), before=self.log_title_lbl)
         elif self.ssh_notice_lbl.winfo_ismapped():
             self.ssh_notice_lbl.pack_forget()
 
@@ -514,9 +500,7 @@ class ShopMonitorLauncher:
                 cursor="hand2",
             )
 
-        self.run_btn.config(
-            state="disabled" if (is_busy or not installed) else "normal"
-        )
+        self.run_btn.config(state="disabled" if (is_busy or not installed) else "normal")
 
     def _check_updates_on_startup(self) -> None:
         if self.busy_mode is not None or not has_venv() or self.ssh_remote:
@@ -681,16 +665,10 @@ class ShopMonitorLauncher:
                     self.remote_status = "error"
                     self._refresh_texts()
                     self.status_lbl.config(
-                        text=self.t(
-                            "installFailed" if mode == "install" else "updateFailed"
-                        ),
+                        text=self.t("installFailed" if mode == "install" else "updateFailed"),
                         fg="#b42318",
                     )
-                    popup_title = self.t(
-                        "popupInstallErrorTitle"
-                        if mode == "install"
-                        else "popupErrorTitle"
-                    )
+                    popup_title = self.t("popupInstallErrorTitle" if mode == "install" else "popupErrorTitle")
                     messagebox.showerror(popup_title, error_msg, parent=self.root)
                     return
 

@@ -4,6 +4,7 @@ Usage:
     .venv\\Scripts\\python.exe scripts/seed_demo.py
     .venv\\Scripts\\python.exe scripts/seed_demo.py --reset
 """
+
 from __future__ import annotations
 
 import argparse
@@ -20,7 +21,6 @@ from app.services.categories import create_category
 from app.services.items import create_item
 from app.services.recipes import create_recipe
 
-
 SAMPLE_CATEGORIES: list[dict] = [
     {"name": "Кава", "notes": "Кавові напої та зерно"},
     {"name": "Напої", "notes": "Какао, чай, вода"},
@@ -33,27 +33,192 @@ SAMPLE_CATEGORIES: list[dict] = [
 
 SAMPLE_ITEMS: list[dict] = [
     # Ingredients
-    {"name": "Кава зернова (100% Арабіка)", "item_type": "ingredient", "category": "Кава", "unit": "g", "current_stock": 3000, "purchase_price": 0.028, "min_stock": 500, "notes": "1 kg bag"},
-    {"name": "Молоко 2.5%", "item_type": "ingredient", "category": "Молочні продукти", "unit": "ml", "current_stock": 12000, "purchase_price": 0.0014, "min_stock": 2000, "notes": "1L carton"},
-    {"name": "Молоко рослинне / безлактозне", "item_type": "ingredient", "category": "Молочні продукти", "unit": "ml", "current_stock": 3000, "purchase_price": 0.0032, "min_stock": 1000, "notes": "Oat / lactose-free"},
-    {"name": "Вершки 10%", "item_type": "ingredient", "category": "Молочні продукти", "unit": "ml", "current_stock": 2000, "purchase_price": 0.0045, "min_stock": 500, "notes": "For Raf"},
-    {"name": "Сироп (базовий)", "item_type": "ingredient", "category": "Сиропи та добавки", "unit": "ml", "current_stock": 1400, "purchase_price": 0.012, "min_stock": 300, "notes": "700ml bottle"},
-    {"name": "Вода фільтрована", "item_type": "ingredient", "category": "Напої", "unit": "ml", "current_stock": 38000, "purchase_price": 0.00015, "min_stock": 5000, "notes": "19L jug"},
-    {"name": "Какао-порошок", "item_type": "ingredient", "category": "Напої", "unit": "g", "current_stock": 1000, "purchase_price": 0.02, "min_stock": 200, "notes": ""},
-    {"name": "Цукор (стік)", "item_type": "ingredient", "category": "Сиропи та добавки", "unit": "pcs", "current_stock": 400, "purchase_price": 0.02, "min_stock": 100, "notes": ""},
+    {
+        "name": "Кава зернова (100% Арабіка)",
+        "item_type": "ingredient",
+        "category": "Кава",
+        "unit": "g",
+        "current_stock": 3000,
+        "purchase_price": 0.028,
+        "min_stock": 500,
+        "notes": "1 kg bag",
+    },
+    {
+        "name": "Молоко 2.5%",
+        "item_type": "ingredient",
+        "category": "Молочні продукти",
+        "unit": "ml",
+        "current_stock": 12000,
+        "purchase_price": 0.0014,
+        "min_stock": 2000,
+        "notes": "1L carton",
+    },
+    {
+        "name": "Молоко рослинне / безлактозне",
+        "item_type": "ingredient",
+        "category": "Молочні продукти",
+        "unit": "ml",
+        "current_stock": 3000,
+        "purchase_price": 0.0032,
+        "min_stock": 1000,
+        "notes": "Oat / lactose-free",
+    },
+    {
+        "name": "Вершки 10%",
+        "item_type": "ingredient",
+        "category": "Молочні продукти",
+        "unit": "ml",
+        "current_stock": 2000,
+        "purchase_price": 0.0045,
+        "min_stock": 500,
+        "notes": "For Raf",
+    },
+    {
+        "name": "Сироп (базовий)",
+        "item_type": "ingredient",
+        "category": "Сиропи та добавки",
+        "unit": "ml",
+        "current_stock": 1400,
+        "purchase_price": 0.012,
+        "min_stock": 300,
+        "notes": "700ml bottle",
+    },
+    {
+        "name": "Вода фільтрована",
+        "item_type": "ingredient",
+        "category": "Напої",
+        "unit": "ml",
+        "current_stock": 38000,
+        "purchase_price": 0.00015,
+        "min_stock": 5000,
+        "notes": "19L jug",
+    },
+    {
+        "name": "Какао-порошок",
+        "item_type": "ingredient",
+        "category": "Напої",
+        "unit": "g",
+        "current_stock": 1000,
+        "purchase_price": 0.02,
+        "min_stock": 200,
+        "notes": "",
+    },
+    {
+        "name": "Цукор (стік)",
+        "item_type": "ingredient",
+        "category": "Сиропи та добавки",
+        "unit": "pcs",
+        "current_stock": 400,
+        "purchase_price": 0.02,
+        "min_stock": 100,
+        "notes": "",
+    },
     # Consumables
-    {"name": "Стакан 180 мл", "item_type": "consumable", "category": "Упаковка", "unit": "pcs", "current_stock": 250, "purchase_price": 0.06, "min_stock": 50, "notes": "Espresso / Americano"},
-    {"name": "Стакан 250 мл", "item_type": "consumable", "category": "Упаковка", "unit": "pcs", "current_stock": 300, "purchase_price": 0.08, "min_stock": 60, "notes": "Cappuccino / Latte"},
-    {"name": "Стакан 350 мл", "item_type": "consumable", "category": "Упаковка", "unit": "pcs", "current_stock": 200, "purchase_price": 0.10, "min_stock": 50, "notes": "Latte XL / Raf"},
-    {"name": "Кришка до стакана", "item_type": "consumable", "category": "Упаковка", "unit": "pcs", "current_stock": 500, "purchase_price": 0.03, "min_stock": 100, "notes": ""},
-    {"name": "Мішалка дерев'яна", "item_type": "consumable", "category": "Упаковка", "unit": "pcs", "current_stock": 600, "purchase_price": 0.01, "min_stock": 100, "notes": ""},
+    {
+        "name": "Стакан 180 мл",
+        "item_type": "consumable",
+        "category": "Упаковка",
+        "unit": "pcs",
+        "current_stock": 250,
+        "purchase_price": 0.06,
+        "min_stock": 50,
+        "notes": "Espresso / Americano",
+    },
+    {
+        "name": "Стакан 250 мл",
+        "item_type": "consumable",
+        "category": "Упаковка",
+        "unit": "pcs",
+        "current_stock": 300,
+        "purchase_price": 0.08,
+        "min_stock": 60,
+        "notes": "Cappuccino / Latte",
+    },
+    {
+        "name": "Стакан 350 мл",
+        "item_type": "consumable",
+        "category": "Упаковка",
+        "unit": "pcs",
+        "current_stock": 200,
+        "purchase_price": 0.10,
+        "min_stock": 50,
+        "notes": "Latte XL / Raf",
+    },
+    {
+        "name": "Кришка до стакана",
+        "item_type": "consumable",
+        "category": "Упаковка",
+        "unit": "pcs",
+        "current_stock": 500,
+        "purchase_price": 0.03,
+        "min_stock": 100,
+        "notes": "",
+    },
+    {
+        "name": "Мішалка дерев'яна",
+        "item_type": "consumable",
+        "category": "Упаковка",
+        "unit": "pcs",
+        "current_stock": 600,
+        "purchase_price": 0.01,
+        "min_stock": 100,
+        "notes": "",
+    },
     # Utilities (non-stock cost)
-    {"name": "Електроенергія (порція)", "item_type": "utility", "unit": "portion", "current_stock": 0, "purchase_price": 0.05, "min_stock": 0, "notes": "Machine + grinder per cup"},
+    {
+        "name": "Електроенергія (порція)",
+        "item_type": "utility",
+        "unit": "portion",
+        "current_stock": 0,
+        "purchase_price": 0.05,
+        "min_stock": 0,
+        "notes": "Machine + grinder per cup",
+    },
     # Resale items
-    {"name": "Меренговий рулет", "item_type": "resale", "category": "Десерти", "unit": "pcs", "current_stock": 12, "purchase_price": 1.60, "sale_price": 3.00, "min_stock": 3, "notes": "Dessert"},
-    {"name": "Наполеон", "item_type": "resale", "category": "Десерти", "unit": "pcs", "current_stock": 10, "purchase_price": 1.30, "sale_price": 2.40, "min_stock": 3, "notes": "Dessert"},
-    {"name": "Трубочка Mini", "item_type": "resale", "category": "Десерти", "unit": "pcs", "current_stock": 18, "purchase_price": 0.55, "sale_price": 1.10, "min_stock": 5, "notes": "Pastry"},
-    {"name": "Вода Бонаква газована", "item_type": "resale", "category": "Напої", "unit": "pcs", "current_stock": 24, "purchase_price": 0.40, "sale_price": 0.85, "min_stock": 6, "notes": "0.5L bottle"},
+    {
+        "name": "Меренговий рулет",
+        "item_type": "resale",
+        "category": "Десерти",
+        "unit": "pcs",
+        "current_stock": 12,
+        "purchase_price": 1.60,
+        "sale_price": 3.00,
+        "min_stock": 3,
+        "notes": "Dessert",
+    },
+    {
+        "name": "Наполеон",
+        "item_type": "resale",
+        "category": "Десерти",
+        "unit": "pcs",
+        "current_stock": 10,
+        "purchase_price": 1.30,
+        "sale_price": 2.40,
+        "min_stock": 3,
+        "notes": "Dessert",
+    },
+    {
+        "name": "Трубочка Mini",
+        "item_type": "resale",
+        "category": "Десерти",
+        "unit": "pcs",
+        "current_stock": 18,
+        "purchase_price": 0.55,
+        "sale_price": 1.10,
+        "min_stock": 5,
+        "notes": "Pastry",
+    },
+    {
+        "name": "Вода Бонаква газована",
+        "item_type": "resale",
+        "category": "Напої",
+        "unit": "pcs",
+        "current_stock": 24,
+        "purchase_price": 0.40,
+        "sale_price": 0.85,
+        "min_stock": 6,
+        "notes": "0.5L bottle",
+    },
 ]
 
 SAMPLE_RECIPES: list[dict] = [
@@ -182,9 +347,7 @@ def seed_database(db_path: Path | None = None, reset: bool = False) -> dict[str,
         existing_items = conn.execute("SELECT COUNT(*) AS cnt FROM items").fetchone()["cnt"]
         existing_recipes = conn.execute("SELECT COUNT(*) AS cnt FROM recipes").fetchone()["cnt"]
         if existing_items > 0 or existing_recipes > 0:
-            raise RuntimeError(
-                "Database already contains data. Run with --reset to wipe and re-seed."
-            )
+            raise RuntimeError("Database already contains data. Run with --reset to wipe and re-seed.")
 
         cat_name_to_id: dict[str, int] = {}
         for cat_data in SAMPLE_CATEGORIES:
@@ -235,10 +398,7 @@ def main() -> None:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    print(
-        f"Seeded {result['items_created']} items and {result['recipes_created']} recipes "
-        f"into {get_db_path()}"
-    )
+    print(f"Seeded {result['items_created']} items and {result['recipes_created']} recipes into {get_db_path()}")
 
 
 if __name__ == "__main__":

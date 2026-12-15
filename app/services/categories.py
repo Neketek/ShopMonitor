@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+
 from fastapi import HTTPException
 
 from app.db import utc_now_iso
@@ -111,16 +112,12 @@ def get_category(conn: sqlite3.Connection, category_id: int) -> CategoryResponse
 def ensure_category_exists(conn: sqlite3.Connection, category_id: int | None) -> None:
     if category_id is None:
         return
-    row = conn.execute(
-        "SELECT id FROM categories WHERE id = ?", (category_id,)
-    ).fetchone()
+    row = conn.execute("SELECT id FROM categories WHERE id = ?", (category_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail=f"Category {category_id} not found")
 
 
-def create_category(
-    conn: sqlite3.Connection, payload: CategoryCreate
-) -> CategoryResponse:
+def create_category(conn: sqlite3.Connection, payload: CategoryCreate) -> CategoryResponse:
     now = utc_now_iso()
     try:
         cursor = conn.execute(
@@ -130,20 +127,16 @@ def create_category(
             """,
             (payload.name, payload.notes.strip(), now, now),
         )
-    except sqlite3.IntegrityError:
+    except sqlite3.IntegrityError as exc:
         raise HTTPException(
             status_code=409,
             detail=f"Category '{payload.name}' already exists",
-        )
+        ) from exc
     return get_category(conn, int(cursor.lastrowid))
 
 
-def update_category(
-    conn: sqlite3.Connection, category_id: int, payload: CategoryUpdate
-) -> CategoryResponse:
-    existing = conn.execute(
-        "SELECT * FROM categories WHERE id = ?", (category_id,)
-    ).fetchone()
+def update_category(conn: sqlite3.Connection, category_id: int, payload: CategoryUpdate) -> CategoryResponse:
+    existing = conn.execute("SELECT * FROM categories WHERE id = ?", (category_id,)).fetchone()
     if not existing:
         raise HTTPException(status_code=404, detail="Category not found")
 
@@ -160,19 +153,17 @@ def update_category(
             """,
             (new_name, new_notes, now, category_id),
         )
-    except sqlite3.IntegrityError:
+    except sqlite3.IntegrityError as exc:
         raise HTTPException(
             status_code=409,
             detail=f"Category '{new_name}' already exists",
-        )
+        ) from exc
 
     return get_category(conn, category_id)
 
 
 def delete_category(conn: sqlite3.Connection, category_id: int) -> None:
-    existing = conn.execute(
-        "SELECT id FROM categories WHERE id = ?", (category_id,)
-    ).fetchone()
+    existing = conn.execute("SELECT id FROM categories WHERE id = ?", (category_id,)).fetchone()
     if not existing:
         raise HTTPException(status_code=404, detail="Category not found")
     # ON DELETE SET NULL automatically clears items.category_id and recipes.category_id

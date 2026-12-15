@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { Pencil, Search, Tag, Trash2, X } from "lucide-react";
 import {
   useCategoriesPaged,
@@ -8,7 +8,8 @@ import {
 } from "../lib/queries";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
-import { PaginationBar, SortableTh, toggleSort } from "../components/TableControls";
+import { PaginationBar, SortableTh } from "../components/TableControls";
+import { toggleSort } from "../lib/table";
 import type { Category, SortDir } from "../types/api";
 
 export function CategoriesPage() {
@@ -27,10 +28,6 @@ export function CategoriesPage() {
   const [pageSize, setPageSize] = useState(20);
   const [sortBy, setSortBy] = useState("name");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
-
-  useEffect(() => {
-    setPage(1);
-  }, [search]);
 
   const { data: paged, isLoading, isFetching } = useCategoriesPaged({
     page,
@@ -161,7 +158,10 @@ export function CategoriesPage() {
           <input
             type="search"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
             placeholder={t("cat.searchPlaceholder")}
             className="h-9 w-full rounded-lg border border-stone-300 bg-white pr-3 pl-8 text-sm focus:border-espresso-700 focus:outline-none"
           />

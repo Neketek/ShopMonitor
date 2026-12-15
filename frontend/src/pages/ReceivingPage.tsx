@@ -15,7 +15,8 @@ import {
 } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
-import { PaginationBar, SortableTh, toggleSort } from "../components/TableControls";
+import { PaginationBar, SortableTh } from "../components/TableControls";
+import { toggleSort } from "../lib/table";
 import type { SortDir, StockReceiptLineInput } from "../types/api";
 
 interface ReceiptDraftLine {
@@ -76,40 +77,32 @@ export function ReceivingPage() {
 
   const [occurredAt, setOccurredAt] = useState(currentLocalDateTimeInput);
   const [note, setNote] = useState("");
-  const [lines, setLines] = useState<ReceiptDraftLine[]>([]);
+  const [rawLines, setRawLines] = useState<ReceiptDraftLine[]>(() => [
+    {
+      key: lineSeq++,
+      item_id: pendingReceiveItemId != null ? String(pendingReceiveItemId) : "",
+      quantity: "",
+      mode: "total",
+      amount: "",
+      sale_price: "",
+    },
+  ]);
 
-  // Initialize default or pre-selected line
+  // Clear one-shot navigation handoff in Zustand after consuming it
   useEffect(() => {
-    if (stockItems.length === 0) return;
-
     if (pendingReceiveItemId != null) {
-      setLines([
-        {
-          key: lineSeq++,
-          item_id: String(pendingReceiveItemId),
-          quantity: "",
-          mode: "total",
-          amount: "",
-          sale_price: "",
-        },
-      ]);
       setPendingReceiveItemId(null);
-      return;
     }
+  }, [pendingReceiveItemId, setPendingReceiveItemId]);
 
-    if (lines.length === 0) {
-      setLines([
-        {
-          key: lineSeq++,
-          item_id: String(stockItems[0].id),
-          quantity: "",
-          mode: "total",
-          amount: "",
-          sale_price: "",
-        },
-      ]);
-    }
-  }, [stockItems, pendingReceiveItemId, setPendingReceiveItemId, lines.length]);
+  const defaultItemId = stockItems[0] ? String(stockItems[0].id) : "";
+  const lines = useMemo(
+    () =>
+      rawLines.map((l) =>
+        l.item_id || !defaultItemId ? l : { ...l, item_id: defaultItemId },
+      ),
+    [rawLines, defaultItemId],
+  );
 
   const batchTotal = useMemo(() => {
     let sum = 0;
@@ -127,11 +120,11 @@ export function ReceivingPage() {
   }, [lines, itemById]);
 
   const addLine = () => {
-    setLines((prev) => [
+    setRawLines((prev) => [
       ...prev,
       {
         key: lineSeq++,
-        item_id: stockItems[0] ? String(stockItems[0].id) : "",
+        item_id: defaultItemId,
         quantity: "",
         mode: "total",
         amount: "",
@@ -145,13 +138,17 @@ export function ReceivingPage() {
     field: K,
     value: ReceiptDraftLine[K],
   ) => {
-    setLines((prev) =>
-      prev.map((l) => (l.key === key ? { ...l, [field]: value } : l)),
+    setRawLines((prev) =>
+      prev.map((l) =>
+        l.key === key
+          ? { ...l, item_id: l.item_id || defaultItemId, [field]: value }
+          : l,
+      ),
     );
   };
 
   const removeLine = (key: number) => {
-    setLines((prev) => (prev.length > 1 ? prev.filter((l) => l.key !== key) : prev));
+    setRawLines((prev) => (prev.length > 1 ? prev.filter((l) => l.key !== key) : prev));
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -196,20 +193,16 @@ export function ReceivingPage() {
       });
       setOccurredAt(currentLocalDateTimeInput());
       setNote("");
-      setLines(
-        stockItems[0]
-          ? [
-              {
-                key: lineSeq++,
-                item_id: String(stockItems[0].id),
-                quantity: "",
-                mode: "total",
-                amount: "",
-                sale_price: "",
-              },
-            ]
-          : [],
-      );
+      setRawLines([
+        {
+          key: lineSeq++,
+          item_id: defaultItemId,
+          quantity: "",
+          mode: "total",
+          amount: "",
+          sale_price: "",
+        },
+      ]);
       pushToast(t("toast.receiptDone"), "success");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");

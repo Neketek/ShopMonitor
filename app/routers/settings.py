@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter
@@ -39,7 +39,7 @@ def get_dashboard() -> DashboardSummaryResponse:
 
 @router.get("/settings/backup")
 def download_backup() -> Response:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
         tmp_path = Path(tmp.name)
 
@@ -57,7 +57,5 @@ def download_backup() -> Response:
     return Response(
         content=data,
         media_type="application/octet-stream",
-        headers={
-            "Content-Disposition": f'attachment; filename="shopmonitor-backup-{stamp}.db"'
-        },
+        headers={"Content-Disposition": f'attachment; filename="shopmonitor-backup-{stamp}.db"'},
     )

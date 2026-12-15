@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import sqlite3
 from datetime import date
+
 from fastapi import HTTPException
 
 from app.db import utc_now_iso
@@ -22,9 +23,7 @@ STOCKTAKE_SORT_COLUMNS: dict[str, str] = {
 }
 
 
-def _build_stocktake_response(
-    conn: sqlite3.Connection, row: sqlite3.Row
-) -> StocktakeResponse:
+def _build_stocktake_response(conn: sqlite3.Connection, row: sqlite3.Row) -> StocktakeResponse:
     line_rows = conn.execute(
         "SELECT * FROM stocktake_lines WHERE stocktake_id = ? ORDER BY LOWER(item_name) ASC",
         (row["id"],),
@@ -65,9 +64,7 @@ def _build_stocktake_response(
     )
 
 
-def list_stocktakes(
-    conn: sqlite3.Connection, limit: int = 50
-) -> list[StocktakeResponse]:
+def list_stocktakes(conn: sqlite3.Connection, limit: int = 50) -> list[StocktakeResponse]:
     rows = conn.execute(
         "SELECT * FROM stocktakes ORDER BY counted_at DESC, id DESC LIMIT ?",
         (max(1, min(limit, 200)),),
@@ -110,18 +107,14 @@ def list_stocktakes_paged(
     )
 
 
-def create_stocktake(
-    conn: sqlite3.Connection, payload: StocktakeCreateInput
-) -> StocktakeResponse:
+def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) -> StocktakeResponse:
     now = utc_now_iso()
     counted_at = (payload.counted_at or "").strip() or now
 
     seen_ids: set[int] = set()
     for line in payload.lines:
         if line.item_id in seen_ids:
-            raise HTTPException(
-                status_code=400, detail="Duplicate item in stocktake submission"
-            )
+            raise HTTPException(status_code=400, detail="Duplicate item in stocktake submission")
         seen_ids.add(line.item_id)
 
     cursor = conn.execute(
@@ -140,13 +133,9 @@ def create_stocktake(
     surplus_value = 0.0
 
     for line in payload.lines:
-        item = conn.execute(
-            "SELECT * FROM items WHERE id = ?", (line.item_id,)
-        ).fetchone()
+        item = conn.execute("SELECT * FROM items WHERE id = ?", (line.item_id,)).fetchone()
         if not item:
-            raise HTTPException(
-                status_code=404, detail=f"Item {line.item_id} not found"
-            )
+            raise HTTPException(status_code=404, detail=f"Item {line.item_id} not found")
         if not int(item["is_active"]):
             raise HTTPException(
                 status_code=400,
@@ -229,18 +218,12 @@ def create_stocktake(
         (shortage_rounded, surplus_rounded, net_rounded, stocktake_id),
     )
 
-    st_row = conn.execute(
-        "SELECT * FROM stocktakes WHERE id = ?", (stocktake_id,)
-    ).fetchone()
+    st_row = conn.execute("SELECT * FROM stocktakes WHERE id = ?", (stocktake_id,)).fetchone()
     return _build_stocktake_response(conn, st_row)
 
 
-def reverse_stocktake(
-    conn: sqlite3.Connection, stocktake_id: int
-) -> StocktakeResponse:
-    st = conn.execute(
-        "SELECT * FROM stocktakes WHERE id = ?", (stocktake_id,)
-    ).fetchone()
+def reverse_stocktake(conn: sqlite3.Connection, stocktake_id: int) -> StocktakeResponse:
+    st = conn.execute("SELECT * FROM stocktakes WHERE id = ?", (stocktake_id,)).fetchone()
     if not st:
         raise HTTPException(status_code=404, detail="Stocktake not found")
     if int(st["is_reversed"]):
@@ -256,13 +239,9 @@ def reverse_stocktake(
     ).fetchall()
 
     for m in movements:
-        conn.execute(
-            "UPDATE stock_movements SET is_reversed = 1 WHERE id = ?", (m["id"],)
-        )
+        conn.execute("UPDATE stock_movements SET is_reversed = 1 WHERE id = ?", (m["id"],))
         restore_delta = -float(m["quantity_delta"])
-        cur = conn.execute(
-            "SELECT current_stock FROM items WHERE id = ?", (m["item_id"],)
-        ).fetchone()
+        cur = conn.execute("SELECT current_stock FROM items WHERE id = ?", (m["item_id"],)).fetchone()
         if cur:
             new_stock = round(float(cur["current_stock"]) + restore_delta, 4)
             conn.execute(
@@ -291,9 +270,7 @@ def reverse_stocktake(
         )
 
     conn.execute("UPDATE stocktakes SET is_reversed = 1 WHERE id = ?", (stocktake_id,))
-    updated = conn.execute(
-        "SELECT * FROM stocktakes WHERE id = ?", (stocktake_id,)
-    ).fetchone()
+    updated = conn.execute("SELECT * FROM stocktakes WHERE id = ?", (stocktake_id,)).fetchone()
     return _build_stocktake_response(conn, updated)
 
 
@@ -308,8 +285,8 @@ def get_period_inventory_report(
     try:
         parsed_from = date.fromisoformat(d_from)
         parsed_to = date.fromisoformat(d_to)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid date format (expected YYYY-MM-DD)")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid date format (expected YYYY-MM-DD)") from exc
     if parsed_from > parsed_to:
         raise HTTPException(status_code=400, detail="date_from must not be after date_to")
     d_from = parsed_from.isoformat()

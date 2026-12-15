@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from app.db import DEFAULT_SETTINGS
 from app.schemas import AppSettingsResponse, AppSettingsUpdate, DashboardSummaryResponse
@@ -22,9 +22,7 @@ def get_app_settings(conn: sqlite3.Connection) -> AppSettingsResponse:
     )
 
 
-def update_app_settings(
-    conn: sqlite3.Connection, payload: AppSettingsUpdate
-) -> AppSettingsResponse:
+def update_app_settings(conn: sqlite3.Connection, payload: AppSettingsUpdate) -> AppSettingsResponse:
     updates = payload.model_dump(exclude_none=True)
     for key, value in updates.items():
         cleaned = value.strip() if isinstance(value, str) else str(value)
@@ -45,8 +43,13 @@ def get_dashboard_summary(conn: sqlite3.Connection) -> DashboardSummaryResponse:
         SELECT
             COUNT(*) AS total_items,
             SUM(CASE WHEN track_stock = 1 THEN 1 ELSE 0 END) AS tracked_items,
-            SUM(CASE WHEN track_stock = 1 AND min_stock > 0 AND current_stock <= min_stock THEN 1 ELSE 0 END) AS low_stock_items,
-            COALESCE(SUM(CASE WHEN track_stock = 1 THEN current_stock * purchase_price ELSE 0 END), 0) AS inventory_value
+            SUM(
+                CASE WHEN track_stock = 1 AND min_stock > 0 AND current_stock <= min_stock THEN 1 ELSE 0 END
+            ) AS low_stock_items,
+            COALESCE(
+                SUM(CASE WHEN track_stock = 1 THEN current_stock * purchase_price ELSE 0 END),
+                0
+            ) AS inventory_value
         FROM items
         WHERE is_active = 1
         """
@@ -56,7 +59,7 @@ def get_dashboard_summary(conn: sqlite3.Connection) -> DashboardSummaryResponse:
     margins = [r.margin_percent for r in recipes if r.margin_percent is not None]
     avg_margin = round(sum(margins) / len(margins), 1) if margins else None
 
-    since = (datetime.now(timezone.utc) - timedelta(days=30)).replace(microsecond=0).isoformat()
+    since = (datetime.now(UTC) - timedelta(days=30)).replace(microsecond=0).isoformat()
     receipt_stats = conn.execute(
         """
         SELECT COUNT(*) AS cnt, COALESCE(SUM(total_cost), 0) AS total

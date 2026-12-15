@@ -93,10 +93,11 @@ export function SearchableItemSelect({
 
   useEffect(() => {
     if (!open) return;
-    updatePosition();
-    setHighlightIdx(0);
-    // Focus search box on open
-    requestAnimationFrame(() => searchInputRef.current?.focus());
+    // Focus search box and position popover on open
+    requestAnimationFrame(() => {
+      updatePosition();
+      searchInputRef.current?.focus();
+    });
 
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node;
@@ -119,10 +120,6 @@ export function SearchableItemSelect({
       window.removeEventListener("scroll", handleScrollOrResize, true);
     };
   }, [open]);
-
-  useEffect(() => {
-    setHighlightIdx(0);
-  }, [query, typeFilter]);
 
   const handleSelect = (item: Item) => {
     if (disabledIds?.has(item.id) && String(item.id) !== value) return;
@@ -153,7 +150,15 @@ export function SearchableItemSelect({
       <button
         ref={triggerRef}
         type="button"
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          setOpen((o) => {
+            if (!o) {
+              updatePosition();
+              setHighlightIdx(0);
+            }
+            return !o;
+          });
+        }}
         className="flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-stone-300 bg-white px-2.5 text-left text-sm text-stone-900 hover:border-stone-400 focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
       >
         <span className={`truncate ${selectedItem ? "text-stone-900" : "text-stone-400"}`}>
@@ -185,7 +190,10 @@ export function SearchableItemSelect({
                   ref={searchInputRef}
                   type="text"
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setHighlightIdx(0);
+                  }}
                   onKeyDown={handleKeyDown}
                   placeholder={t("recModal.searchComponent")}
                   className="h-8 w-full rounded-lg border border-stone-300 bg-stone-50 pr-2.5 pl-8 text-xs focus:border-espresso-700 focus:bg-white focus:outline-none"
@@ -198,7 +206,10 @@ export function SearchableItemSelect({
                   <button
                     key={tp || "all"}
                     type="button"
-                    onClick={() => setTypeFilter(tp)}
+                    onClick={() => {
+                      setTypeFilter(tp);
+                      setHighlightIdx(0);
+                    }}
                     className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
                       typeFilter === tp
                         ? "bg-espresso-700 text-white"

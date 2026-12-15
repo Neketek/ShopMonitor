@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Plus, Search } from "lucide-react";
 import {
@@ -11,7 +11,8 @@ import { formatMoney, formatNumber } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
 import { ItemModal } from "../components/ItemModal";
-import { PaginationBar, SortableTh, toggleSort } from "../components/TableControls";
+import { PaginationBar, SortableTh } from "../components/TableControls";
+import { toggleSort } from "../lib/table";
 import type { Item, ItemType, SortDir } from "../types/api";
 
 const ITEM_TYPES: (ItemType | "")[] = [
@@ -52,10 +53,6 @@ export function WarehousePage() {
   const [pageSize, setPageSize] = useState(20);
   const [sortBy, setSortBy] = useState("name");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
-
-  useEffect(() => {
-    setPage(1);
-  }, [typeFilter, categoryFilter, search, showArchived]);
 
   const { data: paged, isLoading, isFetching } = useItemsPaged({
     page,
@@ -113,7 +110,10 @@ export function WarehousePage() {
               <button
                 key={tp || "all"}
                 type="button"
-                onClick={() => setTypeFilter(tp)}
+                onClick={() => {
+                  setTypeFilter(tp);
+                  setPage(1);
+                }}
                 className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
                   typeFilter === tp
                     ? "bg-espresso-100 font-semibold text-espresso-800"
@@ -130,7 +130,10 @@ export function WarehousePage() {
             <input
               type="search"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
               placeholder={t("wh.searchPlaceholder")}
               className="h-9 w-52 rounded-lg border border-stone-300 bg-white pr-3 pl-8 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
             />
@@ -138,7 +141,10 @@ export function WarehousePage() {
 
           <select
             value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
+            onChange={(e) => {
+              setCategoryFilter(e.target.value);
+              setPage(1);
+            }}
             className="h-9 rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
           >
             <option value="">{t("rec.allCategories")}</option>
@@ -153,7 +159,10 @@ export function WarehousePage() {
             <input
               type="checkbox"
               checked={showArchived}
-              onChange={(e) => setShowArchived(e.target.checked)}
+              onChange={(e) => {
+                setShowArchived(e.target.checked);
+                setPage(1);
+              }}
               className="rounded border-stone-300 accent-espresso-700"
             />
             <span>{t("wh.showArchived")}</span>

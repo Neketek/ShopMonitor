@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -115,10 +116,10 @@ def test_items_recipes_latest_purchase_price_and_reversal(client: TestClient) ->
             "category_id": cat_coffee["id"],
             "sale_price": 2.00,
             "ingredients": [
-                {"item_id": beans["id"], "quantity": 15},   # 0.30
-                {"item_id": milk["id"], "quantity": 200},   # 0.20
-                {"item_id": cup_m["id"], "quantity": 1},    # 0.10
-                {"item_id": power["id"], "quantity": 1},    # 0.05
+                {"item_id": beans["id"], "quantity": 15},  # 0.30
+                {"item_id": milk["id"], "quantity": 200},  # 0.20
+                {"item_id": cup_m["id"], "quantity": 1},  # 0.10
+                {"item_id": power["id"], "quantity": 1},  # 0.05
             ],
         },
     ).json()
@@ -134,10 +135,10 @@ def test_items_recipes_latest_purchase_price_and_reversal(client: TestClient) ->
             "category_id": cat_coffee["id"],
             "sale_price": 2.50,
             "ingredients": [
-                {"item_id": beans["id"], "quantity": 20},   # 0.40
-                {"item_id": milk["id"], "quantity": 300},   # 0.30
-                {"item_id": cup_m["id"], "quantity": 1},    # 0.10
-                {"item_id": power["id"], "quantity": 1},    # 0.05
+                {"item_id": beans["id"], "quantity": 20},  # 0.40
+                {"item_id": milk["id"], "quantity": 300},  # 0.30
+                {"item_id": cup_m["id"], "quantity": 1},  # 0.10
+                {"item_id": power["id"], "quantity": 1},  # 0.05
             ],
         },
     ).json()
