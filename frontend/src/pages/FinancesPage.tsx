@@ -1,0 +1,885 @@
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Pencil, Trash2, X } from "lucide-react";
+import {
+  useAppSettings,
+  useCreateExpense,
+  useDailyRevenuesPaged,
+  useDeleteDailyRevenue,
+  useDeleteExpense,
+  useExpensesPaged,
+  useFinanceSummary,
+  useUpdateExpense,
+  useUpsertDailyRevenue,
+} from "../lib/queries";
+import { formatMoney, formatNumber } from "../lib/format";
+import { useT } from "../lib/i18n";
+import { useUiStore } from "../store/uiStore";
+import { PaginationBar, SortableTh, toggleSort } from "../components/TableControls";
+import type {
+  DailyRevenue,
+  ExpenseCategory,
+  OperatingExpense,
+  SortDir,
+} from "../types/api";
+
+type FinanceTab = "revenue" | "expenses";
+
+function todayDateStr(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+    d.getDate(),
+  ).padStart(2, "0")}`;
+}
+
+function currentMonthStr(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function monthToBounds(ym: string): { from: string; to: string } {
+  const [yStr, mStr] = ym.split("-");
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const lastDay = new Date(y, m, 0).getDate();
+  return {
+    from: `${yStr}-${mStr}-01`,
+    to: `${yStr}-${mStr}-${String(lastDay).padStart(2, "0")}`,
+  };
+}
+
+const CAT_BADGE: Record<ExpenseCategory, string> = {
+  recurring: "bg-sky-50 text-sky-800",
+  purchases: "bg-amber-50 text-amber-800",
+  one_off: "bg-purple-50 text-purple-800",
+};
+
+export function FinancesPage() {
+  const { t, lang } = useT();
+  const { data: settings } = useAppSettings();
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  const [month, setMonth] = useState(currentMonthStr);
+  const { from: dateFrom, to: dateTo } = useMemo(() => monthToBounds(month), [month]);
+
+  const [activeTab, setActiveTab] = useState<FinanceTab>("revenue");
+  const [catFilter, setCatFilter] = useState<ExpenseCategory | "">("");
+
+  // Server-side pagination & sorting for Daily Revenues
+  const [revPage, setRevPage] = useState(1);
+  const [revPageSize, setRevPageSize] = useState(20);
+  const [revSortBy, setRevSortBy] = useState("revenue_date");
+  const [revSortDir, setRevSortDir] = useState<SortDir>("desc");
+
+  // Server-side pagination & sorting for Operating Expenses
+  const [expPage, setExpPage] = useState(1);
+  const [expPageSize, setExpPageSize] = useState(20);
+  const [expSortBy, setExpSortBy] = useState("expense_date");
+  const [expSortDir, setExpSortDir] = useState<SortDir>("desc");
+
+  useEffect(() => {
+    setRevPage(1);
+    setExpPage(1);
+  }, [month]);
+
+  useEffect(() => {
+    setExpPage(1);
+  }, [catFilter]);
+
+  const { data: summary } = useFinanceSummary(dateFrom, dateTo);
+  const { data: pagedRevenues, isFetching: revFetching } = useDailyRevenuesPaged({
+    page: revPage,
+    page_size: revPageSize,
+    sort_by: revSortBy,
+    sort_dir: revSortDir,
+    dateFrom,
+    dateTo,
+  });
+  const revenues = pagedRevenues?.items ?? [];
+
+  const { data: pagedExpenses, isFetching: expFetching } = useExpensesPaged({
+    page: expPage,
+    page_size: expPageSize,
+    sort_by: expSortBy,
+    sort_dir: expSortDir,
+    dateFrom,
+    dateTo,
+    category: catFilter || undefined,
+  });
+  const expenses = pagedExpenses?.items ?? [];
+
+  const handleRevSort = (field: string) => {
+    const next = toggleSort(revSortBy, revSortDir, field, "desc");
+    setRevSortBy(next.sortBy);
+    setRevSortDir(next.sortDir);
+    setRevPage(1);
+  };
+
+  const handleExpSort = (field: string) => {
+    const next = toggleSort(
+      expSortBy,
+      expSortDir,
+      field,
+      field === "title" || field === "category" ? "asc" : "desc",
+    );
+    setExpSortBy(next.sortBy);
+    setExpSortDir(next.sortDir);
+    setExpPage(1);
+  };
+
+  const upsertRevenue = useUpsertDailyRevenue();
+  const deleteRevenue = useDeleteDailyRevenue();
+  const createExpense = useCreateExpense();
+  const updateExpense = useUpdateExpense();
+  const deleteExpense = useDeleteExpense();
+
+  // Daily revenue form state
+  const [revDate, setRevDate] = useState(todayDateStr);
+  const [cashAmt, setCashAmt] = useState("");
+  const [cardAmt, setCardAmt] = useState("");
+  const [receiptsCnt, setReceiptsCnt] = useState("");
+  const [revNote, setRevNote] = useState("");
+
+  // Expense form state
+  const [editingExpId, setEditingExpId] = useState<number | null>(null);
+  const [expDate, setExpDate] = useState(todayDateStr);
+  const [expCategory, setExpCategory] = useState<ExpenseCategory>("recurring");
+  const [expTitle, setExpTitle] = useState("");
+  const [expAmount, setExpAmount] = useState("");
+  const [expNote, setExpNote] = useState("");
+
+  const liveRevTotal = Number(cashAmt || 0) + Number(cardAmt || 0);
+  const liveAvgCheck =
+    Number(receiptsCnt || 0) > 0
+      ? liveRevTotal / Number(receiptsCnt)
+      : null;
+
+  const handleSaveRevenue = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!revDate) {
+      pushToast(t("val.invalidDate"), "error");
+      return;
+    }
+    const cash = Number(cashAmt || 0);
+    const card = Number(cardAmt || 0);
+    const receipts = Number(receiptsCnt || 0);
+    if (
+      !Number.isFinite(cash) ||
+      cash < 0 ||
+      !Number.isFinite(card) ||
+      card < 0 ||
+      !Number.isInteger(receipts) ||
+      receipts < 0
+    ) {
+      pushToast(t("val.nonNegativeAmount"), "error");
+      return;
+    }
+    try {
+      await upsertRevenue.mutateAsync({
+        revenue_date: revDate,
+        cash_amount: cash,
+        card_amount: card,
+        receipts_count: receipts,
+        note: revNote.trim(),
+      });
+      setCashAmt("");
+      setCardAmt("");
+      setReceiptsCnt("");
+      setRevNote("");
+      pushToast(t("toast.saved"), "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleEditRevenue = (rev: DailyRevenue) => {
+    setRevDate(rev.revenue_date);
+    setCashAmt(String(rev.cash_amount));
+    setCardAmt(String(rev.card_amount));
+    setReceiptsCnt(String(rev.receipts_count));
+    setRevNote(rev.note);
+  };
+
+  const handleDeleteRevenue = async (id: number) => {
+    if (!window.confirm(t("common.confirmDelete"))) return;
+    try {
+      await deleteRevenue.mutateAsync(id);
+      pushToast(t("toast.deleted"), "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const resetExpenseForm = () => {
+    setEditingExpId(null);
+    setExpDate(todayDateStr());
+    setExpCategory("recurring");
+    setExpTitle("");
+    setExpAmount("");
+    setExpNote("");
+  };
+
+  const handleSaveExpense = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!expDate) {
+      pushToast(t("val.invalidDate"), "error");
+      return;
+    }
+    const cleanedTitle = expTitle.trim();
+    const amount = Number(expAmount);
+    if (!cleanedTitle) {
+      pushToast(t("val.nonEmptyName"), "error");
+      return;
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      pushToast(t("val.positiveAmount"), "error");
+      return;
+    }
+    try {
+      if (editingExpId != null) {
+        await updateExpense.mutateAsync({
+          id: editingExpId,
+          body: {
+            expense_date: expDate,
+            category: expCategory,
+            title: cleanedTitle,
+            amount,
+            note: expNote.trim(),
+          },
+        });
+      } else {
+        await createExpense.mutateAsync({
+          expense_date: expDate,
+          category: expCategory,
+          title: cleanedTitle,
+          amount,
+          note: expNote.trim(),
+        });
+      }
+      resetExpenseForm();
+      pushToast(t("toast.saved"), "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleEditExpense = (exp: OperatingExpense) => {
+    setEditingExpId(exp.id);
+    setExpDate(exp.expense_date);
+    setExpCategory(exp.category);
+    setExpTitle(exp.title);
+    setExpAmount(String(exp.amount));
+    setExpNote(exp.note);
+  };
+
+  const handleDeleteExpense = async (id: number) => {
+    if (!window.confirm(t("common.confirmDelete"))) return;
+    try {
+      await deleteExpense.mutateAsync(id);
+      if (editingExpId === id) resetExpenseForm();
+      pushToast(t("toast.deleted"), "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const sym = settings?.currency_symbol || "$";
+
+  return (
+    <div className="space-y-5">
+      {/* Month selector + tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-lg border border-stone-200 bg-white p-1">
+          {(
+            [
+              ["revenue", `${t("fin.tabRevenue")} (${pagedRevenues?.total ?? 0})`],
+              ["expenses", `${t("fin.tabExpenses")} (${pagedExpenses?.total ?? 0})`],
+            ] as [FinanceTab, string][]
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setActiveTab(key)}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-semibold transition ${
+                activeTab === key
+                  ? "bg-espresso-700 text-white"
+                  : "text-stone-600 hover:text-stone-900"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <label className="text-xs font-semibold text-stone-600">
+            {t("fin.periodMonth")}:
+          </label>
+          <input
+            type="month"
+            value={month}
+            onChange={(e) => setMonth(e.target.value)}
+            className="h-9 rounded-lg border border-stone-300 bg-white px-3 text-sm"
+          />
+        </div>
+      </div>
+
+      {/* Monthly KPI summary */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="rounded-xl border border-stone-200 bg-white p-4 shadow-xs">
+          <div className="text-xs font-medium text-stone-500">
+            {t("fin.totalRevenue")}
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-stone-900">
+            {formatMoney(summary?.total_daily_revenue ?? 0, settings, lang)}
+          </div>
+          <div className="mt-1 text-xs text-stone-500">
+            {t("fin.cash")}: {formatMoney(summary?.cash_revenue ?? 0, settings, lang)} ·{" "}
+            {t("fin.card")}: {formatMoney(summary?.card_revenue ?? 0, settings, lang)}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-stone-200 bg-white p-4 shadow-xs">
+          <div className="text-xs font-medium text-stone-500">
+            {t("fin.receipts")}
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-stone-900">
+            {formatNumber(summary?.total_receipts ?? 0, lang, 0)}
+          </div>
+          <div className="mt-1 text-xs text-stone-500">
+            {t("fin.avgReceipt")}:{" "}
+            {summary?.avg_receipt != null
+              ? formatMoney(summary.avg_receipt, settings, lang)
+              : "—"}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-stone-200 bg-white p-4 shadow-xs">
+          <div className="text-xs font-medium text-stone-500">
+            {t("fin.totalExpenses")}
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-red-700">
+            {formatMoney(summary?.total_expenses ?? 0, settings, lang)}
+          </div>
+          <div className="mt-1 text-[11px] text-stone-500">
+            {formatMoney(summary?.expenses_recurring ?? 0, settings, lang)} ·{" "}
+            {formatMoney(summary?.expenses_purchases ?? 0, settings, lang)} ·{" "}
+            {formatMoney(summary?.expenses_one_off ?? 0, settings, lang)}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-stone-200 bg-white p-4 shadow-xs">
+          <div className="text-xs font-medium text-stone-500">
+            {t("fin.netCashflow")}
+          </div>
+          <div
+            className={`mt-1.5 text-2xl font-bold ${
+              (summary?.net_cashflow ?? 0) >= 0
+                ? "text-emerald-700"
+                : "text-red-700"
+            }`}
+          >
+            {formatMoney(summary?.net_cashflow ?? 0, settings, lang)}
+          </div>
+          <div className="mt-1 text-xs text-stone-500">
+            {dateFrom} — {dateTo}
+          </div>
+        </div>
+      </div>
+
+      {/* TAB 1: DAILY REVENUE */}
+      {activeTab === "revenue" && (
+        <div className="space-y-5">
+          <div className="rounded-xl border border-stone-200 bg-white p-5 shadow-xs">
+            <h2 className="mb-3 text-sm font-semibold text-stone-900">
+              {t("fin.revFormTitle")}
+            </h2>
+            <form noValidate onSubmit={handleSaveRevenue} className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-stone-600">
+                    {t("fin.revDate")}
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={revDate}
+                    onChange={(e) => setRevDate(e.target.value)}
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-stone-600">
+                    {t("fin.cash")} ({sym})
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={cashAmt}
+                    onChange={(e) => setCashAmt(e.target.value)}
+                    placeholder="0"
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-stone-600">
+                    {t("fin.card")} ({sym})
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={cardAmt}
+                    onChange={(e) => setCardAmt(e.target.value)}
+                    placeholder="0"
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-stone-600">
+                    {t("fin.receipts")}
+                  </label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="0"
+                    value={receiptsCnt}
+                    onChange={(e) => setReceiptsCnt(e.target.value)}
+                    placeholder="0"
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-stone-600">
+                    {t("sales.note")}
+                  </label>
+                  <input
+                    value={revNote}
+                    onChange={(e) => setRevNote(e.target.value)}
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <div className="flex flex-wrap gap-5 text-sm">
+                  <div>
+                    <span className="text-stone-500">{t("fin.revTotal")}: </span>
+                    <strong className="text-base text-stone-900">
+                      {formatMoney(liveRevTotal, settings, lang)}
+                    </strong>
+                  </div>
+                  {liveAvgCheck != null && (
+                    <div>
+                      <span className="text-stone-500">{t("fin.avgReceipt")}: </span>
+                      <strong>{formatMoney(liveAvgCheck, settings, lang)}</strong>
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={upsertRevenue.isPending}
+                  className="rounded-lg bg-espresso-700 px-4 py-2 text-xs font-semibold text-white hover:bg-espresso-800 disabled:opacity-50"
+                >
+                  {t("fin.revSave")}
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div className="overflow-hidden rounded-xl border border-stone-200 bg-white shadow-xs">
+            {revenues.length === 0 ? (
+              <div className="p-8 text-center text-sm text-stone-500">
+                {t("fin.revEmpty")}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-sm">
+                  <thead>
+                    <tr className="border-b border-stone-200 bg-stone-50/80 text-xs">
+                      <SortableTh
+                        label={t("fin.revDate")}
+                        field="revenue_date"
+                        sortBy={revSortBy}
+                        sortDir={revSortDir}
+                        onSort={handleRevSort}
+                      />
+                      <SortableTh
+                        label={t("fin.cash")}
+                        field="cash_amount"
+                        sortBy={revSortBy}
+                        sortDir={revSortDir}
+                        onSort={handleRevSort}
+                        align="right"
+                      />
+                      <SortableTh
+                        label={t("fin.card")}
+                        field="card_amount"
+                        sortBy={revSortBy}
+                        sortDir={revSortDir}
+                        onSort={handleRevSort}
+                        align="right"
+                      />
+                      <SortableTh
+                        label={t("fin.revTotal")}
+                        field="total_amount"
+                        sortBy={revSortBy}
+                        sortDir={revSortDir}
+                        onSort={handleRevSort}
+                        align="right"
+                      />
+                      <SortableTh
+                        label={t("fin.receipts")}
+                        field="receipts_count"
+                        sortBy={revSortBy}
+                        sortDir={revSortDir}
+                        onSort={handleRevSort}
+                        align="right"
+                      />
+                      <SortableTh
+                        label={t("fin.avgReceipt")}
+                        field="avg_receipt"
+                        sortBy={revSortBy}
+                        sortDir={revSortDir}
+                        onSort={handleRevSort}
+                        align="right"
+                      />
+                      <th className="px-4 py-3 text-left text-xs font-semibold text-stone-500">
+                        {t("sales.note")}
+                      </th>
+                      <th className="px-4 py-3 text-right"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100">
+                    {revenues.map((r) => (
+                      <tr key={r.id} className="hover:bg-espresso-50/40">
+                        <td className="px-4 py-2.5 font-semibold text-stone-900">
+                          {r.revenue_date}
+                        </td>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          {formatMoney(r.cash_amount, settings, lang)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          {formatMoney(r.card_amount, settings, lang)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap font-bold text-stone-900">
+                          {formatMoney(r.total_amount, settings, lang)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right">
+                          {formatNumber(r.receipts_count, lang, 0)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap text-stone-500">
+                          {r.avg_receipt != null
+                            ? formatMoney(r.avg_receipt, settings, lang)
+                            : "—"}
+                        </td>
+                        <td className="px-4 py-2.5 text-xs text-stone-500">
+                          {r.note || "—"}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <div className="flex justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleEditRevenue(r)}
+                              aria-label="Edit"
+                              className="rounded-md border border-stone-200 p-1.5 text-stone-600 hover:bg-stone-100"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteRevenue(r.id)}
+                              aria-label="Delete"
+                              className="rounded-md border border-stone-200 p-1.5 text-stone-500 hover:bg-red-50 hover:text-red-700"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {pagedRevenues && (
+              <PaginationBar
+                page={pagedRevenues.page}
+                pageSize={pagedRevenues.page_size}
+                total={pagedRevenues.total}
+                totalPages={pagedRevenues.total_pages}
+                isFetching={revFetching}
+                onPageChange={setRevPage}
+                onPageSizeChange={(sz) => {
+                  setRevPageSize(sz);
+                  setRevPage(1);
+                }}
+              />
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: OPERATING EXPENSES */}
+      {activeTab === "expenses" && (
+        <div className="space-y-5">
+          <div className="rounded-xl border border-stone-200 bg-white p-5 shadow-xs">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-stone-900">
+                {editingExpId != null ? t("fin.expEditTitle") : t("fin.expFormTitle")}
+              </h2>
+              {editingExpId != null && (
+                <button
+                  type="button"
+                  onClick={resetExpenseForm}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-stone-500 hover:text-stone-800"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  {t("common.cancel")}
+                </button>
+              )}
+            </div>
+
+            <form noValidate onSubmit={handleSaveExpense} className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-stone-600">
+                    {t("fin.expDate")}
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={expDate}
+                    onChange={(e) => setExpDate(e.target.value)}
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-stone-600">
+                    {t("fin.expCategory")}
+                  </label>
+                  <select
+                    value={expCategory}
+                    onChange={(e) =>
+                      setExpCategory(e.target.value as ExpenseCategory)
+                    }
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
+                  >
+                    <option value="recurring">{t("fin.cat.recurring")}</option>
+                    <option value="purchases">{t("fin.cat.purchases")}</option>
+                    <option value="one_off">{t("fin.cat.one_off")}</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-stone-600">
+                    {t("fin.expTitle")}
+                  </label>
+                  <input
+                    required
+                    value={expTitle}
+                    onChange={(e) => setExpTitle(e.target.value)}
+                    placeholder={t("fin.expTitlePlaceholder")}
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-stone-600">
+                    {t("fin.expAmount")} ({sym})
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0.01"
+                    required
+                    value={expAmount}
+                    onChange={(e) => setExpAmount(e.target.value)}
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-stone-600">
+                    {t("sales.note")}
+                  </label>
+                  <input
+                    value={expNote}
+                    onChange={(e) => setExpNote(e.target.value)}
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={createExpense.isPending || updateExpense.isPending}
+                  className="rounded-lg bg-espresso-700 px-4 py-2 text-xs font-semibold text-white hover:bg-espresso-800 disabled:opacity-50"
+                >
+                  {t("common.save")}
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {/* Category filter pills + category totals */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex flex-wrap rounded-lg border border-stone-200 bg-white p-1">
+              {(["", "recurring", "purchases", "one_off"] as (ExpenseCategory | "")[]).map(
+                (cat) => (
+                  <button
+                    key={cat || "all"}
+                    type="button"
+                    onClick={() => setCatFilter(cat)}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium ${
+                      catFilter === cat
+                        ? "bg-espresso-100 font-semibold text-espresso-800"
+                        : "text-stone-600 hover:text-stone-900"
+                    }`}
+                  >
+                    {cat ? t(`fin.cat.${cat}`) : t("fin.catAll")}
+                  </button>
+                ),
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-4 text-xs text-stone-600">
+              <span>
+                {t("fin.cat.recurring")}:{" "}
+                <strong>
+                  {formatMoney(summary?.expenses_recurring ?? 0, settings, lang)}
+                </strong>
+              </span>
+              <span>
+                {t("fin.cat.purchases")}:{" "}
+                <strong>
+                  {formatMoney(summary?.expenses_purchases ?? 0, settings, lang)}
+                </strong>
+              </span>
+              <span>
+                {t("fin.cat.one_off")}:{" "}
+                <strong>
+                  {formatMoney(summary?.expenses_one_off ?? 0, settings, lang)}
+                </strong>
+              </span>
+            </div>
+          </div>
+
+          <div className="overflow-hidden rounded-xl border border-stone-200 bg-white shadow-xs">
+            {expenses.length === 0 ? (
+              <div className="p-8 text-center text-sm text-stone-500">
+                {t("fin.expEmpty")}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-sm">
+                  <thead>
+                    <tr className="border-b border-stone-200 bg-stone-50/80 text-xs">
+                      <SortableTh
+                        label={t("fin.expDate")}
+                        field="expense_date"
+                        sortBy={expSortBy}
+                        sortDir={expSortDir}
+                        onSort={handleExpSort}
+                      />
+                      <SortableTh
+                        label={t("fin.expCategory")}
+                        field="category"
+                        sortBy={expSortBy}
+                        sortDir={expSortDir}
+                        onSort={handleExpSort}
+                      />
+                      <SortableTh
+                        label={t("fin.expTitle")}
+                        field="title"
+                        sortBy={expSortBy}
+                        sortDir={expSortDir}
+                        onSort={handleExpSort}
+                      />
+                      <SortableTh
+                        label={t("fin.expAmount")}
+                        field="amount"
+                        sortBy={expSortBy}
+                        sortDir={expSortDir}
+                        onSort={handleExpSort}
+                        align="right"
+                      />
+                      <th className="px-4 py-3 text-left text-xs font-semibold text-stone-500">
+                        {t("sales.note")}
+                      </th>
+                      <th className="px-4 py-3 text-right"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100">
+                    {expenses.map((exp) => (
+                      <tr key={exp.id} className="hover:bg-espresso-50/40">
+                        <td className="px-4 py-2.5 whitespace-nowrap text-xs text-stone-600">
+                          {exp.expense_date}
+                        </td>
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          <span
+                            className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                              CAT_BADGE[exp.category]
+                            }`}
+                          >
+                            {t(`fin.cat.${exp.category}`)}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 font-medium text-stone-900">
+                          {exp.title}
+                        </td>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap font-semibold text-red-700">
+                          {formatMoney(exp.amount, settings, lang)}
+                        </td>
+                        <td className="px-4 py-2.5 text-xs text-stone-500">
+                          {exp.note || "—"}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <div className="flex justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleEditExpense(exp)}
+                              aria-label="Edit"
+                              className="rounded-md border border-stone-200 p-1.5 text-stone-600 hover:bg-stone-100"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteExpense(exp.id)}
+                              aria-label="Delete"
+                              className="rounded-md border border-stone-200 p-1.5 text-stone-500 hover:bg-red-50 hover:text-red-700"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {pagedExpenses && (
+              <PaginationBar
+                page={pagedExpenses.page}
+                pageSize={pagedExpenses.page_size}
+                total={pagedExpenses.total}
+                totalPages={pagedExpenses.total_pages}
+                isFetching={expFetching}
+                onPageChange={setExpPage}
+                onPageSizeChange={(sz) => {
+                  setExpPageSize(sz);
+                  setExpPage(1);
+                }}
+              />
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

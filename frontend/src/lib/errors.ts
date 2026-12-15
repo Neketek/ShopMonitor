@@ -1,0 +1,143 @@
+import type { LanguageCode } from "../types/api";
+
+const EXACT_UK: Record<string, string> = {
+  "Not found": "Запис не знайдено.",
+  "Uploaded file is empty": "Завантажений файл порожній.",
+  "Excel file exceeds 15 MB limit": "Розмір Excel-файлу перевищує ліміт 15 МБ.",
+  "Excel file is empty": "Excel-файл порожній.",
+  "Category not found": "Категорію не знайдено.",
+  "Daily revenue entry not found": "Запис денного виторгу не знайдено.",
+  "Expense not found": "Витрату не знайдено.",
+  "Item not found": "Позицію складу не знайдено.",
+  "Recipe not found": "Техкарту не знайдено.",
+  "Mapping not found": "Зіставлення не знайдено.",
+  "Target recipe or item not found": "Обрану техкарту або товар не знайдено.",
+  "Sales batch not found": "Операцію продажу не знайдено.",
+  "Sales batch is already reversed": "Цю операцію продажу вже скасовано.",
+  "Stock movement not found": "Операцію руху товару не знайдено.",
+  "Movement is already reversed": "Цю операцію вже скасовано.",
+  "Only receipt or write-off movements can be reversed individually":
+    "Окремо можна скасувати лише прихід або ручне списання.",
+  "Stocktake not found": "Переоблік не знайдено.",
+  "Stocktake is already reversed": "Цей переоблік вже скасовано.",
+  "Duplicate item in stocktake submission": "У переобліку є дублікат товару.",
+  "Duplicate ingredient in recipe. Combine quantities on one line.":
+    "У рецепті є однакові складові. Об’єднайте їхню кількість в одному рядку.",
+  "Item is used in one or more recipes. Remove it from recipes or archive it instead.":
+    "Цей товар використовується в рецептах. Приберіть його з техкарт або перемістіть в архів.",
+  "Item has stock movement history. Archive it instead of deleting.":
+    "Цей товар має історію руху на складі. Замість видалення перемістіть його в архів.",
+  "Cannot switch between utility and stock-tracked types after stock movements exist.":
+    "Не можна змінювати тип між умовним ресурсом і складським товаром після появи руху на складі.",
+  "POS name must not be blank": "Назва з каси не може бути порожньою.",
+  "Invalid date format (expected YYYY-MM-DD)":
+    "Некоректний формат дати (очікується РРРР-ММ-ДД).",
+  "Invalid date_from (expected YYYY-MM-DD)": "Некоректна початкова дата.",
+  "Invalid date_to (expected YYYY-MM-DD)": "Некоректна кінцева дата.",
+  "date_from must not be after date_to":
+    "Початкова дата не може бути пізніше кінцевої.",
+  "Must not be blank": "Поле не може бути порожнім.",
+  "Must be a valid calendar date (YYYY-MM-DD)": "Вкажіть коректну календарну дату.",
+  "Must be a valid ISO date/time": "Вкажіть коректну дату та час.",
+  "Validation error": "Помилка перевірки введених даних.",
+  "Input should be a finite number": "Введіть коректне скінченне число.",
+  "Input should be a valid number": "Введіть коректне число.",
+  "Input should be a valid integer": "Введіть коректне ціле число.",
+  "Field required": "Обов’язкове поле не заповнено.",
+};
+
+type PatternRule = [RegExp, (...args: string[]) => string];
+
+const PATTERN_UK: PatternRule[] = [
+  [
+    /^Category '(.+)' already exists$/,
+    (_, name) => `Категорія «${name}» вже існує.`,
+  ],
+  [
+    /^An item named '(.+)' already exists$/,
+    (_, name) => `Позиція з назвою «${name}» вже існує.`,
+  ],
+  [
+    /^A recipe named '(.+)' already exists$/,
+    (_, name) => `Техкарта з назвою «${name}» вже існує.`,
+  ],
+  [
+    /^Item '(.+)' is archived\. Restore it before receiving stock\.$/,
+    (_, name) => `Товар «${name}» в архіві. Відновіть його перед оформленням приходу.`,
+  ],
+  [
+    /^Item '(.+)' is archived\. Restore it before writing off stock\.$/,
+    (_, name) => `Товар «${name}» в архіві. Відновіть його перед списанням.`,
+  ],
+  [
+    /^Item '(.+)' is archived\. Restore it before running a stocktake\.$/,
+    (_, name) => `Товар «${name}» в архіві. Відновіть його перед переобліком.`,
+  ],
+  [
+    /^Cannot receive physical stock for utility item '(.+)'\./,
+    (_, name) =>
+      `Для умовного ресурсу «${name}» не ведеться прихід на склад. Змінюйте його вартість у картці товару.`,
+  ],
+  [
+    /^Cannot write off non-stock utility item '(.+)'\.$/,
+    (_, name) => `Умовний ресурс «${name}» не підлягає списанню зі складу.`,
+  ],
+  [
+    /^Cannot run physical stocktake on non-stock utility item '(.+)'$/,
+    (_, name) => `Для умовного ресурсу «${name}» не проводиться фізичний переоблік.`,
+  ],
+  [
+    /^Could not read Excel file/,
+    () => "Не вдалося прочитати Excel-файл (очікується коректний файл .xlsx).",
+  ],
+  [
+    /^Invalid mapping on row '(.+)':/,
+    (_, name) => `Некоректне зіставлення для рядка «${name}».`,
+  ],
+  [/^Ingredient item\(s\) not found/, () => "Один або кілька інгредієнтів не знайдено на складі."],
+  [/^Category \d+ not found$/, () => "Обрану категорію не знайдено."],
+  [/^Item \d+ not found$/, () => "Обрану позицію складу не знайдено."],
+  [/^Recipe \d+ not found$/, () => "Обрану техкарту не знайдено."],
+  [/Input should be greater than 0/, () => "Значення має бути більшим за 0."],
+  [
+    /Input should be greater than or equal to 0/,
+    () => "Значення не може бути від’ємним.",
+  ],
+  [
+    /String should have at least 1 character/,
+    () => "Обов’язкове текстове поле не може бути порожнім.",
+  ],
+  [/Value error,\s*(.+)$/, (_, inner) => localizeErrorMessage(inner, "uk")],
+  [/Failed to fetch|NetworkError|Load failed/i, () => "Не вдалося з’єднатися із сервером."],
+  [/^Request failed \((\d+)\)$/, (_, code) => `Помилка запиту (код ${code}).`],
+  [/^Import failed \((\d+)\)$/, (_, code) => `Помилка імпорту (код ${code}).`],
+];
+
+export function localizeErrorMessage(raw: string, lang: LanguageCode): string {
+  const cleaned = raw.trim();
+  if (!cleaned) {
+    return lang === "uk" ? "Сталася помилка." : "An error occurred.";
+  }
+
+  if (lang !== "uk") {
+    // Strip Pydantic's "Value error, " prefix in English too for cleaner UI popups
+    const stripped = cleaned.replace(/^Value error,\s*/i, "");
+    if (/Failed to fetch|NetworkError|Load failed/i.test(stripped)) {
+      return "Could not connect to the server.";
+    }
+    return stripped;
+  }
+
+  if (EXACT_UK[cleaned]) {
+    return EXACT_UK[cleaned];
+  }
+
+  for (const [regex, formatter] of PATTERN_UK) {
+    const match = cleaned.match(regex);
+    if (match) {
+      return formatter(...match);
+    }
+  }
+
+  return cleaned;
+}

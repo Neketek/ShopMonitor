@@ -1,0 +1,381 @@
+from __future__ import annotations
+
+import math
+import sqlite3
+from datetime import date
+from fastapi import HTTPException
+
+from app.db import utc_now_iso
+from app.schemas import (
+    PaginatedResponse,
+    PeriodInventoryReportResponse,
+    StocktakeCreateInput,
+    StocktakeLineResponse,
+    StocktakeResponse,
+)
+
+STOCKTAKE_SORT_COLUMNS: dict[str, str] = {
+    "counted_at": "counted_at",
+    "shortage_value": "shortage_value",
+    "surplus_value": "surplus_value",
+    "net_diff_value": "net_diff_value",
+}
+
+
+def _build_stocktake_response(
+    conn: sqlite3.Connection, row: sqlite3.Row
+) -> StocktakeResponse:
+    line_rows = conn.execute(
+        "SELECT * FROM stocktake_lines WHERE stocktake_id = ? ORDER BY LOWER(item_name) ASC",
+        (row["id"],),
+    ).fetchall()
+
+    lines: list[StocktakeLineResponse] = []
+    discrepancies = 0
+    for lr in line_rows:
+        diff_qty = round(float(lr["diff_qty"]), 4)
+        if abs(diff_qty) > 1e-6:
+            discrepancies += 1
+        lines.append(
+            StocktakeLineResponse(
+                id=lr["id"],
+                item_id=lr["item_id"],
+                item_name=lr["item_name"],
+                item_unit=lr["item_unit"],
+                expected_qty=round(float(lr["expected_qty"]), 4),
+                actual_qty=round(float(lr["actual_qty"]), 4),
+                diff_qty=diff_qty,
+                unit_cost=round(float(lr["unit_cost"]), 6),
+                diff_value=round(float(lr["diff_value"]), 2),
+            )
+        )
+
+    return StocktakeResponse(
+        id=row["id"],
+        counted_at=row["counted_at"],
+        note=row["note"],
+        shortage_value=round(float(row["shortage_value"]), 2),
+        surplus_value=round(float(row["surplus_value"]), 2),
+        net_diff_value=round(float(row["net_diff_value"]), 2),
+        items_counted=len(lines),
+        discrepancies_count=discrepancies,
+        is_reversed=bool(row["is_reversed"]),
+        lines=lines,
+        created_at=row["created_at"],
+    )
+
+
+def list_stocktakes(
+    conn: sqlite3.Connection, limit: int = 50
+) -> list[StocktakeResponse]:
+    rows = conn.execute(
+        "SELECT * FROM stocktakes ORDER BY counted_at DESC, id DESC LIMIT ?",
+        (max(1, min(limit, 200)),),
+    ).fetchall()
+    return [_build_stocktake_response(conn, r) for r in rows]
+
+
+def list_stocktakes_paged(
+    conn: sqlite3.Connection,
+    page: int = 1,
+    page_size: int = 20,
+    sort_by: str = "counted_at",
+    sort_dir: str = "desc",
+) -> PaginatedResponse[StocktakeResponse]:
+    total = int(conn.execute("SELECT COUNT(*) AS cnt FROM stocktakes").fetchone()["cnt"])
+    page = max(1, page)
+    page_size = max(1, min(page_size, 200))
+    total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
+    page = min(page, total_pages)
+    offset = (page - 1) * page_size
+
+    sort_expr = STOCKTAKE_SORT_COLUMNS.get(sort_by, "counted_at")
+    direction = "ASC" if sort_dir.lower() == "asc" else "DESC"
+
+    rows = conn.execute(
+        f"""
+        SELECT * FROM stocktakes
+        ORDER BY {sort_expr} {direction}, id DESC
+        LIMIT ? OFFSET ?
+        """,
+        (page_size, offset),
+    ).fetchall()
+
+    return PaginatedResponse(
+        items=[_build_stocktake_response(conn, r) for r in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+def create_stocktake(
+    conn: sqlite3.Connection, payload: StocktakeCreateInput
+) -> StocktakeResponse:
+    now = utc_now_iso()
+    counted_at = (payload.counted_at or "").strip() or now
+
+    seen_ids: set[int] = set()
+    for line in payload.lines:
+        if line.item_id in seen_ids:
+            raise HTTPException(
+                status_code=400, detail="Duplicate item in stocktake submission"
+            )
+        seen_ids.add(line.item_id)
+
+    cursor = conn.execute(
+        """
+        INSERT INTO stocktakes (
+            counted_at, note, shortage_value, surplus_value, net_diff_value,
+            is_reversed, created_at
+        )
+        VALUES (?, ?, 0, 0, 0, 0, ?)
+        """,
+        (counted_at, payload.note.strip(), now),
+    )
+    stocktake_id = int(cursor.lastrowid)
+
+    shortage_value = 0.0
+    surplus_value = 0.0
+
+    for line in payload.lines:
+        item = conn.execute(
+            "SELECT * FROM items WHERE id = ?", (line.item_id,)
+        ).fetchone()
+        if not item:
+            raise HTTPException(
+                status_code=404, detail=f"Item {line.item_id} not found"
+            )
+        if not int(item["is_active"]):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Item '{item['name']}' is archived. Restore it before running a stocktake.",
+            )
+        if not int(item["track_stock"]):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot run physical stocktake on non-stock utility item '{item['name']}'",
+            )
+
+        expected_qty = round(float(item["current_stock"]), 4)
+        actual_qty = round(float(line.actual_qty), 4)
+        diff_qty = round(actual_qty - expected_qty, 4)
+        unit_cost = round(float(item["purchase_price"]), 6)
+        diff_value = round(diff_qty * unit_cost, 4)
+
+        if diff_value < 0:
+            shortage_value += abs(diff_value)
+        elif diff_value > 0:
+            surplus_value += diff_value
+
+        conn.execute(
+            """
+            INSERT INTO stocktake_lines (
+                stocktake_id, item_id, item_name, item_unit,
+                expected_qty, actual_qty, diff_qty, unit_cost, diff_value
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                stocktake_id,
+                line.item_id,
+                item["name"],
+                item["unit"],
+                expected_qty,
+                actual_qty,
+                diff_qty,
+                unit_cost,
+                round(diff_value, 2),
+            ),
+        )
+
+        if abs(diff_qty) > 1e-6:
+            conn.execute(
+                "UPDATE items SET current_stock = ?, updated_at = ? WHERE id = ?",
+                (actual_qty, now, line.item_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO stock_movements (
+                    item_id, movement_type, quantity_delta, unit_cost, total_cost,
+                    sale_price_snapshot, reference_type, reference_id, reason,
+                    is_reversed, occurred_at, created_at
+                )
+                VALUES (?, 'inventory_adjust', ?, ?, ?, NULL, 'stocktake', ?, ?, 0, ?, ?)
+                """,
+                (
+                    line.item_id,
+                    diff_qty,
+                    unit_cost,
+                    round(abs(diff_value), 4),
+                    stocktake_id,
+                    payload.note.strip() or f"Stocktake #{stocktake_id}",
+                    counted_at,
+                    now,
+                ),
+            )
+
+    shortage_rounded = round(shortage_value, 2)
+    surplus_rounded = round(surplus_value, 2)
+    net_rounded = round(surplus_rounded - shortage_rounded, 2)
+
+    conn.execute(
+        """
+        UPDATE stocktakes
+        SET shortage_value = ?, surplus_value = ?, net_diff_value = ?
+        WHERE id = ?
+        """,
+        (shortage_rounded, surplus_rounded, net_rounded, stocktake_id),
+    )
+
+    st_row = conn.execute(
+        "SELECT * FROM stocktakes WHERE id = ?", (stocktake_id,)
+    ).fetchone()
+    return _build_stocktake_response(conn, st_row)
+
+
+def reverse_stocktake(
+    conn: sqlite3.Connection, stocktake_id: int
+) -> StocktakeResponse:
+    st = conn.execute(
+        "SELECT * FROM stocktakes WHERE id = ?", (stocktake_id,)
+    ).fetchone()
+    if not st:
+        raise HTTPException(status_code=404, detail="Stocktake not found")
+    if int(st["is_reversed"]):
+        raise HTTPException(status_code=409, detail="Stocktake is already reversed")
+
+    now = utc_now_iso()
+    movements = conn.execute(
+        """
+        SELECT * FROM stock_movements
+        WHERE reference_type = 'stocktake' AND reference_id = ? AND is_reversed = 0
+        """,
+        (stocktake_id,),
+    ).fetchall()
+
+    for m in movements:
+        conn.execute(
+            "UPDATE stock_movements SET is_reversed = 1 WHERE id = ?", (m["id"],)
+        )
+        restore_delta = -float(m["quantity_delta"])
+        cur = conn.execute(
+            "SELECT current_stock FROM items WHERE id = ?", (m["item_id"],)
+        ).fetchone()
+        if cur:
+            new_stock = round(float(cur["current_stock"]) + restore_delta, 4)
+            conn.execute(
+                "UPDATE items SET current_stock = ?, updated_at = ? WHERE id = ?",
+                (new_stock, now, m["item_id"]),
+            )
+        conn.execute(
+            """
+            INSERT INTO stock_movements (
+                item_id, movement_type, quantity_delta, unit_cost, total_cost,
+                sale_price_snapshot, reference_type, reference_id, reason,
+                is_reversed, occurred_at, created_at
+            )
+            VALUES (?, 'reversal', ?, ?, ?, NULL, 'stocktake', ?, ?, 0, ?, ?)
+            """,
+            (
+                m["item_id"],
+                restore_delta,
+                float(m["unit_cost"]),
+                float(m["total_cost"]),
+                stocktake_id,
+                f"Reversal of stocktake #{stocktake_id}",
+                now,
+                now,
+            ),
+        )
+
+    conn.execute("UPDATE stocktakes SET is_reversed = 1 WHERE id = ?", (stocktake_id,))
+    updated = conn.execute(
+        "SELECT * FROM stocktakes WHERE id = ?", (stocktake_id,)
+    ).fetchone()
+    return _build_stocktake_response(conn, updated)
+
+
+def get_period_inventory_report(
+    conn: sqlite3.Connection,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> PeriodInventoryReportResponse:
+    today = date.today()
+    d_from = (date_from or "").strip() or today.replace(day=1).isoformat()
+    d_to = (date_to or "").strip() or today.isoformat()
+    try:
+        parsed_from = date.fromisoformat(d_from)
+        parsed_to = date.fromisoformat(d_to)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date format (expected YYYY-MM-DD)")
+    if parsed_from > parsed_to:
+        raise HTTPException(status_code=400, detail="date_from must not be after date_to")
+    d_from = parsed_from.isoformat()
+    d_to = parsed_to.isoformat()
+
+    sales_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(total_revenue), 0) AS rev,
+               COALESCE(SUM(total_cogs), 0) AS cogs
+        FROM sales_batches
+        WHERE is_reversed = 0
+          AND substr(occurred_at, 1, 10) >= ?
+          AND substr(occurred_at, 1, 10) <= ?
+        """,
+        (d_from, d_to),
+    ).fetchone()
+
+    daily_rev_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(total_amount), 0) AS total
+        FROM daily_revenues
+        WHERE revenue_date >= ? AND revenue_date <= ?
+        """,
+        (d_from, d_to),
+    ).fetchone()
+
+    wo_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(total_cost), 0) AS total
+        FROM stock_movements
+        WHERE movement_type = 'writeoff'
+          AND is_reversed = 0
+          AND substr(occurred_at, 1, 10) >= ?
+          AND substr(occurred_at, 1, 10) <= ?
+        """,
+        (d_from, d_to),
+    ).fetchone()
+
+    st_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(shortage_value), 0) AS shortage,
+               COALESCE(SUM(surplus_value), 0) AS surplus
+        FROM stocktakes
+        WHERE is_reversed = 0
+          AND substr(counted_at, 1, 10) >= ?
+          AND substr(counted_at, 1, 10) <= ?
+        """,
+        (d_from, d_to),
+    ).fetchone()
+
+    sales_rev = round(float(sales_row["rev"] or 0.0), 2)
+    sales_cogs = round(float(sales_row["cogs"] or 0.0), 2)
+    daily_rev = round(float(daily_rev_row["total"] or 0.0), 2)
+    writeoffs_val = round(float(wo_row["total"] or 0.0), 2)
+    shortage_val = round(float(st_row["shortage"] or 0.0), 2)
+    surplus_val = round(float(st_row["surplus"] or 0.0), 2)
+    total_out = round(sales_cogs + writeoffs_val + shortage_val - surplus_val, 2)
+
+    return PeriodInventoryReportResponse(
+        date_from=d_from,
+        date_to=d_to,
+        sales_revenue=sales_rev,
+        daily_revenue_total=daily_rev,
+        sales_cogs=sales_cogs,
+        writeoffs_value=writeoffs_val,
+        stocktake_shortage_value=shortage_val,
+        stocktake_surplus_value=surplus_val,
+        total_stock_out_value=total_out,
+    )

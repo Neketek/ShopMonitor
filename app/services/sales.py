@@ -1,0 +1,698 @@
+from __future__ import annotations
+
+import math
+import sqlite3
+from datetime import date
+from fastapi import HTTPException
+
+from app.db import utc_now_iso
+from app.schemas import (
+    ExcelImportPreviewResponse,
+    PaginatedResponse,
+    ParsedSalesRow,
+    PosNameMappingResponse,
+    PosNameMappingUpsert,
+    PosRematchEntry,
+    SaleBatchCreateInput,
+    SaleBatchResponse,
+    SaleLineResponse,
+)
+
+SALES_SORT_COLUMNS: dict[str, str] = {
+    "occurred_at": "occurred_at",
+    "source": "source",
+    "receipt_count": "receipt_count",
+    "total_revenue": "total_revenue",
+    "total_cogs": "total_cogs",
+    "gross_profit": "(total_revenue - total_cogs)",
+}
+
+MAPPINGS_SORT_COLUMNS: dict[str, str] = {
+    "pos_name": "LOWER(pos_name)",
+    "target_type": "target_type",
+    "created_at": "created_at",
+}
+from app.services.pos_parser import parse_sales_excel
+
+
+def _load_target_lookups(
+    conn: sqlite3.Connection,
+) -> tuple[
+    dict[int, sqlite3.Row],
+    dict[int, sqlite3.Row],
+    dict[str, tuple[str, int, str]],
+    dict[str, tuple[str, int, str]],
+]:
+    recipes = conn.execute("SELECT id, name, is_active FROM recipes").fetchall()
+    items = conn.execute("SELECT id, name, item_type, track_stock, purchase_price, is_active FROM items").fetchall()
+
+    recipes_by_id = {int(r["id"]): r for r in recipes}
+    items_by_id = {int(i["id"]): i for i in items}
+
+    exact_by_name: dict[str, tuple[str, int, str]] = {}
+    for r in recipes:
+        if int(r["is_active"]):
+            exact_by_name[r["name"].strip().lower()] = ("recipe", int(r["id"]), r["name"])
+    for i in items:
+        if int(i["is_active"]):
+            key = i["name"].strip().lower()
+            # Prefer recipe on tie, otherwise match active item
+            if key not in exact_by_name:
+                exact_by_name[key] = ("item", int(i["id"]), i["name"])
+
+    mappings_rows = conn.execute("SELECT * FROM pos_name_mappings").fetchall()
+    saved_mappings: dict[str, tuple[str, int, str]] = {}
+    for m in mappings_rows:
+        t_type = m["target_type"]
+        t_id = int(m["target_id"])
+        if t_type == "recipe" and t_id in recipes_by_id:
+            saved_mappings[m["pos_name"].strip().lower()] = (
+                "recipe",
+                t_id,
+                recipes_by_id[t_id]["name"],
+            )
+        elif t_type == "item" and t_id in items_by_id:
+            saved_mappings[m["pos_name"].strip().lower()] = (
+                "item",
+                t_id,
+                items_by_id[t_id]["name"],
+            )
+
+    return recipes_by_id, items_by_id, saved_mappings, exact_by_name
+
+
+def preview_excel_import(
+    conn: sqlite3.Connection,
+    file_bytes: bytes,
+    filename: str,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> ExcelImportPreviewResponse:
+    if date_from:
+        try:
+            date_from = date.fromisoformat(date_from).isoformat()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid date_from (expected YYYY-MM-DD)")
+    if date_to:
+        try:
+            date_to = date.fromisoformat(date_to).isoformat()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid date_to (expected YYYY-MM-DD)")
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=400, detail="date_from must not be after date_to")
+
+    parsed = parse_sales_excel(file_bytes, date_from=date_from, date_to=date_to)
+    _, _, saved_mappings, exact_by_name = _load_target_lookups(conn)
+
+    duplicate_count = 0
+    if parsed.fiscal_receipt_ids:
+        # Check in chunks of 500 to stay well under SQLite parameter limits
+        for start in range(0, len(parsed.fiscal_receipt_ids), 500):
+            chunk = parsed.fiscal_receipt_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            cnt = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM imported_fiscal_receipts WHERE num_fiscal IN ({placeholders})",
+                chunk,
+            ).fetchone()["cnt"]
+            duplicate_count += int(cnt)
+
+    preview_rows: list[ParsedSalesRow] = []
+    total_revenue = 0.0
+    for raw in parsed.rows:
+        key = raw.pos_name.strip().lower()
+        target_type = None
+        target_id = None
+        target_name = ""
+        match_source = "unmapped"
+
+        if key in saved_mappings:
+            target_type, target_id, target_name = saved_mappings[key]
+            match_source = "mapping"
+        elif key in exact_by_name:
+            target_type, target_id, target_name = exact_by_name[key]
+            match_source = "exact"
+
+        total_revenue += raw.line_total
+        preview_rows.append(
+            ParsedSalesRow(
+                pos_name=raw.pos_name,
+                quantity=raw.quantity,
+                unit_price=raw.unit_price,
+                line_total=raw.line_total,
+                target_type=target_type,
+                target_id=target_id,
+                target_name=target_name,
+                match_source=match_source,
+            )
+        )
+
+    return ExcelImportPreviewResponse(
+        filename=filename,
+        format_detected=parsed.format_detected,  # type: ignore[arg-type]
+        total_rows_read=parsed.total_rows_read,
+        skipped_rows=parsed.skipped_rows,
+        date_min=parsed.date_min,
+        date_max=parsed.date_max,
+        available_dates=parsed.available_dates,
+        receipt_count=parsed.receipt_count,
+        fiscal_receipt_ids=parsed.fiscal_receipt_ids,
+        duplicate_receipt_count=duplicate_count,
+        total_revenue=round(total_revenue, 2),
+        rows=preview_rows,
+    )
+
+
+def rematch_pos_names(
+    conn: sqlite3.Connection, pos_names: list[str]
+) -> list[PosRematchEntry]:
+    _, _, saved_mappings, exact_by_name = _load_target_lookups(conn)
+    results: list[PosRematchEntry] = []
+    for raw_name in pos_names:
+        key = raw_name.strip().lower()
+        if key in saved_mappings:
+            t_type, t_id, t_name = saved_mappings[key]
+            match_source = "mapping"
+        elif key in exact_by_name:
+            t_type, t_id, t_name = exact_by_name[key]
+            match_source = "exact"
+        else:
+            t_type, t_id, t_name = None, None, ""
+            match_source = "unmapped"
+        results.append(
+            PosRematchEntry(
+                pos_name=raw_name,
+                target_type=t_type,  # type: ignore[arg-type]
+                target_id=t_id,
+                target_name=t_name,
+                match_source=match_source,  # type: ignore[arg-type]
+            )
+        )
+    return results
+
+
+def list_mappings(conn: sqlite3.Connection) -> list[PosNameMappingResponse]:
+    recipes_by_id, items_by_id, _, _ = _load_target_lookups(conn)
+    rows = conn.execute(
+        "SELECT * FROM pos_name_mappings ORDER BY LOWER(pos_name) ASC"
+    ).fetchall()
+    result: list[PosNameMappingResponse] = []
+    for r in rows:
+        t_type = r["target_type"]
+        t_id = int(r["target_id"])
+        if t_type == "recipe" and t_id in recipes_by_id:
+            t_name = recipes_by_id[t_id]["name"]
+        elif t_type == "item" and t_id in items_by_id:
+            t_name = items_by_id[t_id]["name"]
+        else:
+            continue
+        result.append(
+            PosNameMappingResponse(
+                id=r["id"],
+                pos_name=r["pos_name"],
+                target_type=t_type,
+                target_id=t_id,
+                target_name=t_name,
+                created_at=r["created_at"],
+            )
+        )
+    return result
+
+
+def list_mappings_paged(
+    conn: sqlite3.Connection,
+    page: int = 1,
+    page_size: int = 20,
+    sort_by: str = "pos_name",
+    sort_dir: str = "asc",
+    search: str | None = None,
+) -> PaginatedResponse[PosNameMappingResponse]:
+    all_valid = list_mappings(conn)
+    if search and search.strip():
+        q = search.strip().lower()
+        all_valid = [
+            m
+            for m in all_valid
+            if q in m.pos_name.lower() or q in m.target_name.lower()
+        ]
+
+    reverse = sort_dir.lower() == "desc"
+    if sort_by == "target_name":
+        all_valid.sort(key=lambda m: m.target_name.lower(), reverse=reverse)
+    elif sort_by == "target_type":
+        all_valid.sort(key=lambda m: (m.target_type, m.pos_name.lower()), reverse=reverse)
+    elif sort_by == "created_at":
+        all_valid.sort(key=lambda m: m.created_at, reverse=reverse)
+    else:
+        all_valid.sort(key=lambda m: m.pos_name.lower(), reverse=reverse)
+
+    total = len(all_valid)
+    page = max(1, page)
+    page_size = max(1, min(page_size, 200))
+    total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
+    page = min(page, total_pages)
+    start = (page - 1) * page_size
+
+    return PaginatedResponse(
+        items=all_valid[start : start + page_size],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+def upsert_mapping(
+    conn: sqlite3.Connection, payload: PosNameMappingUpsert
+) -> PosNameMappingResponse:
+    now = utc_now_iso()
+    pos_name = payload.pos_name.strip()
+    if not pos_name:
+        raise HTTPException(status_code=400, detail="POS name must not be blank")
+
+    if payload.target_type == "recipe":
+        target = conn.execute(
+            "SELECT id, name FROM recipes WHERE id = ?", (payload.target_id,)
+        ).fetchone()
+    else:
+        target = conn.execute(
+            "SELECT id, name FROM items WHERE id = ?", (payload.target_id,)
+        ).fetchone()
+    if not target:
+        raise HTTPException(status_code=404, detail="Target recipe or item not found")
+
+    conn.execute(
+        """
+        INSERT INTO pos_name_mappings (pos_name, target_type, target_id, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(pos_name) DO UPDATE SET
+            target_type = excluded.target_type,
+            target_id = excluded.target_id
+        """,
+        (pos_name, payload.target_type, payload.target_id, now),
+    )
+    row = conn.execute(
+        "SELECT * FROM pos_name_mappings WHERE pos_name = ?", (pos_name,)
+    ).fetchone()
+    return PosNameMappingResponse(
+        id=row["id"],
+        pos_name=row["pos_name"],
+        target_type=row["target_type"],
+        target_id=int(row["target_id"]),
+        target_name=target["name"],
+        created_at=row["created_at"],
+    )
+
+
+def delete_mapping(conn: sqlite3.Connection, mapping_id: int) -> None:
+    existing = conn.execute(
+        "SELECT id FROM pos_name_mappings WHERE id = ?", (mapping_id,)
+    ).fetchone()
+    if not existing:
+        raise HTTPException(status_code=404, detail="Mapping not found")
+    conn.execute("DELETE FROM pos_name_mappings WHERE id = ?", (mapping_id,))
+
+
+def _build_batch_response(
+    conn: sqlite3.Connection, batch_row: sqlite3.Row, include_lines: bool = True
+) -> SaleBatchResponse:
+    line_rows = conn.execute(
+        "SELECT * FROM sales_lines WHERE batch_id = ? ORDER BY id ASC",
+        (batch_row["id"],),
+    ).fetchall()
+
+    lines: list[SaleLineResponse] = []
+    unmapped = 0
+    for lr in line_rows:
+        if lr["target_type"] is None:
+            unmapped += 1
+        if include_lines:
+            lines.append(
+                SaleLineResponse(
+                    id=lr["id"],
+                    pos_name=lr["pos_name"],
+                    target_type=lr["target_type"],
+                    target_id=lr["target_id"],
+                    target_name=lr["target_name"],
+                    quantity=round(float(lr["quantity"]), 4),
+                    unit_price=round(float(lr["unit_price"]), 4),
+                    line_total=round(float(lr["line_total"]), 2),
+                    unit_cogs=round(float(lr["unit_cogs"]), 4),
+                    total_cogs=round(float(lr["total_cogs"]), 2),
+                )
+            )
+
+    rev = round(float(batch_row["total_revenue"]), 2)
+    cogs = round(float(batch_row["total_cogs"]), 2)
+    return SaleBatchResponse(
+        id=batch_row["id"],
+        source=batch_row["source"],
+        source_filename=batch_row["source_filename"],
+        occurred_at=batch_row["occurred_at"],
+        date_from=batch_row["date_from"],
+        date_to=batch_row["date_to"],
+        receipt_count=int(batch_row["receipt_count"]),
+        total_revenue=rev,
+        total_cogs=cogs,
+        gross_profit=round(rev - cogs, 2),
+        note=batch_row["note"],
+        is_reversed=bool(batch_row["is_reversed"]),
+        lines_count=len(line_rows),
+        unmapped_count=unmapped,
+        lines=lines,
+        created_at=batch_row["created_at"],
+    )
+
+
+def create_sales_batch(
+    conn: sqlite3.Connection, payload: SaleBatchCreateInput
+) -> SaleBatchResponse:
+    now = utc_now_iso()
+    occurred_at = (payload.occurred_at or "").strip() or now
+
+    cursor = conn.execute(
+        """
+        INSERT INTO sales_batches (
+            source, source_filename, occurred_at, date_from, date_to,
+            receipt_count, total_revenue, total_cogs, note, is_reversed, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, 0, ?)
+        """,
+        (
+            payload.source,
+            payload.source_filename.strip(),
+            occurred_at,
+            payload.date_from,
+            payload.date_to,
+            payload.receipt_count,
+            payload.note.strip(),
+            now,
+        ),
+    )
+    batch_id = int(cursor.lastrowid)
+
+    total_revenue = 0.0
+    total_cogs = 0.0
+
+    for line in payload.lines:
+        qty = float(line.quantity)
+        unit_price = float(line.unit_price)
+        line_total = (
+            round(float(line.line_total), 2)
+            if line.line_total is not None
+            else round(qty * unit_price, 2)
+        )
+        total_revenue += line_total
+
+        target_type = line.target_type
+        target_id = line.target_id
+        target_name = ""
+        line_total_cogs = 0.0
+        line_unit_cogs = 0.0
+
+        if (target_type is None) != (target_id is None):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid mapping on row '{line.pos_name}': target_type and target_id must both be set or both empty.",
+            )
+
+        if target_type == "item" and target_id is not None:
+            item = conn.execute(
+                "SELECT * FROM items WHERE id = ?", (target_id,)
+            ).fetchone()
+            if not item:
+                raise HTTPException(
+                    status_code=404, detail=f"Item {target_id} not found"
+                )
+            target_name = item["name"]
+            unit_cost = float(item["purchase_price"])
+            line_unit_cogs = round(unit_cost, 4)
+            line_total_cogs = round(qty * unit_cost, 4)
+
+            if int(item["track_stock"]):
+                new_stock = round(float(item["current_stock"]) - qty, 4)
+                conn.execute(
+                    "UPDATE items SET current_stock = ?, updated_at = ? WHERE id = ?",
+                    (new_stock, now, target_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO stock_movements (
+                        item_id, movement_type, quantity_delta, unit_cost, total_cost,
+                        sale_price_snapshot, reference_type, reference_id, reason,
+                        is_reversed, occurred_at, created_at
+                    )
+                    VALUES (?, 'sale', ?, ?, ?, ?, 'sale_batch', ?, ?, 0, ?, ?)
+                    """,
+                    (
+                        target_id,
+                        -qty,
+                        unit_cost,
+                        line_total_cogs,
+                        unit_price,
+                        batch_id,
+                        f"Sale: {target_name}",
+                        occurred_at,
+                        now,
+                    ),
+                )
+
+        elif target_type == "recipe" and target_id is not None:
+            recipe = conn.execute(
+                "SELECT * FROM recipes WHERE id = ?", (target_id,)
+            ).fetchone()
+            if not recipe:
+                raise HTTPException(
+                    status_code=404, detail=f"Recipe {target_id} not found"
+                )
+            target_name = recipe["name"]
+
+            ing_rows = conn.execute(
+                """
+                SELECT ri.item_id, ri.quantity, i.name, i.track_stock,
+                       i.current_stock, i.purchase_price
+                FROM recipe_ingredients ri
+                JOIN items i ON i.id = ri.item_id
+                WHERE ri.recipe_id = ?
+                """,
+                (target_id,),
+            ).fetchall()
+
+            for ing in ing_rows:
+                used_qty = round(qty * float(ing["quantity"]), 4)
+                unit_cost = float(ing["purchase_price"])
+                comp_cost = round(used_qty * unit_cost, 4)
+                line_total_cogs += comp_cost
+
+                if int(ing["track_stock"]):
+                    # Re-read current_stock in case multiple lines in this batch use the same ingredient
+                    cur = conn.execute(
+                        "SELECT current_stock FROM items WHERE id = ?",
+                        (ing["item_id"],),
+                    ).fetchone()
+                    new_stock = round(float(cur["current_stock"]) - used_qty, 4)
+                    conn.execute(
+                        "UPDATE items SET current_stock = ?, updated_at = ? WHERE id = ?",
+                        (new_stock, now, ing["item_id"]),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO stock_movements (
+                            item_id, movement_type, quantity_delta, unit_cost, total_cost,
+                            sale_price_snapshot, reference_type, reference_id, reason,
+                            is_reversed, occurred_at, created_at
+                        )
+                        VALUES (?, 'sale', ?, ?, ?, NULL, 'sale_batch', ?, ?, 0, ?, ?)
+                        """,
+                        (
+                            ing["item_id"],
+                            -used_qty,
+                            unit_cost,
+                            comp_cost,
+                            batch_id,
+                            f"Sale: {target_name} ×{qty:g}",
+                            occurred_at,
+                            now,
+                        ),
+                    )
+
+            line_total_cogs = round(line_total_cogs, 4)
+            line_unit_cogs = round(line_total_cogs / qty, 4) if qty > 0 else 0.0
+
+        # Persist POS name mapping if requested and mapped
+        if line.save_mapping and target_type is not None and target_id is not None:
+            conn.execute(
+                """
+                INSERT INTO pos_name_mappings (pos_name, target_type, target_id, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(pos_name) DO UPDATE SET
+                    target_type = excluded.target_type,
+                    target_id = excluded.target_id
+                """,
+                (line.pos_name, target_type, target_id, now),
+            )
+
+        total_cogs += line_total_cogs
+
+        conn.execute(
+            """
+            INSERT INTO sales_lines (
+                batch_id, pos_name, target_type, target_id, target_name,
+                quantity, unit_price, line_total, unit_cogs, total_cogs
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                batch_id,
+                line.pos_name,
+                target_type,
+                target_id,
+                target_name,
+                qty,
+                unit_price,
+                line_total,
+                line_unit_cogs,
+                round(line_total_cogs, 2),
+            ),
+        )
+
+    conn.execute(
+        "UPDATE sales_batches SET total_revenue = ?, total_cogs = ? WHERE id = ?",
+        (round(total_revenue, 2), round(total_cogs, 2), batch_id),
+    )
+
+    if payload.fiscal_receipt_ids:
+        for nf in payload.fiscal_receipt_ids:
+            cleaned = nf.strip()
+            if cleaned:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO imported_fiscal_receipts (num_fiscal, batch_id, created_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (cleaned, batch_id, now),
+                )
+
+    batch_row = conn.execute(
+        "SELECT * FROM sales_batches WHERE id = ?", (batch_id,)
+    ).fetchone()
+    return _build_batch_response(conn, batch_row, include_lines=True)
+
+
+def list_sales_batches(
+    conn: sqlite3.Connection, limit: int = 50
+) -> list[SaleBatchResponse]:
+    rows = conn.execute(
+        "SELECT * FROM sales_batches ORDER BY occurred_at DESC, id DESC LIMIT ?",
+        (max(1, min(limit, 200)),),
+    ).fetchall()
+    return [_build_batch_response(conn, r, include_lines=True) for r in rows]
+
+
+def list_sales_batches_paged(
+    conn: sqlite3.Connection,
+    page: int = 1,
+    page_size: int = 20,
+    sort_by: str = "occurred_at",
+    sort_dir: str = "desc",
+) -> PaginatedResponse[SaleBatchResponse]:
+    total = int(
+        conn.execute("SELECT COUNT(*) AS cnt FROM sales_batches").fetchone()["cnt"]
+    )
+    page = max(1, page)
+    page_size = max(1, min(page_size, 200))
+    total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
+    page = min(page, total_pages)
+    offset = (page - 1) * page_size
+
+    sort_expr = SALES_SORT_COLUMNS.get(sort_by, "occurred_at")
+    direction = "ASC" if sort_dir.lower() == "asc" else "DESC"
+
+    rows = conn.execute(
+        f"""
+        SELECT * FROM sales_batches
+        ORDER BY {sort_expr} {direction}, id DESC
+        LIMIT ? OFFSET ?
+        """,
+        (page_size, offset),
+    ).fetchall()
+
+    return PaginatedResponse(
+        items=[_build_batch_response(conn, r, include_lines=True) for r in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+def get_sales_batch(conn: sqlite3.Connection, batch_id: int) -> SaleBatchResponse:
+    row = conn.execute(
+        "SELECT * FROM sales_batches WHERE id = ?", (batch_id,)
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Sales batch not found")
+    return _build_batch_response(conn, row, include_lines=True)
+
+
+def reverse_sales_batch(conn: sqlite3.Connection, batch_id: int) -> SaleBatchResponse:
+    batch = conn.execute(
+        "SELECT * FROM sales_batches WHERE id = ?", (batch_id,)
+    ).fetchone()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Sales batch not found")
+    if int(batch["is_reversed"]):
+        raise HTTPException(status_code=409, detail="Sales batch is already reversed")
+
+    now = utc_now_iso()
+    movements = conn.execute(
+        """
+        SELECT * FROM stock_movements
+        WHERE reference_type = 'sale_batch' AND reference_id = ? AND is_reversed = 0
+        """,
+        (batch_id,),
+    ).fetchall()
+
+    for m in movements:
+        conn.execute(
+            "UPDATE stock_movements SET is_reversed = 1 WHERE id = ?", (m["id"],)
+        )
+        restore_delta = -float(m["quantity_delta"])  # positive restore
+        cur = conn.execute(
+            "SELECT current_stock FROM items WHERE id = ?", (m["item_id"],)
+        ).fetchone()
+        if cur:
+            new_stock = round(float(cur["current_stock"]) + restore_delta, 4)
+            conn.execute(
+                "UPDATE items SET current_stock = ?, updated_at = ? WHERE id = ?",
+                (new_stock, now, m["item_id"]),
+            )
+        conn.execute(
+            """
+            INSERT INTO stock_movements (
+                item_id, movement_type, quantity_delta, unit_cost, total_cost,
+                sale_price_snapshot, reference_type, reference_id, reason,
+                is_reversed, occurred_at, created_at
+            )
+            VALUES (?, 'reversal', ?, ?, ?, NULL, 'sale_batch', ?, ?, 0, ?, ?)
+            """,
+            (
+                m["item_id"],
+                restore_delta,
+                float(m["unit_cost"]),
+                float(m["total_cost"]),
+                batch_id,
+                f"Reversal of sale batch #{batch_id}",
+                now,
+                now,
+            ),
+        )
+
+    conn.execute("UPDATE sales_batches SET is_reversed = 1 WHERE id = ?", (batch_id,))
+    conn.execute(
+        "DELETE FROM imported_fiscal_receipts WHERE batch_id = ?", (batch_id,)
+    )
+
+    updated = conn.execute(
+        "SELECT * FROM sales_batches WHERE id = ?", (batch_id,)
+    ).fetchone()
+    return _build_batch_response(conn, updated, include_lines=True)

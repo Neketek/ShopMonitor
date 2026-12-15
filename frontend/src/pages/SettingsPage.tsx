@@ -1,0 +1,175 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { Download } from "lucide-react";
+import { useAppSettings, useUpdateSettings } from "../lib/queries";
+import { useT } from "../lib/i18n";
+import { useUiStore } from "../store/uiStore";
+import type { CurrencyPosition, LanguageCode } from "../types/api";
+
+export function SettingsPage() {
+  const { t } = useT();
+  const { data: settings } = useAppSettings();
+  const updateSettings = useUpdateSettings();
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  const [shopName, setShopName] = useState("Coffee Shop");
+  const [currencySymbol, setCurrencySymbol] = useState("$");
+  const [currencyName, setCurrencyName] = useState("USD");
+  const [currencyPosition, setCurrencyPosition] =
+    useState<CurrencyPosition>("prefix");
+  const [defaultLanguage, setDefaultLanguage] = useState<LanguageCode>("uk");
+
+  useEffect(() => {
+    if (!settings) return;
+    setShopName(settings.shop_name);
+    setCurrencySymbol(settings.currency_symbol);
+    setCurrencyName(settings.currency_name);
+    setCurrencyPosition(settings.currency_position);
+    setDefaultLanguage(settings.default_language);
+  }, [settings]);
+
+  const preview =
+    currencyPosition === "suffix"
+      ? `55.00 ${currencySymbol || "$"}`
+      : `${currencySymbol || "$"}55.00`;
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanedShop = shopName.trim();
+    const cleanedSym = currencySymbol.trim();
+    const cleanedCode = currencyName.trim();
+    if (!cleanedShop || !cleanedSym || !cleanedCode) {
+      pushToast(t("val.requiredFields"), "error");
+      return;
+    }
+    try {
+      await updateSettings.mutateAsync({
+        shop_name: cleanedShop,
+        currency_symbol: cleanedSym,
+        currency_name: cleanedCode,
+        currency_position: currencyPosition,
+        default_language: defaultLanguage,
+      });
+      pushToast(t("toast.saved"), "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+      <div className="rounded-xl border border-stone-200 bg-white shadow-xs">
+        <div className="border-b border-stone-200 px-5 py-4">
+          <h2 className="text-sm font-semibold text-stone-900">
+            {t("set.generalTitle")}
+          </h2>
+        </div>
+
+        <form noValidate onSubmit={handleSubmit} className="space-y-4 p-5">
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs font-semibold text-stone-600">
+                {t("set.shopName")}
+              </label>
+              <input
+                required
+                value={shopName}
+                onChange={(e) => setShopName(e.target.value)}
+                className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-stone-600">
+                {t("set.currencySymbol")}
+              </label>
+              <input
+                required
+                value={currencySymbol}
+                onChange={(e) => setCurrencySymbol(e.target.value)}
+                className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-stone-600">
+                {t("set.currencyName")}
+              </label>
+              <input
+                required
+                value={currencyName}
+                onChange={(e) => setCurrencyName(e.target.value)}
+                className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-stone-600">
+                {t("set.currencyPos")}
+              </label>
+              <select
+                value={currencyPosition}
+                onChange={(e) =>
+                  setCurrencyPosition(e.target.value as CurrencyPosition)
+                }
+                className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
+              >
+                <option value="prefix">{t("set.posPrefix")}</option>
+                <option value="suffix">{t("set.posSuffix")}</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-stone-600">
+                {t("set.defaultLang")}
+              </label>
+              <select
+                value={defaultLanguage}
+                onChange={(e) =>
+                  setDefaultLanguage(e.target.value as LanguageCode)
+                }
+                className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
+              >
+                <option value="uk">Українська (UA)</option>
+                <option value="en">English (EN)</option>
+              </select>
+            </div>
+
+            <div className="rounded-lg border border-stone-200 bg-espresso-50 px-3.5 py-2.5 text-sm sm:col-span-2">
+              <span className="text-stone-500">{t("set.preview")}: </span>
+              <strong className="ml-1 text-base text-stone-900">{preview}</strong>
+            </div>
+          </div>
+
+          <div className="flex justify-end border-t border-stone-200 pt-4">
+            <button
+              type="submit"
+              disabled={updateSettings.isPending}
+              className="rounded-lg bg-espresso-700 px-4 py-2 text-xs font-semibold text-white hover:bg-espresso-800 disabled:opacity-50"
+            >
+              {t("set.saveBtn")}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div className="rounded-xl border border-stone-200 bg-white shadow-xs">
+        <div className="border-b border-stone-200 px-5 py-4">
+          <h2 className="text-sm font-semibold text-stone-900">
+            {t("set.dataTitle")}
+          </h2>
+        </div>
+        <div className="space-y-4 p-5">
+          <p className="text-sm text-stone-600">{t("set.backupDesc")}</p>
+          <a
+            href="/api/settings/backup"
+            download
+            className="inline-flex items-center gap-2 rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+          >
+            <Download className="h-4 w-4" />
+            {t("set.downloadBackup")}
+          </a>
+        </div>
+      </div>
+    </div>
+  );
+}

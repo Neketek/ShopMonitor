@@ -1,0 +1,468 @@
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Plus, Trash2, RotateCcw } from "lucide-react";
+import {
+  useAppSettings,
+  useCreateWriteoffs,
+  useItems,
+  useMovementsPaged,
+  useReverseMovement,
+} from "../lib/queries";
+import {
+  currentLocalDateTimeInput,
+  formatDateTime,
+  formatMoney,
+  formatNumber,
+} from "../lib/format";
+import { useT } from "../lib/i18n";
+import { useUiStore } from "../store/uiStore";
+import { PaginationBar, SortableTh, toggleSort } from "../components/TableControls";
+import type { SortDir } from "../types/api";
+
+interface WriteoffDraftLine {
+  key: number;
+  item_id: string;
+  quantity: string;
+  reason: string;
+}
+
+let woSeq = 1;
+
+export function WriteoffsPage() {
+  const { t, unitLabel, lang } = useT();
+  const { data: settings } = useAppSettings();
+  const { data: items = [] } = useItems();
+
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [sortBy, setSortBy] = useState("occurred_at");
+  const [sortDir, setSortDir] = useState<SortDir>("desc");
+
+  const { data: pagedWriteoffs, isFetching } = useMovementsPaged({
+    page,
+    page_size: pageSize,
+    sort_by: sortBy,
+    sort_dir: sortDir,
+    movement_type: "writeoff",
+  });
+  const writeoffs = pagedWriteoffs?.items ?? [];
+
+  const handleSort = (field: string) => {
+    const next = toggleSort(
+      sortBy,
+      sortDir,
+      field,
+      field === "occurred_at" ? "desc" : "asc",
+    );
+    setSortBy(next.sortBy);
+    setSortDir(next.sortDir);
+    setPage(1);
+  };
+
+  const createWriteoffs = useCreateWriteoffs();
+  const reverseMovement = useReverseMovement();
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  const stockItems = useMemo(
+    () => items.filter((i) => i.is_active && i.track_stock),
+    [items],
+  );
+  const itemById = useMemo(
+    () => new Map(stockItems.map((i) => [i.id, i])),
+    [stockItems],
+  );
+
+  const [occurredAt, setOccurredAt] = useState(currentLocalDateTimeInput);
+  const [defaultReason, setDefaultReason] = useState("");
+  const [lines, setLines] = useState<WriteoffDraftLine[]>([]);
+
+  useEffect(() => {
+    if (stockItems.length > 0 && lines.length === 0) {
+      setLines([
+        {
+          key: woSeq++,
+          item_id: String(stockItems[0].id),
+          quantity: "",
+          reason: "",
+        },
+      ]);
+    }
+  }, [stockItems, lines.length]);
+
+  const totalLoss = useMemo(() => {
+    let sum = 0;
+    for (const line of lines) {
+      const item = itemById.get(Number(line.item_id));
+      const qty = Number(line.quantity);
+      if (item && qty > 0) {
+        sum += qty * item.purchase_price;
+      }
+    }
+    return sum;
+  }, [lines, itemById]);
+
+  const addLine = () => {
+    setLines((prev) => [
+      ...prev,
+      {
+        key: woSeq++,
+        item_id: stockItems[0] ? String(stockItems[0].id) : "",
+        quantity: "",
+        reason: "",
+      },
+    ]);
+  };
+
+  const updateLine = (
+    key: number,
+    field: keyof Omit<WriteoffDraftLine, "key">,
+    value: string,
+  ) => {
+    setLines((prev) =>
+      prev.map((l) => (l.key === key ? { ...l, [field]: value } : l)),
+    );
+  };
+
+  const removeLine = (key: number) => {
+    setLines((prev) => (prev.length > 1 ? prev.filter((l) => l.key !== key) : prev));
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const validatedLines = [];
+    for (const l of lines) {
+      const itemId = Number(l.item_id);
+      const qty = Number(l.quantity);
+      if (!(itemId > 0) || !Number.isFinite(qty) || qty <= 0) {
+        pushToast(t("val.positiveQty"), "error");
+        return;
+      }
+      validatedLines.push({
+        item_id: itemId,
+        quantity: qty,
+        reason: l.reason.trim(),
+      });
+    }
+
+    try {
+      await createWriteoffs.mutateAsync({
+        occurred_at: occurredAt ? new Date(occurredAt).toISOString() : null,
+        reason: defaultReason.trim(),
+        lines: validatedLines,
+      });
+      setOccurredAt(currentLocalDateTimeInput());
+      setDefaultReason("");
+      setLines(
+        stockItems[0]
+          ? [
+              {
+                key: woSeq++,
+                item_id: String(stockItems[0].id),
+                quantity: "",
+                reason: "",
+              },
+            ]
+          : [],
+      );
+      pushToast(t("toast.writeoffDone"), "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleReverse = async (id: number) => {
+    if (!window.confirm(t("wo.confirmReverse"))) return;
+    try {
+      await reverseMovement.mutateAsync(id);
+      pushToast(t("toast.reversed"), "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="rounded-xl border border-stone-200 bg-white shadow-xs">
+        <div className="border-b border-stone-200 px-5 py-4">
+          <h2 className="text-sm font-semibold text-stone-900">
+            {t("wo.formTitle")}
+          </h2>
+          <p className="mt-0.5 text-xs text-stone-500">{t("wo.hint")}</p>
+        </div>
+
+        <div className="p-5">
+          {stockItems.length === 0 ? (
+            <p className="text-sm text-stone-500">{t("wo.noItemsHint")}</p>
+          ) : (
+            <form noValidate onSubmit={handleSubmit} className="space-y-4">
+              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-stone-600">
+                    {t("wo.date")}
+                  </label>
+                  <input
+                    type="datetime-local"
+                    value={occurredAt}
+                    onChange={(e) => setOccurredAt(e.target.value)}
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-stone-600">
+                    {t("wo.reason")}
+                  </label>
+                  <input
+                    value={defaultReason}
+                    onChange={(e) => setDefaultReason(e.target.value)}
+                    placeholder={t("wo.reasonPlaceholder")}
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2.5">
+                {lines.map((line) => {
+                  const item = itemById.get(Number(line.item_id));
+                  const u = item ? unitLabel(item.unit) : "";
+                  const qty = Number(line.quantity);
+                  const loss =
+                    item && qty > 0 ? qty * item.purchase_price : null;
+
+                  return (
+                    <div
+                      key={line.key}
+                      className="grid grid-cols-1 gap-2.5 rounded-lg border border-stone-200 bg-stone-50/70 p-3 sm:grid-cols-2 lg:grid-cols-[2fr_120px_1.5fr_115px_36px] lg:items-end"
+                    >
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-stone-600">
+                          {t("rcv.item")}
+                        </label>
+                        <select
+                          value={line.item_id}
+                          onChange={(e) =>
+                            updateLine(line.key, "item_id", e.target.value)
+                          }
+                          className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
+                        >
+                          {stockItems.map((i) => (
+                            <option key={i.id} value={i.id}>
+                              {i.name} ({formatNumber(i.current_stock, lang)}{" "}
+                              {unitLabel(i.unit)})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-stone-600">
+                          {t("rcv.qty")} {u ? `(${u})` : ""}
+                        </label>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0.0001"
+                          required
+                          value={line.quantity}
+                          onChange={(e) =>
+                            updateLine(line.key, "quantity", e.target.value)
+                          }
+                          className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-stone-600">
+                          {t("wo.reason")}
+                        </label>
+                        <input
+                          value={line.reason}
+                          onChange={(e) =>
+                            updateLine(line.key, "reason", e.target.value)
+                          }
+                          placeholder={defaultReason || t("wo.reasonPlaceholder")}
+                          className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="text-right">
+                        <div className="text-[11px] text-stone-500">
+                          {t("wo.estLoss")}
+                        </div>
+                        <div className="text-sm font-bold text-red-700">
+                          {loss != null
+                            ? formatMoney(loss, settings, lang)
+                            : "—"}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => removeLine(line.key)}
+                        disabled={lines.length <= 1}
+                        aria-label="Remove line"
+                        className="grid h-9 w-9 place-items-center rounded-lg border border-stone-200 bg-white text-stone-500 hover:bg-red-50 hover:text-red-700 disabled:opacity-40"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={addLine}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {t("rcv.addLine")}
+                </button>
+
+                <div className="flex items-center gap-4">
+                  <div className="text-sm">
+                    <span className="text-stone-500">{t("wo.totalLoss")}: </span>
+                    <strong className="text-base text-red-700">
+                      {formatMoney(totalLoss, settings, lang)}
+                    </strong>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={createWriteoffs.isPending}
+                    className="rounded-lg bg-red-700 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-50"
+                  >
+                    {t("wo.submit")}
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+
+      {/* Write-off History */}
+      <div className="overflow-hidden rounded-xl border border-stone-200 bg-white shadow-xs">
+        <div className="border-b border-stone-200 px-5 py-3.5">
+          <h3 className="text-sm font-semibold text-stone-900">
+            {t("wo.historyTitle")}
+          </h3>
+        </div>
+        {writeoffs.length === 0 ? (
+          <div className="p-5 text-sm text-stone-500">{t("wo.historyEmpty")}</div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-sm">
+              <thead>
+                <tr className="border-b border-stone-200 bg-stone-50/80 text-xs">
+                  <SortableTh
+                    label={t("rcv.colDate")}
+                    field="occurred_at"
+                    sortBy={sortBy}
+                    sortDir={sortDir}
+                    onSort={handleSort}
+                  />
+                  <SortableTh
+                    label={t("rcv.colItem")}
+                    field="item_name"
+                    sortBy={sortBy}
+                    sortDir={sortDir}
+                    onSort={handleSort}
+                  />
+                  <SortableTh
+                    label={t("rcv.colQty")}
+                    field="quantity_delta"
+                    sortBy={sortBy}
+                    sortDir={sortDir}
+                    onSort={handleSort}
+                    align="right"
+                  />
+                  <SortableTh
+                    label={t("rcv.colUnitCost")}
+                    field="unit_cost"
+                    sortBy={sortBy}
+                    sortDir={sortDir}
+                    onSort={handleSort}
+                    align="right"
+                  />
+                  <SortableTh
+                    label={t("wo.estLoss")}
+                    field="total_cost"
+                    sortBy={sortBy}
+                    sortDir={sortDir}
+                    onSort={handleSort}
+                    align="right"
+                  />
+                  <th className="px-4 py-3 text-left text-xs font-semibold text-stone-500">
+                    {t("wo.reason")}
+                  </th>
+                  <th className="px-4 py-3 text-right"></th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-stone-100">
+                {writeoffs.map((m) => (
+                  <tr
+                    key={m.id}
+                    className={`hover:bg-espresso-50/40 ${
+                      m.is_reversed ? "opacity-50" : ""
+                    }`}
+                  >
+                    <td className="px-4 py-3 whitespace-nowrap text-xs text-stone-600">
+                      {formatDateTime(m.occurred_at, lang)}
+                    </td>
+                    <td className="px-4 py-3 font-medium text-stone-900">
+                      {m.item_name}
+                      {m.is_reversed && (
+                        <span className="ml-2 rounded-full bg-stone-100 px-2 py-0.5 text-[11px] font-medium text-stone-500">
+                          {t("rcv.reversedBadge")}
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right whitespace-nowrap text-red-700">
+                      {formatNumber(m.quantity_delta, lang)}{" "}
+                      {unitLabel(m.item_unit)}
+                    </td>
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                      {formatMoney(m.unit_cost, settings, lang, { unitCost: true })}
+                    </td>
+                    <td className="px-4 py-3 text-right whitespace-nowrap font-semibold text-red-700">
+                      {formatMoney(m.total_cost, settings, lang)}
+                    </td>
+                    <td className="px-4 py-3 text-xs text-stone-500">
+                      {m.reason || "—"}
+                    </td>
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                      {!m.is_reversed && (
+                        <button
+                          type="button"
+                          onClick={() => handleReverse(m.id)}
+                          disabled={reverseMovement.isPending}
+                          className="inline-flex items-center gap-1 rounded-md border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          {t("rcv.reverseBtn")}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {pagedWriteoffs && (
+          <PaginationBar
+            page={pagedWriteoffs.page}
+            pageSize={pagedWriteoffs.page_size}
+            total={pagedWriteoffs.total}
+            totalPages={pagedWriteoffs.total_pages}
+            isFetching={isFetching}
+            onPageChange={setPage}
+            onPageSizeChange={(sz) => {
+              setPageSize(sz);
+              setPage(1);
+            }}
+          />
+        )}
+      </div>
+    </div>
+  );
+}

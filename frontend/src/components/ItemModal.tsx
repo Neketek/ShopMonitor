@@ -1,0 +1,409 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { Calculator } from "lucide-react";
+import { Modal } from "./Modal";
+import { CategorySelectWithCreate } from "./CategorySelectWithCreate";
+import { useAppSettings, useCreateItem, useDeleteItem, useUpdateItem } from "../lib/queries";
+import { useT } from "../lib/i18n";
+import { useUiStore } from "../store/uiStore";
+import type { Item, ItemType } from "../types/api";
+
+const PRESET_UNITS = ["g", "ml", "pcs", "portion"] as const;
+
+interface ItemModalProps {
+  open: boolean;
+  item: Item | null;
+  initialValues?: {
+    name?: string;
+    item_type?: ItemType;
+    unit?: string;
+    sale_price?: number | null;
+  };
+  onSaved?: (saved: Item) => void;
+  onClose: () => void;
+}
+
+export function ItemModal({
+  open,
+  item,
+  initialValues,
+  onSaved,
+  onClose,
+}: ItemModalProps) {
+  const { t, unitLabel } = useT();
+  const { data: settings } = useAppSettings();
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  const createItem = useCreateItem();
+  const updateItem = useUpdateItem();
+  const deleteItem = useDeleteItem();
+
+  const [name, setName] = useState("");
+  const [itemType, setItemType] = useState<ItemType>("ingredient");
+  const [categoryId, setCategoryId] = useState("");
+  const [unitPreset, setUnitPreset] = useState<string>("g");
+  const [customUnit, setCustomUnit] = useState("");
+  const [currentStock, setCurrentStock] = useState("0");
+  const [minStock, setMinStock] = useState("0");
+  const [purchasePrice, setPurchasePrice] = useState("0");
+  const [salePrice, setSalePrice] = useState("");
+  const [notes, setNotes] = useState("");
+  const [packQty, setPackQty] = useState("");
+  const [packTotal, setPackTotal] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    if (item) {
+      setName(item.name);
+      setItemType(item.item_type);
+      setCategoryId(item.category_id != null ? String(item.category_id) : "");
+      const isPreset = PRESET_UNITS.includes(item.unit as (typeof PRESET_UNITS)[number]);
+      setUnitPreset(isPreset ? item.unit : "__custom");
+      setCustomUnit(isPreset ? "" : item.unit);
+      setCurrentStock(String(item.current_stock));
+      setMinStock(String(item.min_stock));
+      setPurchasePrice(String(item.purchase_price));
+      setSalePrice(item.sale_price != null ? String(item.sale_price) : "");
+      setNotes(item.notes);
+    } else {
+      const initType = initialValues?.item_type ?? "ingredient";
+      const initUnit =
+        initialValues?.unit ?? (initType === "resale" ? "pcs" : "g");
+      const isPreset = PRESET_UNITS.includes(
+        initUnit as (typeof PRESET_UNITS)[number],
+      );
+      setName(initialValues?.name ?? "");
+      setItemType(initType);
+      setCategoryId("");
+      setUnitPreset(isPreset ? initUnit : "__custom");
+      setCustomUnit(isPreset ? "" : initUnit);
+      setCurrentStock("0");
+      setMinStock("0");
+      setPurchasePrice("0");
+      setSalePrice(
+        initialValues?.sale_price != null ? String(initialValues.sale_price) : "",
+      );
+      setNotes("");
+    }
+    setPackQty("");
+    setPackTotal("");
+  }, [open, item, initialValues]);
+
+  const isEdit = Boolean(item);
+  const isUtility = itemType === "utility";
+  const sym = settings?.currency_symbol || "$";
+
+  const handleApplyPack = () => {
+    const pq = Number(packQty);
+    const pt = Number(packTotal);
+    if (pq > 0 && pt >= 0) {
+      setPurchasePrice(String(Number((pt / pq).toFixed(6))));
+    }
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanedName = name.trim();
+    const unit = unitPreset === "__custom" ? customUnit.trim() : unitPreset;
+    if (!cleanedName || !unit) {
+      pushToast(t("val.nonEmptyName"), "error");
+      return;
+    }
+
+    const stockNum = isUtility ? 0 : Number(currentStock || 0);
+    const minStockNum = isUtility ? 0 : Number(minStock || 0);
+    const purchaseRaw = purchasePrice.trim();
+    const purchaseNum = purchaseRaw === "" ? NaN : Number(purchaseRaw);
+    const saleRaw = salePrice.trim();
+    const saleNum = saleRaw === "" ? null : Number(saleRaw);
+
+    if (
+      !Number.isFinite(stockNum) ||
+      (!isEdit && stockNum < 0) ||
+      !Number.isFinite(minStockNum) ||
+      minStockNum < 0 ||
+      !Number.isFinite(purchaseNum) ||
+      purchaseNum < 0 ||
+      (saleNum !== null && (!Number.isFinite(saleNum) || saleNum < 0))
+    ) {
+      pushToast(t("val.nonNegativeAmount"), "error");
+      return;
+    }
+
+    const parsedCatId = categoryId ? Number(categoryId) : null;
+    try {
+      let saved: Item;
+      if (isEdit && item) {
+        saved = await updateItem.mutateAsync({
+          id: item.id,
+          body: {
+            name: cleanedName,
+            item_type: itemType,
+            category_id: parsedCatId,
+            clear_category: parsedCatId === null,
+            unit,
+            current_stock: stockNum,
+            min_stock: minStockNum,
+            purchase_price: purchaseNum,
+            sale_price: saleNum,
+            clear_sale_price: saleNum === null,
+            notes: notes.trim(),
+          },
+        });
+      } else {
+        saved = await createItem.mutateAsync({
+          name: cleanedName,
+          item_type: itemType,
+          category_id: parsedCatId,
+          unit,
+          current_stock: stockNum,
+          min_stock: minStockNum,
+          purchase_price: purchaseNum,
+          sale_price: saleNum,
+          notes: notes.trim(),
+        });
+      }
+      pushToast(t("toast.saved"), "success");
+      onSaved?.(saved);
+      onClose();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!item || !window.confirm(t("common.confirmDelete"))) return;
+    try {
+      await deleteItem.mutateAsync(item.id);
+      pushToast(t("toast.deleted"), "success");
+      onClose();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const isPending = createItem.isPending || updateItem.isPending || deleteItem.isPending;
+
+  return (
+    <Modal
+      open={open}
+      title={isEdit ? t("itemModal.editTitle") : t("itemModal.createTitle")}
+      onClose={onClose}
+    >
+      <form noValidate onSubmit={handleSubmit} className="space-y-4">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+          <div className="sm:col-span-2">
+            <label className="mb-1 block text-xs font-semibold text-stone-600">
+              {t("itemModal.name")}
+            </label>
+            <input
+              required
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-stone-600">
+              {t("itemModal.type")}
+            </label>
+            <select
+              value={itemType}
+              onChange={(e) => {
+                const next = e.target.value as ItemType;
+                setItemType(next);
+                if (next === "utility" && unitPreset === "g") {
+                  setUnitPreset("portion");
+                }
+              }}
+              className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
+            >
+              <option value="ingredient">{t("type.ingredient")}</option>
+              <option value="consumable">{t("type.consumable")}</option>
+              <option value="resale">{t("type.resale")}</option>
+              <option value="utility">{t("type.utility")}</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-stone-600">
+              {t("itemModal.subcategory")}
+            </label>
+            <CategorySelectWithCreate
+              value={categoryId}
+              onChange={setCategoryId}
+            />
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="mb-1 block text-xs font-semibold text-stone-600">
+              {t("itemModal.unit")}
+            </label>
+            <div className="flex gap-2">
+              <select
+                value={unitPreset}
+                onChange={(e) => setUnitPreset(e.target.value)}
+                className="h-9 flex-1 rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
+              >
+                {PRESET_UNITS.map((u) => (
+                  <option key={u} value={u}>
+                    {unitLabel(u)} ({u})
+                  </option>
+                ))}
+                <option value="__custom">{t("itemModal.unitCustom")}</option>
+              </select>
+              {unitPreset === "__custom" && (
+                <input
+                  required
+                  value={customUnit}
+                  onChange={(e) => setCustomUnit(e.target.value)}
+                  placeholder="kg..."
+                  className="h-9 w-24 rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
+                />
+              )}
+            </div>
+          </div>
+
+          {isUtility ? (
+            <div className="rounded-lg border border-purple-200 bg-purple-50 px-3 py-2 text-xs text-purple-900 sm:col-span-2">
+              {t("itemModal.utilityHint")}
+            </div>
+          ) : (
+            <>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-stone-600">
+                  {t("itemModal.stock")}
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  min={isEdit ? undefined : "0"}
+                  value={currentStock}
+                  onChange={(e) => setCurrentStock(e.target.value)}
+                  className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-stone-600">
+                  {t("itemModal.minStock")}
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  value={minStock}
+                  onChange={(e) => setMinStock(e.target.value)}
+                  className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
+                />
+              </div>
+            </>
+          )}
+
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-stone-600">
+              {t("itemModal.purchasePrice")} ({sym})
+            </label>
+            <input
+              type="number"
+              step="any"
+              min="0"
+              required
+              value={purchasePrice}
+              onChange={(e) => setPurchasePrice(e.target.value)}
+              className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-stone-600">
+              {t("itemModal.salePrice")} ({sym})
+            </label>
+            <input
+              type="number"
+              step="any"
+              min="0"
+              value={salePrice}
+              onChange={(e) => setSalePrice(e.target.value)}
+              className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
+            />
+          </div>
+
+          {/* Pack-to-unit helper */}
+          <div className="rounded-lg border border-stone-200 bg-espresso-50 p-3 sm:col-span-2">
+            <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-espresso-700">
+              <Calculator className="h-3.5 w-3.5" />
+              <span>{t("itemModal.packHelperTitle")}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="number"
+                step="any"
+                min="0.0001"
+                value={packQty}
+                onChange={(e) => setPackQty(e.target.value)}
+                placeholder={`${t("itemModal.packQty")} (1000)`}
+                className="h-8 w-40 rounded-lg border border-stone-300 bg-white px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
+              />
+              <input
+                type="number"
+                step="any"
+                min="0"
+                value={packTotal}
+                onChange={(e) => setPackTotal(e.target.value)}
+                placeholder={`${t("itemModal.packTotal")} (${sym})`}
+                className="h-8 w-36 rounded-lg border border-stone-300 bg-white px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleApplyPack}
+                className="h-8 rounded-lg border border-stone-300 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+              >
+                {t("itemModal.applyPack")}
+              </button>
+            </div>
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="mb-1 block text-xs font-semibold text-stone-600">
+              {t("itemModal.notes")}
+            </label>
+            <textarea
+              rows={2}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2 border-t border-stone-200 pt-4">
+          {isEdit && (
+            <button
+              type="button"
+              onClick={handleDelete}
+              disabled={isPending}
+              className="mr-auto rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+            >
+              {t("wh.deleteBtn")}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+          >
+            {t("common.cancel")}
+          </button>
+          <button
+            type="submit"
+            disabled={isPending}
+            className="rounded-lg bg-espresso-700 px-4 py-2 text-xs font-semibold text-white hover:bg-espresso-800 disabled:opacity-50"
+          >
+            {t("common.save")}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}

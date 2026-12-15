@@ -1,0 +1,381 @@
+from __future__ import annotations
+
+import math
+import sqlite3
+from fastapi import HTTPException
+
+from app.db import utc_now_iso
+from app.schemas import ItemCreate, ItemResponse, ItemUpdate, PaginatedResponse
+from app.services.categories import ensure_category_exists
+
+ITEM_SORT_COLUMNS: dict[str, str] = {
+    "name": "LOWER(i.name)",
+    "item_type": "i.item_type",
+    "category_name": "LOWER(COALESCE(c.name, ''))",
+    "current_stock": "CASE WHEN i.track_stock = 1 THEN i.current_stock ELSE -1e18 END",
+    "purchase_price": "i.purchase_price",
+    "sale_price": "COALESCE(i.sale_price, -1)",
+    "stock_value": "CASE WHEN i.track_stock = 1 THEN i.current_stock * i.purchase_price ELSE 0 END",
+}
+
+
+def _row_to_item(row: sqlite3.Row, recipe_count: int = 0) -> ItemResponse:
+    track_stock = bool(row["track_stock"])
+    current_stock = float(row["current_stock"]) if track_stock else 0.0
+    purchase_price = float(row["purchase_price"])
+    sale_price = float(row["sale_price"]) if row["sale_price"] is not None else None
+    min_stock = float(row["min_stock"]) if track_stock else 0.0
+
+    stock_value = round(current_stock * purchase_price, 2) if track_stock else 0.0
+    margin: float | None = None
+    margin_percent: float | None = None
+    if sale_price is not None:
+        margin = round(sale_price - purchase_price, 4)
+        margin_percent = round((margin / sale_price) * 100.0, 1) if sale_price > 0 else None
+
+    is_low_stock = bool(track_stock and min_stock > 0 and current_stock <= min_stock)
+
+    return ItemResponse(
+        id=row["id"],
+        name=row["name"],
+        item_type=row["item_type"],
+        category_id=row["category_id"],
+        category_name=row["category_name"] or "",
+        unit=row["unit"],
+        track_stock=track_stock,
+        current_stock=round(current_stock, 4),
+        purchase_price=round(purchase_price, 6),
+        sale_price=round(sale_price, 4) if sale_price is not None else None,
+        stock_value=stock_value,
+        margin=margin,
+        margin_percent=margin_percent,
+        min_stock=round(min_stock, 4),
+        is_low_stock=is_low_stock,
+        notes=row["notes"],
+        is_active=bool(row["is_active"]),
+        used_in_recipes=recipe_count,
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def list_items(
+    conn: sqlite3.Connection,
+    item_type: str | None = None,
+    category_id: int | None = None,
+    search: str | None = None,
+    include_inactive: bool = False,
+) -> list[ItemResponse]:
+    clauses: list[str] = []
+    params: list[object] = []
+
+    if not include_inactive:
+        clauses.append("i.is_active = 1")
+    if item_type:
+        clauses.append("i.item_type = ?")
+        params.append(item_type)
+    if category_id is not None:
+        clauses.append("i.category_id = ?")
+        params.append(category_id)
+    if search and search.strip():
+        clauses.append("(LOWER(i.name) LIKE ? OR LOWER(i.notes) LIKE ?)")
+        like = f"%{search.strip().lower()}%"
+        params.extend([like, like])
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(
+        f"""
+        SELECT i.*,
+               c.name AS category_name,
+               (SELECT COUNT(*) FROM recipe_ingredients ri WHERE ri.item_id = i.id) AS recipe_count
+        FROM items i
+        LEFT JOIN categories c ON c.id = i.category_id
+        {where_sql}
+        ORDER BY
+            CASE i.item_type
+                WHEN 'ingredient' THEN 1
+                WHEN 'consumable' THEN 2
+                WHEN 'resale' THEN 3
+                WHEN 'utility' THEN 4
+            END,
+            LOWER(i.name) ASC
+        """,
+        params,
+    ).fetchall()
+
+    return [_row_to_item(r, int(r["recipe_count"])) for r in rows]
+
+
+def list_items_paged(
+    conn: sqlite3.Connection,
+    page: int = 1,
+    page_size: int = 20,
+    sort_by: str = "name",
+    sort_dir: str = "asc",
+    item_type: str | None = None,
+    category_id: int | None = None,
+    search: str | None = None,
+    include_inactive: bool = False,
+) -> PaginatedResponse[ItemResponse]:
+    clauses: list[str] = []
+    params: list[object] = []
+
+    if not include_inactive:
+        clauses.append("i.is_active = 1")
+    if item_type:
+        clauses.append("i.item_type = ?")
+        params.append(item_type)
+    if category_id is not None:
+        clauses.append("i.category_id = ?")
+        params.append(category_id)
+    if search and search.strip():
+        clauses.append(
+            "(LOWER(i.name) LIKE ? OR LOWER(i.notes) LIKE ? OR LOWER(COALESCE(c.name, '')) LIKE ?)"
+        )
+        like = f"%{search.strip().lower()}%"
+        params.extend([like, like, like])
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    total = int(
+        conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt
+            FROM items i
+            LEFT JOIN categories c ON c.id = i.category_id
+            {where_sql}
+            """,
+            params,
+        ).fetchone()["cnt"]
+    )
+
+    page = max(1, page)
+    page_size = max(1, min(page_size, 200))
+    total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
+    page = min(page, total_pages)
+    offset = (page - 1) * page_size
+
+    sort_expr = ITEM_SORT_COLUMNS.get(sort_by, "LOWER(i.name)")
+    direction = "DESC" if sort_dir.lower() == "desc" else "ASC"
+
+    rows = conn.execute(
+        f"""
+        SELECT i.*,
+               c.name AS category_name,
+               (SELECT COUNT(*) FROM recipe_ingredients ri WHERE ri.item_id = i.id) AS recipe_count
+        FROM items i
+        LEFT JOIN categories c ON c.id = i.category_id
+        {where_sql}
+        ORDER BY {sort_expr} {direction}, LOWER(i.name) ASC
+        LIMIT ? OFFSET ?
+        """,
+        [*params, page_size, offset],
+    ).fetchall()
+
+    return PaginatedResponse(
+        items=[_row_to_item(r, int(r["recipe_count"])) for r in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+def get_item(conn: sqlite3.Connection, item_id: int) -> ItemResponse:
+    row = conn.execute(
+        """
+        SELECT i.*,
+               c.name AS category_name,
+               (SELECT COUNT(*) FROM recipe_ingredients ri WHERE ri.item_id = i.id) AS recipe_count
+        FROM items i
+        LEFT JOIN categories c ON c.id = i.category_id
+        WHERE i.id = ?
+        """,
+        (item_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Item not found")
+    return _row_to_item(row, int(row["recipe_count"]))
+
+
+def create_item(conn: sqlite3.Connection, payload: ItemCreate) -> ItemResponse:
+    ensure_category_exists(conn, payload.category_id)
+    now = utc_now_iso()
+    track_stock = 0 if payload.item_type == "utility" else 1
+    initial_stock = float(payload.current_stock) if track_stock else 0.0
+    min_stock = float(payload.min_stock) if track_stock else 0.0
+
+    try:
+        cursor = conn.execute(
+            """
+            INSERT INTO items (
+                name, item_type, category_id, unit, track_stock, current_stock,
+                purchase_price, sale_price, min_stock, notes, is_active,
+                created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                payload.name,
+                payload.item_type,
+                payload.category_id,
+                payload.unit,
+                track_stock,
+                initial_stock,
+                float(payload.purchase_price),
+                payload.sale_price,
+                min_stock,
+                payload.notes.strip(),
+                now,
+                now,
+            ),
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(
+            status_code=409,
+            detail=f"An item named '{payload.name}' already exists",
+        )
+
+    item_id = int(cursor.lastrowid)
+
+    if track_stock and initial_stock > 0:
+        unit_cost = float(payload.purchase_price)
+        conn.execute(
+            """
+            INSERT INTO stock_movements (
+                item_id, movement_type, quantity_delta, unit_cost, total_cost,
+                sale_price_snapshot, reference_type, reason, is_reversed,
+                occurred_at, created_at
+            )
+            VALUES (?, 'receipt', ?, ?, ?, ?, 'initial', 'Initial stock', 0, ?, ?)
+            """,
+            (
+                item_id,
+                initial_stock,
+                unit_cost,
+                round(initial_stock * unit_cost, 4),
+                payload.sale_price,
+                now,
+                now,
+            ),
+        )
+
+    return get_item(conn, item_id)
+
+
+def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> ItemResponse:
+    existing = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    if not existing:
+        raise HTTPException(status_code=404, detail="Item not found")
+
+    new_type = payload.item_type if payload.item_type is not None else existing["item_type"]
+    track_stock = 0 if new_type == "utility" else 1
+
+    # Prevent flipping between stock-tracked and utility once stock movements exist
+    if track_stock != int(existing["track_stock"]):
+        has_movements = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM stock_movements WHERE item_id = ?", (item_id,)
+        ).fetchone()["cnt"]
+        if has_movements > 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot switch between utility and stock-tracked types after stock movements exist.",
+            )
+
+    if payload.clear_category:
+        new_category_id = None
+    elif payload.category_id is not None:
+        ensure_category_exists(conn, payload.category_id)
+        new_category_id = payload.category_id
+    else:
+        new_category_id = existing["category_id"]
+
+    new_name = payload.name if payload.name is not None else existing["name"]
+    new_unit = payload.unit if payload.unit is not None else existing["unit"]
+    new_stock = (
+        0.0
+        if not track_stock
+        else (float(payload.current_stock) if payload.current_stock is not None else float(existing["current_stock"]))
+    )
+    new_purchase = (
+        float(payload.purchase_price)
+        if payload.purchase_price is not None
+        else float(existing["purchase_price"])
+    )
+    if payload.clear_sale_price:
+        new_sale = None
+    elif payload.sale_price is not None:
+        new_sale = float(payload.sale_price)
+    else:
+        new_sale = existing["sale_price"]
+
+    new_min_stock = (
+        0.0
+        if not track_stock
+        else (float(payload.min_stock) if payload.min_stock is not None else float(existing["min_stock"]))
+    )
+    new_notes = payload.notes.strip() if payload.notes is not None else existing["notes"]
+    new_active = int(payload.is_active) if payload.is_active is not None else int(existing["is_active"])
+    now = utc_now_iso()
+
+    try:
+        conn.execute(
+            """
+            UPDATE items
+            SET name = ?, item_type = ?, category_id = ?, unit = ?, track_stock = ?,
+                current_stock = ?, purchase_price = ?, sale_price = ?,
+                min_stock = ?, notes = ?, is_active = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                new_name,
+                new_type,
+                new_category_id,
+                new_unit,
+                track_stock,
+                new_stock,
+                new_purchase,
+                new_sale,
+                new_min_stock,
+                new_notes,
+                new_active,
+                now,
+                item_id,
+            ),
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(
+            status_code=409,
+            detail=f"An item named '{new_name}' already exists",
+        )
+
+    return get_item(conn, item_id)
+
+
+def delete_item(conn: sqlite3.Connection, item_id: int) -> None:
+    existing = conn.execute("SELECT id FROM items WHERE id = ?", (item_id,)).fetchone()
+    if not existing:
+        raise HTTPException(status_code=404, detail="Item not found")
+
+    in_recipes = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM recipe_ingredients WHERE item_id = ?", (item_id,)
+    ).fetchone()["cnt"]
+    if in_recipes > 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Item is used in one or more recipes. Remove it from recipes or archive it instead.",
+        )
+
+    in_movements = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM stock_movements WHERE item_id = ?", (item_id,)
+    ).fetchone()["cnt"]
+    if in_movements > 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Item has stock movement history. Archive it instead of deleting.",
+        )
+
+    conn.execute(
+        "DELETE FROM pos_name_mappings WHERE target_type = 'item' AND target_id = ?",
+        (item_id,),
+    )
+    conn.execute("DELETE FROM items WHERE id = ?", (item_id,))

@@ -1,0 +1,19 @@
+@import "tailwindcss";
+
+@theme {
+  --color-espresso-50: #faf6f1;
+  --color-espresso-100: #f3e9dd;
+  --color-espresso-200: #e5d0b8;
+  --color-espresso-600: #8c5332;
+  --color-espresso-700: #734227;
+  --color-espresso-800: #5c341f;
+  --color-espresso-950: #231a15;
+}
+
+@layer base {
+  body {
+    background-color: #f7f4ef;
+    color: #241e19;
+    font-feature-settings: "tnum" on;
+  }
+}
