@@ -25,15 +25,38 @@ npm run build
 Set-Location ..
 
 # 3. Start the server (opens http://127.0.0.1:8000 in your browser automatically)
-uv run run
+uv run app
 # Or without auto-opening a browser tab:
-uv run run --no-browser
+uv run app --no-browser
 ```
 
-*(You can also run `uv run shopmonitor` or `.venv\Scripts\python.exe scripts/run.py`.)*
+*(You can also run `uv run shopmonitor` or `.venv\Scripts\python.exe scripts/run_app.py`.)*
+
+### One-Command Windows Setup (Fresh PC)
+Run `scripts/setup.ps1` on a fresh Windows machine (or inside an existing checkout) to automatically install Git and Node.js via `winget`, clone the public repo if needed, download a local copy of `uv` and a project-local Python (`3.12.10` under `.tools/python/`, without relying on global Python), create `.venv`, build the frontend, apply database migrations, and create `ShopMonitor.lnk`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
+# Or clone from a specific public repo URL and add Desktop + Start Menu shortcuts:
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -RepoUrl "https://github.com/Neketek/ShopMonitor.git" -CreateDesktopShortcut -CreateStartMenuShortcut
+```
+
+### Windows Taskbar Shortcut & Git Updater
+ShopMonitor includes a native desktop launcher (`scripts/launcher.py`) with **Run** and **Update** buttons (no terminal window). If `.venv` is missing, the **Update** button automatically switches to **Install** (downloads local `uv`, installs the project-local Python copy via `uv`, creates `.venv`, builds the frontend if missing, and migrates the database):
+
+```powershell
+# Generate icon and create a Windows .lnk shortcut (pinnable to Taskbar)
+.venv\Scripts\python.exe scripts/create_shortcut.py
+# Or place directly on Desktop / Start Menu:
+.venv\Scripts\python.exe scripts/create_shortcut.py --desktop --start-menu
+```
+
+Right-click `ShopMonitor.lnk` → **Pin to taskbar**.
+
+Both the setup script (`scripts/setup.ps1`) and updater (`scripts/updater.py`) default to `https://github.com/Neketek/ShopMonitor.git` (overridable via git `origin` remote or `SHOPMONITOR_REPO_URL`). Before pulling updates, the updater automatically creates a SQLite backup in `data/backups/`, syncs dependencies, rebuilds the frontend if needed, and runs Alembic migrations.
 
 ### Frontend Development Mode (Hot Reload)
-Run FastAPI in one terminal (`.venv\Scripts\python.exe run.py`) and Vite in another:
+Run FastAPI in one terminal (`.venv\Scripts\python.exe scripts/run_app.py --no-browser`) and Vite in another:
 ```powershell
 Set-Location frontend
 npm run dev

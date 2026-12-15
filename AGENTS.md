@@ -19,7 +19,7 @@ description: Project rules, architecture conventions, and workflow guidelines fo
 ## 3. Tech Stack & Code Conventions
 - **Backend:** Python 3.12, FastAPI, SQLite (WAL mode, `foreign_keys=ON`), Pydantic v2, SQLAlchemy 2.0 + Alembic. Keep host, port, and DB path env-configurable (`SHOPMONITOR_*` in `app/config.py`) so the app runs locally by default and stays ready for server hosting.
 - **Frontend:** React + TypeScript + Vite + Tailwind CSS v4 + TanStack Query + Zustand + React Router under `frontend/`. Do not introduce vanilla-JS frontend code.
-- **Single-command serving:** After any frontend edit, run `npm run build` inside `frontend/` so FastAPI serves the updated `frontend/dist` bundle via `uv run run` (or `.venv\Scripts\python.exe scripts/run.py`).
+- **Single-command serving:** After any frontend edit, run `npm run build` inside `frontend/` so FastAPI serves the updated `frontend/dist` bundle via `uv run app` (or `.venv\Scripts\python.exe scripts/run_app.py`).
 - **Bilingual UI (UA / EN):** Every user-facing string must be added to both `uk` and `en` in `frontend/src/lib/i18n.ts`. Never hardcode single-language labels in components.
 - **Currency-agnostic:** Never hardcode `$`, `₴`, or any currency symbol in UI components. Always format amounts via `formatMoney()` using `/api/settings` (default `$` / `USD`).
 - **Searchable, alphabetically sorted pickers:** Component/item selectors over growing catalog lists (e.g., recipe ingredients, stocktakes) must use locale-aware alphabetical sorting and search/filtering rather than plain unsorted `<select>` lists.

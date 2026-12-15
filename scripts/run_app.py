@@ -1,8 +1,8 @@
 """Standalone launcher for ShopMonitor.
 
 Usage:
-    uv run run
-    .venv\\Scripts\\python.exe scripts/run.py
+    uv run app
+    .venv\\Scripts\\python.exe scripts/run_app.py
 """
 from __future__ import annotations
 

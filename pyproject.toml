@@ -26,8 +26,12 @@ dev = [
 ]
 
 [project.scripts]
-run = "app.cli:main"
+app = "app.cli:main"
 shopmonitor = "app.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
+
+[tool.uv]
+python-preference = "managed"
+python-downloads = "automatic"
