@@ -144,11 +144,19 @@ def test_setup_ps1_exposes_top_level_download_constants() -> None:
         assert token in content
     # --managed-python conflicts with UV_PYTHON_PREFERENCE in uv CLI
     assert "--managed-python" not in content
+    # Must never recursively match Lib/venv/scripts/nt/pythonw.exe stubs
+    assert '-Filter "pythonw.exe" -Recurse' not in content
 
 
 def test_shortcut_prefers_local_managed_pythonw(tmp_path: Path) -> None:
-    local_pyw = tmp_path / ".tools" / "python" / "cpython-3.12.10-windows-x86_64-none" / "pythonw.exe"
-    local_pyw.parent.mkdir(parents=True, exist_ok=True)
+    install_dir = tmp_path / ".tools" / "python" / "cpython-3.12.10-windows-x86_64-none"
+    # Regression: Lib/venv/scripts/nt/pythonw.exe sorts before pythonw.exe in ASCII ('L' < 'p')
+    # and is a venvlauncher stub that crashes with "No pyvenv.cfg file" if invoked directly.
+    venv_stub_pyw = install_dir / "Lib" / "venv" / "scripts" / "nt" / "pythonw.exe"
+    venv_stub_pyw.parent.mkdir(parents=True, exist_ok=True)
+    venv_stub_pyw.write_bytes(b"")
+
+    local_pyw = install_dir / "pythonw.exe"
     local_pyw.write_bytes(b"")
 
     venv_pyw = tmp_path / ".venv" / "Scripts" / "pythonw.exe"
@@ -156,6 +164,10 @@ def test_shortcut_prefers_local_managed_pythonw(tmp_path: Path) -> None:
     venv_pyw.write_bytes(b"")
 
     assert _resolve_launcher_pythonw(tmp_path) == local_pyw
+
+    # If only the venv stub existed under .tools/python, fall back to .venv/Scripts/pythonw.exe
+    local_pyw.unlink()
+    assert _resolve_launcher_pythonw(tmp_path) == venv_pyw
 
 
 def test_icon_generator_produces_valid_ico(tmp_path: Path) -> None:

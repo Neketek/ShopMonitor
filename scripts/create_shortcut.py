@@ -121,8 +121,23 @@ def _resolve_launcher_pythonw(root_dir: Path = ROOT_DIR) -> Path:
     """Prefer project-local managed pythonw.exe so the shortcut still works if .venv is missing."""
     local_python_dir = root_dir / ".tools" / "python"
     if local_python_dir.exists():
-        for candidate in sorted(local_python_dir.rglob("pythonw.exe")):
-            return candidate
+        # Match top-level managed Python installations (e.g. .tools/python/cpython-3.12.*/pythonw.exe),
+        # never nested Lib/venv/scripts/nt/pythonw.exe venv-launcher stubs that fail without pyvenv.cfg.
+        for candidate in sorted(local_python_dir.glob("*/pythonw.exe")):
+            if candidate.is_file():
+                return candidate
+
+        nested_candidates = [
+            p
+            for p in sorted(
+                local_python_dir.rglob("pythonw.exe"),
+                key=lambda candidate: (len(candidate.relative_to(local_python_dir).parts), str(candidate).lower()),
+            )
+            if p.is_file()
+            and not ({"venv", "lib"} & {part.lower() for part in p.relative_to(local_python_dir).parts[:-1]})
+        ]
+        if nested_candidates:
+            return nested_candidates[0]
 
     venv_pythonw = root_dir / ".venv" / "Scripts" / "pythonw.exe"
     if venv_pythonw.exists():

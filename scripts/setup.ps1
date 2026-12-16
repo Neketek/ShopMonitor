@@ -426,7 +426,9 @@ Write-Host "  - Launch GUI:  double-click ShopMonitor.lnk (right-click -> Pin to
 Write-Host "  - CLI start:   $uvCmd run app"
 
 if ($LaunchAfterSetup) {
-    $pythonw = Get-ChildItem -Path $localPythonDir -Filter "pythonw.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    $pythonw = Get-ChildItem -Path (Join-Path $localPythonDir "*\pythonw.exe") -File -ErrorAction SilentlyContinue |
+        Sort-Object FullName |
+        Select-Object -First 1
     if ($null -ne $pythonw) {
         Start-Process -FilePath $pythonw.FullName -ArgumentList "`"$(Join-Path $projectRoot 'scripts\launcher.py')`"" -WorkingDirectory $projectRoot
     } else {
