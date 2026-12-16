@@ -274,13 +274,15 @@ New-Item -ItemType Directory -Path $localPythonDir -Force | Out-Null
 New-Item -ItemType Directory -Path $localCacheDir -Force | Out-Null
 
 # Force uv to keep and prefer its managed Python copy inside .tools\python\
+# Clear UV_MANAGED_PYTHON / UV_NO_MANAGED_PYTHON so they never conflict with UV_PYTHON_PREFERENCE
+Remove-Item Env:UV_MANAGED_PYTHON -ErrorAction SilentlyContinue
+Remove-Item Env:UV_NO_MANAGED_PYTHON -ErrorAction SilentlyContinue
 $env:UV_PYTHON_INSTALL_DIR = $localPythonDir
 $env:UV_PYTHON_PREFERENCE  = "only-managed"
 $env:UV_PYTHON_DOWNLOADS   = "automatic"
 $env:UV_CACHE_DIR          = $localCacheDir
 
 $uvCmd = $null
-$useManagedPython = $true
 
 # 4a. Try direct download of local uv.exe
 try {
@@ -350,11 +352,10 @@ if (-not $uvCmd -or -not $localPythonReady) {
     & $uvCmd python install $PYTHON_VERSION --install-dir $localPythonDir --no-bin --no-registry
     if ($LASTEXITCODE -eq 0) {
         $localPythonReady = $true
-        $useManagedPython = $true
+        $env:UV_PYTHON_PREFERENCE = "only-managed"
     } else {
         Write-Warn "Proceeding with installed Python $pyExe for .venv creation."
         $env:UV_PYTHON_PREFERENCE = "managed"
-        $useManagedPython = $false
     }
 }
 
@@ -362,11 +363,7 @@ if (-not $uvCmd -or -not $localPythonReady) {
 # Step 5: Create .venv & sync Python dependencies
 # ==============================================================================
 Write-Step "Creating virtual environment (.venv) and syncing Python dependencies..."
-if ($useManagedPython) {
-    & $uvCmd sync --managed-python
-} else {
-    & $uvCmd sync
-}
+& $uvCmd sync
 if ($LASTEXITCODE -ne 0) {
     throw "uv sync failed with exit code $LASTEXITCODE."
 }

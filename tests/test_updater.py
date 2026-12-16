@@ -59,12 +59,16 @@ def test_local_uv_config_venv_detection_and_install_flow(tmp_path: Path, monkeyp
     venv_py.write_bytes(b"")
     assert has_venv(tmp_path) is True
 
-    # UV environment forces project-local managed Python copy
+    # UV environment forces project-local managed Python copy and clears conflicting flags
+    monkeypatch.setenv("UV_MANAGED_PYTHON", "1")
+    monkeypatch.setenv("UV_NO_MANAGED_PYTHON", "1")
     env = get_uv_env(tmp_path, only_managed=True)
     assert env["UV_PYTHON_INSTALL_DIR"] == str(tmp_path / ".tools" / "python")
     assert env["UV_PYTHON_PREFERENCE"] == "only-managed"
     assert env["UV_PYTHON_DOWNLOADS"] == "automatic"
     assert env["UV_CACHE_DIR"] == str(tmp_path / ".tools" / "uv-cache")
+    assert "UV_MANAGED_PYTHON" not in env
+    assert "UV_NO_MANAGED_PYTHON" not in env
 
     # Direct uv download URL constants are valid HTTPS GitHub zip URLs
     assert get_uv_download_url() in (UV_DOWNLOAD_URL_X64, UV_DOWNLOAD_URL_ARM64)
@@ -110,10 +114,12 @@ def test_local_uv_config_venv_detection_and_install_flow(tmp_path: Path, monkeyp
     assert "--no-bin" in py_cmd and "--no-registry" in py_cmd
     assert py_env is not None and py_env["UV_PYTHON_PREFERENCE"] == "only-managed"
 
-    # 2. uv sync --managed-python
+    # 2. uv sync (controlled via UV_PYTHON_PREFERENCE=only-managed; never combine with --managed-python)
     sync_cmd, sync_env = install_cmds[1]
-    assert sync_cmd == [str(fake_uv), "sync", "--managed-python"]
-    assert sync_env is not None and sync_env["UV_PYTHON_INSTALL_DIR"] == str(install_root / ".tools" / "python")
+    assert sync_cmd == [str(fake_uv), "sync"]
+    assert sync_env is not None
+    assert sync_env["UV_PYTHON_INSTALL_DIR"] == str(install_root / ".tools" / "python")
+    assert sync_env["UV_PYTHON_PREFERENCE"] == "only-managed"
 
     # 3. DB migrations via freshly created .venv python
     mig_cmd, _ = install_cmds[2]
@@ -136,6 +142,8 @@ def test_setup_ps1_exposes_top_level_download_constants() -> None:
         "only-managed",
     ):
         assert token in content
+    # --managed-python conflicts with UV_PYTHON_PREFERENCE in uv CLI
+    assert "--managed-python" not in content
 
 
 def test_shortcut_prefers_local_managed_pythonw(tmp_path: Path) -> None:

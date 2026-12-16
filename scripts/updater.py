@@ -119,6 +119,9 @@ def get_uv_env(
 ) -> dict[str, str]:
     """Build an environment that keeps uv's Python copy local inside .tools/python."""
     env = os.environ.copy()
+    # Avoid uv CLI conflict between --managed-python / UV_MANAGED_PYTHON and UV_PYTHON_PREFERENCE
+    env.pop("UV_MANAGED_PYTHON", None)
+    env.pop("UV_NO_MANAGED_PYTHON", None)
     env["UV_PYTHON_INSTALL_DIR"] = str(root_dir / ".tools" / "python")
     env["UV_PYTHON_PREFERENCE"] = "only-managed" if only_managed else "managed"
     env["UV_PYTHON_DOWNLOADS"] = "automatic"
@@ -329,7 +332,7 @@ def install_environment(
 
     uv_env = get_uv_env(root_dir, only_managed=True)
     log("Creating virtual environment (.venv) with local Python via uv sync...")
-    sync = _run([str(uv_exe), "sync", "--managed-python"], cwd=root_dir, env=uv_env)
+    sync = _run([str(uv_exe), "sync"], cwd=root_dir, env=uv_env)
     if sync.returncode != 0:
         raise RuntimeError(f"uv sync failed: {sync.stderr.strip() or sync.stdout.strip()}")
 
@@ -485,13 +488,11 @@ def check_or_update(
         if not has_venv() or local_python_present:
             ensure_local_python(uv_exe, log=log)
             uv_env = get_uv_env(only_managed=True)
-            sync_cmd = [str(uv_exe), "sync", "--managed-python"]
         else:
             uv_env = get_uv_env(only_managed=False)
-            sync_cmd = [str(uv_exe), "sync"]
 
         log("Syncing Python dependencies with uv...")
-        sync = _run(sync_cmd, env=uv_env)
+        sync = _run([str(uv_exe), "sync"], env=uv_env)
         if sync.returncode != 0:
             raise RuntimeError(f"uv sync failed: {sync.stderr.strip() or sync.stdout.strip()}")
 
