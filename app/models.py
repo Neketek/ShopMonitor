@@ -79,6 +79,23 @@ class ItemModel(Base):
     updated_at: Mapped[str] = mapped_column(Text, nullable=False)
 
 
+class ItemPackageModel(Base):
+    __tablename__ = "item_packages"
+    __table_args__ = (
+        CheckConstraint("quantity_in_base > 0", name="quantity_in_base"),
+        UniqueConstraint("item_id", "name", name="uq_item_package_name"),
+        Index("idx_item_packages_item", "item_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    item_id: Mapped[int] = mapped_column(Integer, ForeignKey("items.id", ondelete="CASCADE"), nullable=False)
+    name: Mapped[str] = mapped_column(String(80, collation="NOCASE"), nullable=False)
+    quantity_in_base: Mapped[float] = mapped_column(Float, nullable=False)
+    notes: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    created_at: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class RecipeModel(Base):
     __tablename__ = "recipes"
     __table_args__ = (
@@ -140,6 +157,12 @@ class StockMovementModel(Base):
     unit_cost: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
     total_cost: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
     sale_price_snapshot: Mapped[float | None] = mapped_column(Float, nullable=True)
+    package_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("item_packages.id", ondelete="SET NULL"), nullable=True
+    )
+    package_name_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
+    package_quantity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    package_size_snapshot: Mapped[float | None] = mapped_column(Float, nullable=True)
     reference_type: Mapped[str | None] = mapped_column(Text, nullable=True)
     reference_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     reason: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
@@ -246,6 +269,7 @@ class StocktakeLineModel(Base):
     diff_qty: Mapped[float] = mapped_column(Float, nullable=False)
     unit_cost: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
     diff_value: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
+    count_breakdown: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
 
 
 class DailyRevenueModel(Base):

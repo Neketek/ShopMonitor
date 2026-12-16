@@ -22,6 +22,7 @@ import type { SortDir } from "../types/api";
 interface WriteoffDraftLine {
   key: number;
   item_id: string;
+  package_id: string;
   quantity: string;
   reason: string;
 }
@@ -78,6 +79,7 @@ export function WriteoffsPage() {
     {
       key: woSeq++,
       item_id: "",
+      package_id: "",
       quantity: "",
       reason: "",
     },
@@ -97,8 +99,13 @@ export function WriteoffsPage() {
     for (const line of lines) {
       const item = itemById.get(Number(line.item_id));
       const qty = Number(line.quantity);
-      if (item && qty > 0) {
-        sum += qty * item.purchase_price;
+      const pkg =
+        item && line.package_id
+          ? item.packages.find((p) => String(p.id) === line.package_id)
+          : undefined;
+      const baseQty = pkg ? qty * pkg.quantity_in_base : qty;
+      if (item && baseQty > 0) {
+        sum += baseQty * item.purchase_price;
       }
     }
     return sum;
@@ -110,6 +117,7 @@ export function WriteoffsPage() {
       {
         key: woSeq++,
         item_id: defaultItemId,
+        package_id: "",
         quantity: "",
         reason: "",
       },
@@ -122,11 +130,14 @@ export function WriteoffsPage() {
     value: string,
   ) => {
     setRawLines((prev) =>
-      prev.map((l) =>
-        l.key === key
-          ? { ...l, item_id: l.item_id || defaultItemId, [field]: value }
-          : l,
-      ),
+      prev.map((l) => {
+        if (l.key !== key) return l;
+        const next = { ...l, item_id: l.item_id || defaultItemId, [field]: value };
+        if (field === "item_id") {
+          next.package_id = "";
+        }
+        return next;
+      }),
     );
   };
 
@@ -147,6 +158,7 @@ export function WriteoffsPage() {
       validatedLines.push({
         item_id: itemId,
         quantity: qty,
+        package_id: l.package_id ? Number(l.package_id) : undefined,
         reason: l.reason.trim(),
       });
     }
@@ -163,6 +175,7 @@ export function WriteoffsPage() {
         {
           key: woSeq++,
           item_id: defaultItemId,
+          package_id: "",
           quantity: "",
           reason: "",
         },
@@ -227,14 +240,19 @@ export function WriteoffsPage() {
                 {lines.map((line) => {
                   const item = itemById.get(Number(line.item_id));
                   const u = item ? unitLabel(item.unit) : "";
+                  const selectedPkg =
+                    item && line.package_id
+                      ? item.packages.find((p) => String(p.id) === line.package_id)
+                      : undefined;
                   const qty = Number(line.quantity);
+                  const baseQty = selectedPkg ? qty * selectedPkg.quantity_in_base : qty;
                   const loss =
-                    item && qty > 0 ? qty * item.purchase_price : null;
+                    item && baseQty > 0 ? baseQty * item.purchase_price : null;
 
                   return (
                     <div
                       key={line.key}
-                      className="grid grid-cols-1 gap-2.5 rounded-lg border border-stone-200 bg-stone-50/70 p-3 sm:grid-cols-2 lg:grid-cols-[2fr_120px_1.5fr_115px_36px] lg:items-end"
+                      className="grid grid-cols-1 gap-2.5 rounded-lg border border-stone-200 bg-stone-50/70 p-3 sm:grid-cols-2 lg:grid-cols-[1.6fr_1.2fr_105px_1.3fr_120px_36px] lg:items-end"
                     >
                       <div>
                         <label className="mb-1 block text-[11px] font-semibold text-stone-600">
@@ -258,7 +276,30 @@ export function WriteoffsPage() {
 
                       <div>
                         <label className="mb-1 block text-[11px] font-semibold text-stone-600">
-                          {t("rcv.qty")} {u ? `(${u})` : ""}
+                          {t("pkg.unitOrPack")}
+                        </label>
+                        <select
+                          value={line.package_id}
+                          onChange={(e) =>
+                            updateLine(line.key, "package_id", e.target.value)
+                          }
+                          className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2 text-sm focus:border-espresso-700 focus:outline-none"
+                        >
+                          <option value="">
+                            {t("pkg.baseUnitOption")} ({u})
+                          </option>
+                          {item?.packages.map((pkg) => (
+                            <option key={pkg.id} value={pkg.id}>
+                              {pkg.name} ({formatNumber(pkg.quantity_in_base, lang)} {u})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-stone-600">
+                          {t("rcv.qty")}{" "}
+                          {selectedPkg ? `(${selectedPkg.name})` : u ? `(${u})` : ""}
                         </label>
                         <input
                           type="number"
@@ -289,13 +330,33 @@ export function WriteoffsPage() {
 
                       <div className="text-right">
                         <div className="text-[11px] text-stone-500">
-                          {t("wo.estLoss")}
+                          {selectedPkg && qty > 0
+                            ? `-${formatNumber(baseQty, lang)} ${u}`
+                            : t("wo.estLoss")}
                         </div>
                         <div className="text-sm font-bold text-red-700">
                           {loss != null
                             ? formatMoney(loss, settings, lang)
                             : "—"}
                         </div>
+                        {item && selectedPkg && (
+                          <div className="mt-0.5 leading-tight">
+                            <div className="text-xs font-medium text-stone-700">
+                              {formatMoney(
+                                item.purchase_price * selectedPkg.quantity_in_base,
+                                settings,
+                                lang,
+                              )}{" "}
+                              / {selectedPkg.name}
+                            </div>
+                            <div className="text-[10px] text-stone-400">
+                              {formatMoney(item.purchase_price, settings, lang, {
+                                unitCost: true,
+                              })}{" "}
+                              / {u}
+                            </div>
+                          </div>
+                        )}
                       </div>
 
                       <button
@@ -421,11 +482,43 @@ export function WriteoffsPage() {
                       )}
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap text-red-700">
-                      {formatNumber(m.quantity_delta, lang)}{" "}
-                      {unitLabel(m.item_unit)}
+                      <div>
+                        {formatNumber(m.quantity_delta, lang)}{" "}
+                        {unitLabel(m.item_unit)}
+                      </div>
+                      {m.package_name_snapshot && m.package_quantity != null && (
+                        <div className="text-[11px] text-stone-500">
+                          {formatNumber(m.package_quantity, lang)} ×{" "}
+                          {m.package_name_snapshot}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap">
-                      {formatMoney(m.unit_cost, settings, lang, { unitCost: true })}
+                      {m.package_name_snapshot && m.package_size_snapshot != null ? (
+                        <>
+                          <div className="font-medium text-stone-900">
+                            {formatMoney(
+                              m.unit_cost * m.package_size_snapshot,
+                              settings,
+                              lang,
+                            )}{" "}
+                            <span className="text-xs font-normal text-stone-500">
+                              / {m.package_name_snapshot}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-stone-400">
+                            {formatMoney(m.unit_cost, settings, lang, { unitCost: true })} /{" "}
+                            {unitLabel(m.item_unit)}
+                          </div>
+                        </>
+                      ) : (
+                        <span>
+                          {formatMoney(m.unit_cost, settings, lang, { unitCost: true })}
+                          <span className="ml-1 text-xs text-stone-400">
+                            / {unitLabel(m.item_unit)}
+                          </span>
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap font-semibold text-red-700">
                       {formatMoney(m.total_cost, settings, lang)}

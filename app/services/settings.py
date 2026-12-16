@@ -1,25 +1,113 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from urllib.parse import quote
 
-from app.db import DEFAULT_SETTINGS
+from fastapi import HTTPException
+
+from app.db import DEFAULT_SETTINGS, utc_now_iso
 from app.schemas import AppSettingsResponse, AppSettingsUpdate, DashboardSummaryResponse
 from app.services.recipes import list_recipes
 
+MAX_LOGO_BYTES = 2 * 1024 * 1024  # 2 MB
+LOGO_DATA_KEY = "shop_logo_data"
+LOGO_MIME_KEY = "shop_logo_mime"
+LOGO_UPDATED_KEY = "shop_logo_updated_at"
+
+
+def _detect_image_mime(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return None
+
 
 def get_app_settings(conn: sqlite3.Connection) -> AppSettingsResponse:
-    rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+    rows = conn.execute(
+        "SELECT key, value FROM app_settings WHERE key != ?",
+        (LOGO_DATA_KEY,),
+    ).fetchall()
     data = dict(DEFAULT_SETTINGS)
     for r in rows:
         data[r["key"]] = r["value"]
+
+    has_logo = bool(data.get(LOGO_MIME_KEY))
+    logo_version = data.get(LOGO_UPDATED_KEY, "")
+    logo_url = f"/api/settings/logo?v={quote(logo_version, safe='')}" if has_logo else None
+
     return AppSettingsResponse(
         currency_symbol=data["currency_symbol"],
         currency_name=data["currency_name"],
         currency_position=data["currency_position"],
         default_language=data["default_language"],
         shop_name=data["shop_name"],
+        has_logo=has_logo,
+        logo_url=logo_url,
     )
+
+
+def save_shop_logo(conn: sqlite3.Connection, file_bytes: bytes) -> AppSettingsResponse:
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded logo file is empty")
+    if len(file_bytes) > MAX_LOGO_BYTES:
+        raise HTTPException(status_code=400, detail="Logo image exceeds 2 MB limit")
+
+    mime = _detect_image_mime(file_bytes)
+    if mime is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported logo format (PNG, JPEG, WebP, or GIF expected)",
+        )
+
+    encoded = base64.b64encode(file_bytes).decode("ascii")
+    stamp = utc_now_iso()
+    for key, val in (
+        (LOGO_DATA_KEY, encoded),
+        (LOGO_MIME_KEY, mime),
+        (LOGO_UPDATED_KEY, stamp),
+    ):
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, val),
+        )
+    return get_app_settings(conn)
+
+
+def get_shop_logo(conn: sqlite3.Connection) -> tuple[bytes, str]:
+    rows = conn.execute(
+        "SELECT key, value FROM app_settings WHERE key IN (?, ?)",
+        (LOGO_DATA_KEY, LOGO_MIME_KEY),
+    ).fetchall()
+    kv = {r["key"]: r["value"] for r in rows}
+    encoded = kv.get(LOGO_DATA_KEY)
+    mime = kv.get(LOGO_MIME_KEY)
+    if not encoded or not mime:
+        raise HTTPException(status_code=404, detail="Shop logo not found")
+    try:
+        raw = base64.b64decode(encoded)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=500, detail="Stored logo data is corrupted") from exc
+    return raw, mime
+
+
+def delete_shop_logo(conn: sqlite3.Connection) -> AppSettingsResponse:
+    conn.execute(
+        "DELETE FROM app_settings WHERE key IN (?, ?, ?)",
+        (LOGO_DATA_KEY, LOGO_MIME_KEY, LOGO_UPDATED_KEY),
+    )
+    return get_app_settings(conn)
 
 
 def update_app_settings(conn: sqlite3.Connection, payload: AppSettingsUpdate) -> AppSettingsResponse:

@@ -3,9 +3,18 @@ import type { LanguageCode } from "../types/api";
 const EXACT_UK: Record<string, string> = {
   "Not found": "Запис не знайдено.",
   "Uploaded file is empty": "Завантажений файл порожній.",
+  "Uploaded logo file is empty": "Завантажений файл логотипу порожній.",
+  "Logo image exceeds 2 MB limit": "Розмір логотипу перевищує ліміт 2 МБ.",
+  "Unsupported logo format (PNG, JPEG, WebP, or GIF expected)":
+    "Непідтримуваний формат логотипу (очікується PNG, JPEG, WebP або GIF).",
+  "Shop logo not found": "Логотип закладу не знайдено.",
   "Excel file exceeds 15 MB limit": "Розмір Excel-файлу перевищує ліміт 15 МБ.",
   "Excel file is empty": "Excel-файл порожній.",
   "Category not found": "Категорію не знайдено.",
+  "Package not found": "Упаковку не знайдено.",
+  "Duplicate package in stocktake line": "У рядку переобліку вказано дублікат упаковки.",
+  "Provide actual_qty or package_counts / loose_qty":
+    "Вкажіть фактичну кількість або кількість упаковок / залишок.",
   "Daily revenue entry not found": "Запис денного виторгу не знайдено.",
   "Expense not found": "Витрату не знайдено.",
   "Item not found": "Позицію складу не знайдено.",
@@ -53,6 +62,19 @@ const PATTERN_UK: PatternRule[] = [
     /^Category '(.+)' already exists$/,
     (_, name) => `Категорія «${name}» вже існує.`,
   ],
+  [
+    /^Package '(.+)' already exists for this item$/,
+    (_, name) => `Упаковка «${name}» вже існує для цього товару.`,
+  ],
+  [
+    /^Package '(.+)' does not belong to the selected item$/,
+    (_, name) => `Упаковка «${name}» не належить до обраного товару.`,
+  ],
+  [
+    /^Cannot create package for non-stock utility item '(.+)'$/,
+    (_, name) => `Для умовного ресурсу «${name}» не можна створювати упаковки.`,
+  ],
+  [/^Package \d+ not found$/, () => "Обрану упаковку не знайдено."],
   [
     /^An item named '(.+)' already exists$/,
     (_, name) => `Позиція з назвою «${name}» вже існує.`,

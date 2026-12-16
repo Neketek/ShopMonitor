@@ -5,7 +5,7 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fastapi import APIRouter
+from fastapi import APIRouter, File, UploadFile
 from fastapi.responses import Response
 
 from app.db import db_session
@@ -29,6 +29,30 @@ def get_settings() -> AppSettingsResponse:
 def update_settings(payload: AppSettingsUpdate) -> AppSettingsResponse:
     with db_session() as conn:
         return settings_service.update_app_settings(conn, payload)
+
+
+@router.get("/settings/logo")
+def get_logo() -> Response:
+    with db_session() as conn:
+        raw, mime = settings_service.get_shop_logo(conn)
+    return Response(
+        content=raw,
+        media_type=mime,
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@router.post("/settings/logo", response_model=AppSettingsResponse)
+async def upload_logo(file: UploadFile = File(...)) -> AppSettingsResponse:
+    content = await file.read()
+    with db_session() as conn:
+        return settings_service.save_shop_logo(conn, content)
+
+
+@router.delete("/settings/logo", response_model=AppSettingsResponse)
+def delete_logo() -> AppSettingsResponse:
+    with db_session() as conn:
+        return settings_service.delete_shop_logo(conn)
 
 
 @router.get("/dashboard", response_model=DashboardSummaryResponse)

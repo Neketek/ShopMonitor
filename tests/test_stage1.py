@@ -296,3 +296,46 @@ def test_recipe_rejects_unset_zero_and_negative_ingredient_quantities(client: Te
             json={"name": "Bad Recipe", "sale_price": 2.0, "ingredients": [bad_ing]},
         )
         assert res.status_code == 422
+
+
+def test_shop_logo_upload_serve_validation_and_delete(client: TestClient) -> None:
+    # Initially no logo
+    s0 = client.get("/api/settings").json()
+    assert s0["has_logo"] is False
+    assert s0["logo_url"] is None
+    assert client.get("/api/settings/logo").status_code == 404
+
+    # Reject empty and unsupported formats (e.g. SVG / plain text)
+    assert client.post("/api/settings/logo", files={"file": ("empty.png", b"", "image/png")}).status_code == 400
+    assert (
+        client.post(
+            "/api/settings/logo",
+            files={"file": ("xss.svg", b"<svg onload=alert(1)></svg>", "image/svg+xml")},
+        ).status_code
+        == 400
+    )
+
+    # Upload valid minimal PNG header + bytes
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    up = client.post(
+        "/api/settings/logo",
+        files={"file": ("logo.png", png_bytes, "image/png")},
+    )
+    assert up.status_code == 200
+    up_data = up.json()
+    assert up_data["has_logo"] is True
+    assert up_data["logo_url"] is not None
+    assert up_data["logo_url"].startswith("/api/settings/logo?v=")
+
+    # Serve uploaded logo bytes with validated Content-Type
+    fetched = client.get("/api/settings/logo")
+    assert fetched.status_code == 200
+    assert fetched.headers["content-type"].startswith("image/png")
+    assert fetched.content == png_bytes
+
+    # Delete / reset logo
+    deleted = client.delete("/api/settings/logo")
+    assert deleted.status_code == 200
+    assert deleted.json()["has_logo"] is False
+    assert deleted.json()["logo_url"] is None
+    assert client.get("/api/settings/logo").status_code == 404

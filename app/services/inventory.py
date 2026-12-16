@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from datetime import date
@@ -12,8 +13,10 @@ from app.schemas import (
     PeriodInventoryReportResponse,
     StocktakeCreateInput,
     StocktakeLineResponse,
+    StocktakePackageCountResponse,
     StocktakeResponse,
 )
+from app.services.packages import get_package_for_item
 
 STOCKTAKE_SORT_COLUMNS: dict[str, str] = {
     "counted_at": "counted_at",
@@ -21,6 +24,27 @@ STOCKTAKE_SORT_COLUMNS: dict[str, str] = {
     "surplus_value": "surplus_value",
     "net_diff_value": "net_diff_value",
 }
+
+
+def _parse_breakdown(raw: str) -> tuple[list[StocktakePackageCountResponse], float | None]:
+    if not raw or not raw.strip():
+        return [], None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return [], None
+    packs: list[StocktakePackageCountResponse] = []
+    for entry in data.get("packs", []):
+        packs.append(
+            StocktakePackageCountResponse(
+                package_id=entry.get("package_id"),
+                package_name=str(entry.get("package_name", "")),
+                quantity=round(float(entry.get("quantity", 0)), 4),
+                quantity_in_base=round(float(entry.get("quantity_in_base", 0)), 4),
+            )
+        )
+    loose = data.get("loose_qty")
+    return packs, (round(float(loose), 4) if loose is not None else None)
 
 
 def _build_stocktake_response(conn: sqlite3.Connection, row: sqlite3.Row) -> StocktakeResponse:
@@ -35,6 +59,7 @@ def _build_stocktake_response(conn: sqlite3.Connection, row: sqlite3.Row) -> Sto
         diff_qty = round(float(lr["diff_qty"]), 4)
         if abs(diff_qty) > 1e-6:
             discrepancies += 1
+        pack_counts, loose_qty = _parse_breakdown(lr["count_breakdown"] or "")
         lines.append(
             StocktakeLineResponse(
                 id=lr["id"],
@@ -46,6 +71,8 @@ def _build_stocktake_response(conn: sqlite3.Connection, row: sqlite3.Row) -> Sto
                 diff_qty=diff_qty,
                 unit_cost=round(float(lr["unit_cost"]), 6),
                 diff_value=round(float(lr["diff_value"]), 2),
+                package_counts=pack_counts,
+                loose_qty=loose_qty,
             )
         )
 
@@ -148,7 +175,41 @@ def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) ->
             )
 
         expected_qty = round(float(item["current_stock"]), 4)
-        actual_qty = round(float(line.actual_qty), 4)
+        breakdown_json = ""
+        if line.package_counts or line.loose_qty is not None:
+            seen_pkg_ids: set[int] = set()
+            packs_payload: list[dict[str, object]] = []
+            total_from_packs = 0.0
+            for pc in line.package_counts:
+                if pc.package_id in seen_pkg_ids:
+                    raise HTTPException(status_code=400, detail="Duplicate package in stocktake line")
+                seen_pkg_ids.add(pc.package_id)
+                pkg = get_package_for_item(conn, pc.package_id, line.item_id)
+                pkg_qty = round(float(pc.quantity), 4)
+                pkg_size = round(float(pkg["quantity_in_base"]), 4)
+                total_from_packs += pkg_qty * pkg_size
+                if pkg_qty > 0:
+                    packs_payload.append(
+                        {
+                            "package_id": int(pkg["id"]),
+                            "package_name": str(pkg["name"]),
+                            "quantity": pkg_qty,
+                            "quantity_in_base": pkg_size,
+                        }
+                    )
+            loose_val = round(float(line.loose_qty), 4) if line.loose_qty is not None else 0.0
+            actual_qty = round(total_from_packs + loose_val, 4)
+            if packs_payload or loose_val > 0:
+                breakdown_json = json.dumps(
+                    {
+                        "packs": packs_payload,
+                        "loose_qty": loose_val if loose_val > 0 else None,
+                    },
+                    ensure_ascii=False,
+                )
+        else:
+            actual_qty = round(float(line.actual_qty or 0.0), 4)
+
         diff_qty = round(actual_qty - expected_qty, 4)
         unit_cost = round(float(item["purchase_price"]), 6)
         diff_value = round(diff_qty * unit_cost, 4)
@@ -162,9 +223,10 @@ def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) ->
             """
             INSERT INTO stocktake_lines (
                 stocktake_id, item_id, item_name, item_unit,
-                expected_qty, actual_qty, diff_qty, unit_cost, diff_value
+                expected_qty, actual_qty, diff_qty, unit_cost, diff_value,
+                count_breakdown
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 stocktake_id,
@@ -176,6 +238,7 @@ def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) ->
                 diff_qty,
                 unit_cost,
                 round(diff_value, 2),
+                breakdown_json,
             ),
         )
 

@@ -5,6 +5,7 @@ import {
   LayoutDashboard,
   Package,
   BookOpen,
+  Boxes,
   Tag,
   PackagePlus,
   ShoppingBag,
@@ -24,6 +25,7 @@ const NAV_ITEMS = [
   { to: "/warehouse", labelKey: "nav.warehouse", icon: Package },
   { to: "/recipes", labelKey: "nav.recipes", icon: BookOpen },
   { to: "/categories", labelKey: "nav.categories", icon: Tag },
+  { to: "/packages", labelKey: "nav.packages", icon: Boxes },
   { to: "/receiving", labelKey: "nav.receiving", icon: PackagePlus },
   { to: "/sales", labelKey: "nav.sales", icon: ShoppingBag },
   { to: "/writeoffs", labelKey: "nav.writeoffs", icon: Trash2 },
@@ -49,6 +51,21 @@ export function Layout({ children }: { children: ReactNode }) {
     }
   }, [settings?.default_language, initLangFromSettings]);
 
+  // Keep browser tab favicon in sync with custom shop logo
+  useEffect(() => {
+    let link = document.querySelector<HTMLLinkElement>("link[rel='icon']");
+    if (settings?.logo_url) {
+      if (!link) {
+        link = document.createElement("link");
+        link.rel = "icon";
+        document.head.appendChild(link);
+      }
+      link.href = settings.logo_url;
+    } else if (link && link.href.includes("/api/settings/logo")) {
+      link.remove();
+    }
+  }, [settings?.logo_url]);
+
   const activeNav = NAV_ITEMS.find((item) =>
     item.end ? location.pathname === item.to : location.pathname.startsWith(item.to),
   );
@@ -72,9 +89,19 @@ export function Layout({ children }: { children: ReactNode }) {
       >
         <div className="mb-4 flex items-center justify-between border-b border-white/10 px-2 pb-4">
           <div className="flex items-center gap-3">
-            <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-amber-700 to-espresso-800 text-white shadow-sm">
-              <Coffee className="h-5 w-5" />
-            </div>
+            {settings?.logo_url ? (
+              <div className="h-10 w-10 shrink-0 overflow-hidden rounded-xl bg-white shadow-sm ring-1 ring-white/15">
+                <img
+                  src={settings.logo_url}
+                  alt={settings.shop_name || "ShopMonitor"}
+                  className="h-full w-full object-cover"
+                />
+              </div>
+            ) : (
+              <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-amber-700 to-espresso-800 text-white shadow-sm">
+                <Coffee className="h-5 w-5" />
+              </div>
+            )}
             <div className="min-w-0">
               <div className="truncate text-sm font-semibold text-white">
                 {settings?.shop_name || "Coffee Shop"}

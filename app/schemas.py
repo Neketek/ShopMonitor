@@ -74,6 +74,8 @@ class AppSettingsResponse(BaseModel):
     currency_position: CurrencyPosition
     default_language: LanguageCode
     shop_name: str
+    has_logo: bool = False
+    logo_url: str | None = None
 
 
 class AppSettingsUpdate(BaseModel):
@@ -156,6 +158,51 @@ class ItemUpdate(BaseModel):
         return _strip_optional_non_empty(v)
 
 
+class ItemPackageSummary(BaseModel):
+    id: int
+    item_id: int
+    name: str
+    quantity_in_base: float
+    notes: str = ""
+
+
+class ItemPackageCreate(BaseModel):
+    item_id: PosInt
+    name: str = Field(..., min_length=1, max_length=80)
+    quantity_in_base: PosFloat
+    notes: str = Field(default="", max_length=300)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, v: str) -> str:
+        return _strip_non_empty(v)
+
+
+class ItemPackageUpdate(BaseModel):
+    item_id: PosInt | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    quantity_in_base: PosFloat | None = None
+    notes: str | None = Field(default=None, max_length=300)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, v: str | None) -> str | None:
+        return _strip_optional_non_empty(v)
+
+
+class ItemPackageResponse(BaseModel):
+    id: int
+    item_id: int
+    item_name: str
+    item_unit: str
+    item_type: ItemType
+    name: str
+    quantity_in_base: float
+    notes: str
+    created_at: str
+    updated_at: str
+
+
 class ItemResponse(BaseModel):
     id: int
     name: str
@@ -175,6 +222,7 @@ class ItemResponse(BaseModel):
     notes: str
     is_active: bool
     used_in_recipes: int = 0
+    packages: list[ItemPackageSummary] = Field(default_factory=list)
     created_at: str
     updated_at: str
 
@@ -241,6 +289,7 @@ class RecipeResponse(BaseModel):
 class StockReceiptLineInput(BaseModel):
     item_id: PosInt
     quantity: PosFloat
+    package_id: PosInt | None = None
     unit_cost: NonNegFloat | None = None
     total_cost: NonNegFloat | None = None
     sale_price: NonNegFloat | None = None
@@ -268,6 +317,10 @@ class StockMovementResponse(BaseModel):
     unit_cost: float
     total_cost: float
     sale_price_snapshot: float | None
+    package_id: int | None = None
+    package_name_snapshot: str | None = None
+    package_quantity: float | None = None
+    package_size_snapshot: float | None = None
     reason: str
     is_reversed: bool
     occurred_at: str
@@ -294,6 +347,7 @@ class DashboardSummaryResponse(BaseModel):
 class WriteoffLineInput(BaseModel):
     item_id: PosInt
     quantity: PosFloat
+    package_id: PosInt | None = None
     reason: str = Field(default="", max_length=300)
 
 
@@ -453,9 +507,29 @@ class SaleBatchResponse(BaseModel):
 # --- Stage 3: Stocktake (Inventory Count) & Period Report ---
 
 
+class StocktakePackageCountInput(BaseModel):
+    package_id: PosInt
+    quantity: NonNegFloat
+
+
+class StocktakePackageCountResponse(BaseModel):
+    package_id: int | None = None
+    package_name: str
+    quantity: float
+    quantity_in_base: float
+
+
 class StocktakeLineInput(BaseModel):
     item_id: PosInt
-    actual_qty: NonNegFloat
+    actual_qty: NonNegFloat | None = None
+    package_counts: list[StocktakePackageCountInput] = Field(default_factory=list, max_length=100)
+    loose_qty: NonNegFloat | None = None
+
+    @model_validator(mode="after")
+    def validate_count_provided(self) -> StocktakeLineInput:
+        if self.actual_qty is None and not self.package_counts and self.loose_qty is None:
+            raise ValueError("Provide actual_qty or package_counts / loose_qty")
+        return self
 
 
 class StocktakeCreateInput(BaseModel):
@@ -479,6 +553,8 @@ class StocktakeLineResponse(BaseModel):
     diff_qty: float
     unit_cost: float
     diff_value: float
+    package_counts: list[StocktakePackageCountResponse] = Field(default_factory=list)
+    loose_qty: float | None = None
 
 
 class StocktakeResponse(BaseModel):

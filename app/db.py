@@ -77,6 +77,47 @@ def _is_legacy_untracked_db(db_path: Path) -> bool:
     return "items" in tables and "alembic_version" not in tables
 
 
+def _ensure_prelive_schema_extensions(db_path: Path) -> None:
+    """Safely add pre-live columns/tables to an already-initialized local DB without wiping data."""
+    if not db_path.exists():
+        return
+    conn = sqlite3.connect(str(db_path))
+    try:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+        if "items" not in tables:
+            return
+        if "item_packages" not in tables:
+            engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+            try:
+                Base.metadata.create_all(engine, tables=[Base.metadata.tables["item_packages"]])
+            finally:
+                engine.dispose()
+
+        if "stock_movements" in tables:
+            sm_cols = {row[1] for row in conn.execute("PRAGMA table_info(stock_movements)").fetchall()}
+            for col_name, ddl in (
+                (
+                    "package_id",
+                    "ALTER TABLE stock_movements ADD COLUMN package_id INTEGER "
+                    "REFERENCES item_packages(id) ON DELETE SET NULL",
+                ),
+                ("package_name_snapshot", "ALTER TABLE stock_movements ADD COLUMN package_name_snapshot TEXT"),
+                ("package_quantity", "ALTER TABLE stock_movements ADD COLUMN package_quantity REAL"),
+                ("package_size_snapshot", "ALTER TABLE stock_movements ADD COLUMN package_size_snapshot REAL"),
+            ):
+                if col_name not in sm_cols:
+                    conn.execute(ddl)
+
+        if "stocktake_lines" in tables:
+            st_cols = {row[1] for row in conn.execute("PRAGMA table_info(stocktake_lines)").fetchall()}
+            if "count_breakdown" not in st_cols:
+                conn.execute("ALTER TABLE stocktake_lines ADD COLUMN count_breakdown TEXT NOT NULL DEFAULT ''")
+
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def run_migrations(db_path: Path | None = None) -> None:
     target = (db_path or get_db_path()).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -92,6 +133,7 @@ def run_migrations(db_path: Path | None = None) -> None:
         command.stamp(cfg, INITIAL_REVISION)
 
     command.upgrade(cfg, "head")
+    _ensure_prelive_schema_extensions(target)
 
 
 def init_db(db_path: Path | None = None) -> None:

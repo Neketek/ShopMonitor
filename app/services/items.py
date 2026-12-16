@@ -6,8 +6,9 @@ import sqlite3
 from fastapi import HTTPException
 
 from app.db import utc_now_iso
-from app.schemas import ItemCreate, ItemResponse, ItemUpdate, PaginatedResponse
+from app.schemas import ItemCreate, ItemPackageSummary, ItemResponse, ItemUpdate, PaginatedResponse
 from app.services.categories import ensure_category_exists
+from app.services.packages import get_packages_map_for_items
 
 ITEM_SORT_COLUMNS: dict[str, str] = {
     "name": "LOWER(i.name)",
@@ -20,7 +21,11 @@ ITEM_SORT_COLUMNS: dict[str, str] = {
 }
 
 
-def _row_to_item(row: sqlite3.Row, recipe_count: int = 0) -> ItemResponse:
+def _row_to_item(
+    row: sqlite3.Row,
+    recipe_count: int = 0,
+    packages: list[ItemPackageSummary] | None = None,
+) -> ItemResponse:
     track_stock = bool(row["track_stock"])
     current_stock = float(row["current_stock"]) if track_stock else 0.0
     purchase_price = float(row["purchase_price"])
@@ -55,6 +60,7 @@ def _row_to_item(row: sqlite3.Row, recipe_count: int = 0) -> ItemResponse:
         notes=row["notes"],
         is_active=bool(row["is_active"]),
         used_in_recipes=recipe_count,
+        packages=packages or [],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -104,7 +110,8 @@ def list_items(
         params,
     ).fetchall()
 
-    return [_row_to_item(r, int(r["recipe_count"])) for r in rows]
+    pkg_map = get_packages_map_for_items(conn, [int(r["id"]) for r in rows])
+    return [_row_to_item(r, int(r["recipe_count"]), pkg_map.get(int(r["id"]), [])) for r in rows]
 
 
 def list_items_paged(
@@ -170,8 +177,9 @@ def list_items_paged(
         [*params, page_size, offset],
     ).fetchall()
 
+    pkg_map = get_packages_map_for_items(conn, [int(r["id"]) for r in rows])
     return PaginatedResponse(
-        items=[_row_to_item(r, int(r["recipe_count"])) for r in rows],
+        items=[_row_to_item(r, int(r["recipe_count"]), pkg_map.get(int(r["id"]), [])) for r in rows],
         total=total,
         page=page,
         page_size=page_size,
@@ -193,7 +201,8 @@ def get_item(conn: sqlite3.Connection, item_id: int) -> ItemResponse:
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Item not found")
-    return _row_to_item(row, int(row["recipe_count"]))
+    pkg_map = get_packages_map_for_items(conn, [int(row["id"])])
+    return _row_to_item(row, int(row["recipe_count"]), pkg_map.get(int(row["id"]), []))
 
 
 def create_item(conn: sqlite3.Connection, payload: ItemCreate) -> ItemResponse:
@@ -257,6 +266,9 @@ def create_item(conn: sqlite3.Connection, payload: ItemCreate) -> ItemResponse:
                 now,
             ),
         )
+
+    if not track_stock:
+        conn.execute("DELETE FROM item_packages WHERE item_id = ?", (item_id,))
 
     return get_item(conn, item_id)
 
@@ -344,6 +356,9 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
             status_code=409,
             detail=f"An item named '{new_name}' already exists",
         ) from exc
+
+    if not track_stock:
+        conn.execute("DELETE FROM item_packages WHERE item_id = ?", (item_id,))
 
     return get_item(conn, item_id)
 

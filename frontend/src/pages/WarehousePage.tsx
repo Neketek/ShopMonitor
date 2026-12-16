@@ -273,6 +273,18 @@ export function WarehousePage() {
                             {item.notes}
                           </div>
                         )}
+                        {item.packages.length > 0 && (
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {item.packages.map((pkg) => (
+                              <span
+                                key={pkg.id}
+                                className="inline-flex rounded bg-espresso-50 px-1.5 py-0.5 text-[11px] font-medium text-espresso-800"
+                              >
+                                {pkg.name} ({formatNumber(pkg.quantity_in_base, lang)} {u})
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </td>
 
                       <td className="px-4 py-3">

@@ -5,6 +5,7 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { WarehousePage } from "./pages/WarehousePage";
 import { RecipesPage } from "./pages/RecipesPage";
 import { CategoriesPage } from "./pages/CategoriesPage";
+import { PackagesPage } from "./pages/PackagesPage";
 import { ReceivingPage } from "./pages/ReceivingPage";
 import { SalesPage } from "./pages/SalesPage";
 import { WriteoffsPage } from "./pages/WriteoffsPage";
@@ -31,6 +32,7 @@ export function App() {
             <Route path="/warehouse" element={<WarehousePage />} />
             <Route path="/recipes" element={<RecipesPage />} />
             <Route path="/categories" element={<CategoriesPage />} />
+            <Route path="/packages" element={<PackagesPage />} />
             <Route path="/receiving" element={<ReceivingPage />} />
             <Route path="/sales" element={<SalesPage />} />
             <Route path="/writeoffs" element={<WriteoffsPage />} />

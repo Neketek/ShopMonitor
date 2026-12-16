@@ -1,9 +1,16 @@
-import { useState, type FormEvent } from "react";
-import { Download } from "lucide-react";
-import { useAppSettings, useUpdateSettings } from "../lib/queries";
+import { useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { Coffee, Download, Trash2, Upload } from "lucide-react";
+import {
+  useAppSettings,
+  useDeleteLogo,
+  useUpdateSettings,
+  useUploadLogo,
+} from "../lib/queries";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
 import type { AppSettings, CurrencyPosition, LanguageCode } from "../types/api";
+
+const MAX_LOGO_BYTES = 2 * 1024 * 1024;
 
 export function SettingsPage() {
   const { data: settings } = useAppSettings();
@@ -16,7 +23,10 @@ export function SettingsPage() {
 function SettingsForm({ settings }: { settings?: AppSettings }) {
   const { t } = useT();
   const updateSettings = useUpdateSettings();
+  const uploadLogo = useUploadLogo();
+  const deleteLogo = useDeleteLogo();
   const pushToast = useUiStore((s) => s.pushToast);
+  const logoInputRef = useRef<HTMLInputElement>(null);
 
   const [shopName, setShopName] = useState(settings?.shop_name ?? "Coffee Shop");
   const [currencySymbol, setCurrencySymbol] = useState(settings?.currency_symbol ?? "$");
@@ -51,6 +61,32 @@ function SettingsForm({ settings }: { settings?: AppSettings }) {
         default_language: defaultLanguage,
       });
       pushToast(t("toast.saved"), "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleLogoSelected = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > MAX_LOGO_BYTES) {
+      pushToast(t("set.logoHint"), "error");
+      return;
+    }
+    try {
+      await uploadLogo.mutateAsync(file);
+      pushToast(t("toast.logoSaved"), "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleRemoveLogo = async () => {
+    if (!window.confirm(t("set.confirmRemoveLogo"))) return;
+    try {
+      await deleteLogo.mutateAsync();
+      pushToast(t("toast.logoRemoved"), "success");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -153,22 +189,85 @@ function SettingsForm({ settings }: { settings?: AppSettings }) {
         </form>
       </div>
 
-      <div className="rounded-xl border border-stone-200 bg-white shadow-xs">
-        <div className="border-b border-stone-200 px-5 py-4">
-          <h2 className="text-sm font-semibold text-stone-900">
-            {t("set.dataTitle")}
-          </h2>
+      <div className="space-y-5">
+        {/* Shop Logo Card */}
+        <div className="rounded-xl border border-stone-200 bg-white shadow-xs">
+          <div className="border-b border-stone-200 px-5 py-4">
+            <h2 className="text-sm font-semibold text-stone-900">
+              {t("set.logoTitle")}
+            </h2>
+          </div>
+          <div className="space-y-4 p-5">
+            <p className="text-sm text-stone-600">{t("set.logoDesc")}</p>
+            <div className="flex flex-wrap items-center gap-4">
+              {settings?.logo_url ? (
+                <div className="h-20 w-20 shrink-0 overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-xs">
+                  <img
+                    src={settings.logo_url}
+                    alt={settings.shop_name || "ShopMonitor"}
+                    className="h-full w-full object-cover"
+                  />
+                </div>
+              ) : (
+                <div className="grid h-20 w-20 shrink-0 place-items-center rounded-2xl bg-gradient-to-br from-amber-700 to-espresso-800 text-white shadow-xs">
+                  <Coffee className="h-9 w-9" />
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <input
+                  ref={logoInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  onChange={handleLogoSelected}
+                  className="hidden"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={uploadLogo.isPending}
+                    onClick={() => logoInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-espresso-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-espresso-800 disabled:opacity-50"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    {settings?.has_logo ? t("set.changeLogo") : t("set.uploadLogo")}
+                  </button>
+                  {settings?.has_logo && (
+                    <button
+                      type="button"
+                      disabled={deleteLogo.isPending}
+                      onClick={handleRemoveLogo}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      {t("set.removeLogo")}
+                    </button>
+                  )}
+                </div>
+                <div className="text-xs text-stone-400">{t("set.logoHint")}</div>
+              </div>
+            </div>
+          </div>
         </div>
-        <div className="space-y-4 p-5">
-          <p className="text-sm text-stone-600">{t("set.backupDesc")}</p>
-          <a
-            href="/api/settings/backup"
-            download
-            className="inline-flex items-center gap-2 rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100"
-          >
-            <Download className="h-4 w-4" />
-            {t("set.downloadBackup")}
-          </a>
+
+        {/* Backup Card */}
+        <div className="rounded-xl border border-stone-200 bg-white shadow-xs">
+          <div className="border-b border-stone-200 px-5 py-4">
+            <h2 className="text-sm font-semibold text-stone-900">
+              {t("set.dataTitle")}
+            </h2>
+          </div>
+          <div className="space-y-4 p-5">
+            <p className="text-sm text-stone-600">{t("set.backupDesc")}</p>
+            <a
+              href="/api/settings/backup"
+              download
+              className="inline-flex items-center gap-2 rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+            >
+              <Download className="h-4 w-4" />
+              {t("set.downloadBackup")}
+            </a>
+          </div>
         </div>
       </div>
     </div>

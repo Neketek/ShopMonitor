@@ -12,6 +12,7 @@ from app.schemas import (
     StockReceiptBatchInput,
     WriteoffBatchInput,
 )
+from app.services.packages import get_package_for_item
 
 MOVEMENT_SORT_COLUMNS: dict[str, str] = {
     "occurred_at": "m.occurred_at",
@@ -35,6 +36,12 @@ def _row_to_movement(row: sqlite3.Row) -> StockMovementResponse:
         total_cost=round(float(row["total_cost"]), 4),
         sale_price_snapshot=(
             round(float(row["sale_price_snapshot"]), 4) if row["sale_price_snapshot"] is not None else None
+        ),
+        package_id=row["package_id"],
+        package_name_snapshot=row["package_name_snapshot"],
+        package_quantity=(round(float(row["package_quantity"]), 4) if row["package_quantity"] is not None else None),
+        package_size_snapshot=(
+            round(float(row["package_size_snapshot"]), 4) if row["package_size_snapshot"] is not None else None
         ),
         reason=row["reason"],
         is_reversed=bool(row["is_reversed"]),
@@ -156,19 +163,45 @@ def create_receipt_batch(conn: sqlite3.Connection, payload: StockReceiptBatchInp
                 ),
             )
 
-        qty = float(line.quantity)
-        if line.total_cost is not None and line.unit_cost is None:
-            total_cost = round(float(line.total_cost), 4)
-            unit_cost = round(total_cost / qty, 6)
-        elif line.unit_cost is not None and line.total_cost is None:
-            unit_cost = round(float(line.unit_cost), 6)
-            total_cost = round(unit_cost * qty, 4)
-        elif line.unit_cost is not None and line.total_cost is not None:
-            unit_cost = round(float(line.unit_cost), 6)
-            total_cost = round(float(line.total_cost), 4)
+        package_id: int | None = None
+        package_name_snapshot: str | None = None
+        package_quantity: float | None = None
+        package_size_snapshot: float | None = None
+
+        if line.package_id is not None:
+            pkg = get_package_for_item(conn, line.package_id, line.item_id)
+            pkg_qty = float(line.quantity)
+            pkg_size = float(pkg["quantity_in_base"])
+            qty = round(pkg_qty * pkg_size, 4)
+            package_id = int(pkg["id"])
+            package_name_snapshot = str(pkg["name"])
+            package_quantity = round(pkg_qty, 4)
+            package_size_snapshot = round(pkg_size, 4)
+
+            if line.total_cost is not None:
+                total_cost = round(float(line.total_cost), 4)
+                unit_cost = round(total_cost / qty, 6)
+            elif line.unit_cost is not None:
+                # unit_cost is cost per package when package_id is provided
+                total_cost = round(float(line.unit_cost) * pkg_qty, 4)
+                unit_cost = round(total_cost / qty, 6)
+            else:
+                unit_cost = round(float(item["purchase_price"]), 6)
+                total_cost = round(unit_cost * qty, 4)
         else:
-            unit_cost = round(float(item["purchase_price"]), 6)
-            total_cost = round(unit_cost * qty, 4)
+            qty = float(line.quantity)
+            if line.total_cost is not None and line.unit_cost is None:
+                total_cost = round(float(line.total_cost), 4)
+                unit_cost = round(total_cost / qty, 6)
+            elif line.unit_cost is not None and line.total_cost is None:
+                unit_cost = round(float(line.unit_cost), 6)
+                total_cost = round(unit_cost * qty, 4)
+            elif line.unit_cost is not None and line.total_cost is not None:
+                unit_cost = round(float(line.unit_cost), 6)
+                total_cost = round(float(line.total_cost), 4)
+            else:
+                unit_cost = round(float(item["purchase_price"]), 6)
+                total_cost = round(unit_cost * qty, 4)
 
         new_stock = round(float(item["current_stock"]) + qty, 4)
         new_sale = float(line.sale_price) if line.sale_price is not None else item["sale_price"]
@@ -191,10 +224,11 @@ def create_receipt_batch(conn: sqlite3.Connection, payload: StockReceiptBatchInp
             """
             INSERT INTO stock_movements (
                 item_id, movement_type, quantity_delta, unit_cost, total_cost,
-                sale_price_snapshot, reference_type, reason, is_reversed,
-                occurred_at, created_at
+                sale_price_snapshot, package_id, package_name_snapshot,
+                package_quantity, package_size_snapshot, reference_type, reason,
+                is_reversed, occurred_at, created_at
             )
-            VALUES (?, 'receipt', ?, ?, ?, ?, 'receipt', ?, 0, ?, ?)
+            VALUES (?, 'receipt', ?, ?, ?, ?, ?, ?, ?, ?, 'receipt', ?, 0, ?, ?)
             """,
             (
                 line.item_id,
@@ -202,6 +236,10 @@ def create_receipt_batch(conn: sqlite3.Connection, payload: StockReceiptBatchInp
                 unit_cost,
                 total_cost,
                 line.sale_price,
+                package_id,
+                package_name_snapshot,
+                package_quantity,
+                package_size_snapshot,
                 reason,
                 occurred_at,
                 now,
@@ -243,7 +281,23 @@ def create_writeoff_batch(conn: sqlite3.Connection, payload: WriteoffBatchInput)
                 detail=f"Cannot write off non-stock utility item '{item['name']}'.",
             )
 
-        qty = float(line.quantity)
+        package_id: int | None = None
+        package_name_snapshot: str | None = None
+        package_quantity: float | None = None
+        package_size_snapshot: float | None = None
+
+        if line.package_id is not None:
+            pkg = get_package_for_item(conn, line.package_id, line.item_id)
+            pkg_qty = float(line.quantity)
+            pkg_size = float(pkg["quantity_in_base"])
+            qty = round(pkg_qty * pkg_size, 4)
+            package_id = int(pkg["id"])
+            package_name_snapshot = str(pkg["name"])
+            package_quantity = round(pkg_qty, 4)
+            package_size_snapshot = round(pkg_size, 4)
+        else:
+            qty = float(line.quantity)
+
         unit_cost = round(float(item["purchase_price"]), 6)
         total_cost = round(qty * unit_cost, 4)
         new_stock = round(float(item["current_stock"]) - qty, 4)
@@ -258,16 +312,21 @@ def create_writeoff_batch(conn: sqlite3.Connection, payload: WriteoffBatchInput)
             """
             INSERT INTO stock_movements (
                 item_id, movement_type, quantity_delta, unit_cost, total_cost,
-                sale_price_snapshot, reference_type, reason, is_reversed,
-                occurred_at, created_at
+                sale_price_snapshot, package_id, package_name_snapshot,
+                package_quantity, package_size_snapshot, reference_type, reason,
+                is_reversed, occurred_at, created_at
             )
-            VALUES (?, 'writeoff', ?, ?, ?, NULL, 'writeoff', ?, 0, ?, ?)
+            VALUES (?, 'writeoff', ?, ?, ?, NULL, ?, ?, ?, ?, 'writeoff', ?, 0, ?, ?)
             """,
             (
                 line.item_id,
                 -qty,
                 unit_cost,
                 total_cost,
+                package_id,
+                package_name_snapshot,
+                package_quantity,
+                package_size_snapshot,
                 reason,
                 occurred_at,
                 now,

@@ -17,9 +17,20 @@ export interface AppSettings {
   currency_position: CurrencyPosition;
   default_language: LanguageCode;
   shop_name: string;
+  has_logo: boolean;
+  logo_url: string | null;
 }
 
-export type AppSettingsUpdate = Partial<AppSettings>;
+export type AppSettingsUpdate = Partial<
+  Pick<
+    AppSettings,
+    | "currency_symbol"
+    | "currency_name"
+    | "currency_position"
+    | "default_language"
+    | "shop_name"
+  >
+>;
 
 export interface Category {
   id: number;
@@ -38,6 +49,41 @@ export interface CategoryCreateInput {
 
 export interface CategoryUpdateInput {
   name?: string;
+  notes?: string;
+}
+
+export interface ItemPackageSummary {
+  id: number;
+  item_id: number;
+  name: string;
+  quantity_in_base: number;
+  notes: string;
+}
+
+export interface ItemPackage {
+  id: number;
+  item_id: number;
+  item_name: string;
+  item_unit: string;
+  item_type: ItemType;
+  name: string;
+  quantity_in_base: number;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ItemPackageCreateInput {
+  item_id: number;
+  name: string;
+  quantity_in_base: number;
+  notes?: string;
+}
+
+export interface ItemPackageUpdateInput {
+  item_id?: number;
+  name?: string;
+  quantity_in_base?: number;
   notes?: string;
 }
 
@@ -60,6 +106,7 @@ export interface Item {
   notes: string;
   is_active: boolean;
   used_in_recipes: number;
+  packages: ItemPackageSummary[];
   created_at: string;
   updated_at: string;
 }
@@ -143,6 +190,7 @@ export interface RecipeUpdateInput {
 export interface StockReceiptLineInput {
   item_id: number;
   quantity: number;
+  package_id?: number | null;
   unit_cost?: number;
   total_cost?: number;
   sale_price?: number;
@@ -165,6 +213,10 @@ export interface StockMovement {
   unit_cost: number;
   total_cost: number;
   sale_price_snapshot: number | null;
+  package_id: number | null;
+  package_name_snapshot: string | null;
+  package_quantity: number | null;
+  package_size_snapshot: number | null;
   reason: string;
   is_reversed: boolean;
   occurred_at: string;
@@ -188,6 +240,7 @@ export interface DashboardSummary {
 export interface WriteoffLineInput {
   item_id: number;
   quantity: number;
+  package_id?: number | null;
   reason?: string;
 }
 
@@ -296,9 +349,23 @@ export interface SaleBatch {
   created_at: string;
 }
 
+export interface StocktakePackageCountInput {
+  package_id: number;
+  quantity: number;
+}
+
+export interface StocktakePackageCount {
+  package_id: number | null;
+  package_name: string;
+  quantity: number;
+  quantity_in_base: number;
+}
+
 export interface StocktakeLineInput {
   item_id: number;
-  actual_qty: number;
+  actual_qty?: number;
+  package_counts?: StocktakePackageCountInput[];
+  loose_qty?: number | null;
 }
 
 export interface StocktakeCreateInput {
@@ -317,6 +384,8 @@ export interface StocktakeLine {
   diff_qty: number;
   unit_cost: number;
   diff_value: number;
+  package_counts: StocktakePackageCount[];
+  loose_qty: number | null;
 }
 
 export interface Stocktake {

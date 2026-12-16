@@ -76,6 +76,27 @@ def upgrade() -> None:
     op.create_index("idx_items_category", "items", ["category_id"], unique=False)
 
     op.create_table(
+        "item_packages",
+        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
+        sa.Column("item_id", sa.Integer(), nullable=False),
+        sa.Column("name", sa.String(length=80, collation="NOCASE"), nullable=False),
+        sa.Column("quantity_in_base", sa.Float(), nullable=False),
+        sa.Column("notes", sa.Text(), server_default="", nullable=False),
+        sa.Column("created_at", sa.Text(), nullable=False),
+        sa.Column("updated_at", sa.Text(), nullable=False),
+        sa.CheckConstraint("quantity_in_base > 0", name=op.f("ck_item_packages_quantity_in_base")),
+        sa.ForeignKeyConstraint(
+            ["item_id"],
+            ["items.id"],
+            name=op.f("fk_item_packages_item_id_items"),
+            ondelete="CASCADE",
+        ),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_item_packages")),
+        sa.UniqueConstraint("item_id", "name", name="uq_item_package_name"),
+    )
+    op.create_index("idx_item_packages_item", "item_packages", ["item_id"], unique=False)
+
+    op.create_table(
         "recipes",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
         sa.Column("name", sa.String(length=120, collation="NOCASE"), nullable=False),
@@ -136,6 +157,10 @@ def upgrade() -> None:
         sa.Column("unit_cost", sa.Float(), server_default="0", nullable=False),
         sa.Column("total_cost", sa.Float(), server_default="0", nullable=False),
         sa.Column("sale_price_snapshot", sa.Float(), nullable=True),
+        sa.Column("package_id", sa.Integer(), nullable=True),
+        sa.Column("package_name_snapshot", sa.Text(), nullable=True),
+        sa.Column("package_quantity", sa.Float(), nullable=True),
+        sa.Column("package_size_snapshot", sa.Float(), nullable=True),
         sa.Column("reference_type", sa.Text(), nullable=True),
         sa.Column("reference_id", sa.Integer(), nullable=True),
         sa.Column("reason", sa.Text(), server_default="", nullable=False),
@@ -160,6 +185,12 @@ def upgrade() -> None:
             ["items.id"],
             name=op.f("fk_stock_movements_item_id_items"),
             ondelete="RESTRICT",
+        ),
+        sa.ForeignKeyConstraint(
+            ["package_id"],
+            ["item_packages.id"],
+            name=op.f("fk_stock_movements_package_id_item_packages"),
+            ondelete="SET NULL",
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_stock_movements")),
     )
@@ -287,6 +318,7 @@ def upgrade() -> None:
         sa.Column("diff_qty", sa.Float(), nullable=False),
         sa.Column("unit_cost", sa.Float(), server_default="0", nullable=False),
         sa.Column("diff_value", sa.Float(), server_default="0", nullable=False),
+        sa.Column("count_breakdown", sa.Text(), server_default="", nullable=False),
         sa.ForeignKeyConstraint(
             ["item_id"],
             ["items.id"],
@@ -371,6 +403,8 @@ def downgrade() -> None:
     op.drop_table("recipe_ingredients")
     op.drop_index("idx_recipes_category", table_name="recipes")
     op.drop_table("recipes")
+    op.drop_index("idx_item_packages_item", table_name="item_packages")
+    op.drop_table("item_packages")
     op.drop_index("idx_items_category", table_name="items")
     op.drop_index("idx_items_type", table_name="items")
     op.drop_table("items")

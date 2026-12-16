@@ -1,16 +1,23 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { Fragment, useMemo, useState, type FormEvent } from "react";
 import {
   ArrowDown,
   ArrowUp,
+  Boxes,
+  Check,
   Search,
   RotateCcw,
   ChevronDown,
   ChevronRight,
   ClipboardCheck,
+  Minus,
+  Plus,
+  Trash2,
+  X,
 } from "lucide-react";
 import {
   useAppSettings,
   useCreateStocktake,
+  useDeletePackage,
   useItems,
   usePeriodInventoryReport,
   useReverseStocktake,
@@ -26,9 +33,94 @@ import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
-import type { ItemType, SortDir } from "../types/api";
+import type { Item, ItemType, SortDir, StocktakeLineInput } from "../types/api";
 
 type StocktakeTab = "new" | "history" | "report";
+
+interface ItemCountDraft {
+  loose: string;
+  packs: Record<number, string>;
+}
+
+function decomposeQtyToDraft(item: Item, targetQty: number): ItemCountDraft {
+  const safeTarget = Math.max(0, Number(targetQty.toFixed(4)));
+  if (item.packages.length === 0) {
+    return { loose: String(safeTarget), packs: {} };
+  }
+  const sortedPkgs = [...item.packages].sort(
+    (a, b) => b.quantity_in_base - a.quantity_in_base,
+  );
+  let remaining = safeTarget;
+  const packs: Record<number, string> = {};
+  for (const pkg of sortedPkgs) {
+    if (pkg.quantity_in_base <= 0) continue;
+    const whole = Math.floor((remaining + 1e-9) / pkg.quantity_in_base);
+    if (whole > 0) {
+      packs[pkg.id] = String(whole);
+      remaining = Number((remaining - whole * pkg.quantity_in_base).toFixed(4));
+      if (remaining < 1e-6) remaining = 0;
+    }
+  }
+  return {
+    packs,
+    loose: remaining > 0 ? String(remaining) : "",
+  };
+}
+
+function evaluateDraft(item: Item, draft: ItemCountDraft | undefined) {
+  if (!draft) {
+    return {
+      hasAnyInput: false,
+      isInvalid: false,
+      actual: null as number | null,
+      usedPacks: false,
+      packCounts: [] as { package_id: number; quantity: number }[],
+      looseVal: null as number | null,
+    };
+  }
+
+  let hasAnyInput = false;
+  let isInvalid = false;
+  let total = 0;
+  let usedPacks = false;
+  const packCounts: { package_id: number; quantity: number }[] = [];
+
+  for (const pkg of item.packages) {
+    const raw = (draft.packs[pkg.id] ?? "").trim();
+    if (raw === "") continue;
+    hasAnyInput = true;
+    usedPacks = true;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) {
+      isInvalid = true;
+      continue;
+    }
+    total += n * pkg.quantity_in_base;
+    packCounts.push({ package_id: pkg.id, quantity: n });
+  }
+
+  const rawLoose = draft.loose.trim();
+  let looseVal: number | null = null;
+  if (rawLoose !== "") {
+    hasAnyInput = true;
+    const n = Number(rawLoose);
+    if (!Number.isFinite(n) || n < 0) {
+      isInvalid = true;
+    } else {
+      looseVal = n;
+      total += n;
+    }
+  }
+
+  return {
+    hasAnyInput,
+    isInvalid,
+    actual: hasAnyInput && !isInvalid ? Number(total.toFixed(4)) : null,
+    usedPacks,
+    packCounts,
+    looseVal,
+  };
+}
 
 function monthBounds(ym: string): { from: string; to: string } {
   const [yStr, mStr] = ym.split("-");
@@ -73,6 +165,7 @@ export function StocktakePage() {
 
   const createStocktake = useCreateStocktake();
   const reverseStocktake = useReverseStocktake();
+  const deletePackage = useDeletePackage();
   const pushToast = useUiStore((s) => s.pushToast);
 
   const [activeTab, setActiveTab] = useState<StocktakeTab>("new");
@@ -82,7 +175,10 @@ export function StocktakePage() {
   const [note, setNote] = useState("");
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState<ItemType | "">("");
-  const [counts, setCounts] = useState<Record<number, string>>({});
+  const [drafts, setDrafts] = useState<Record<number, ItemCountDraft>>({});
+  const [openItemIds, setOpenItemIds] = useState<Record<number, boolean>>({});
+  const [pkgFilters, setPkgFilters] = useState<Record<number, string>>({});
+  const [unlockedZeroPkgIds, setUnlockedZeroPkgIds] = useState<Record<number, boolean>>({});
 
   // History expand
   const [expandedId, setExpandedId] = useState<number | null>(null);
@@ -116,16 +212,16 @@ export function StocktakePage() {
         }
         if (sheetSortBy === "diff_qty" || sheetSortBy === "diff_value") {
           const getDiff = (it: typeof a) => {
-            const raw = counts[it.id] ?? "";
-            if (!raw.trim() || !Number.isFinite(Number(raw))) return -1e18;
-            const dq = Number(raw) - it.current_stock;
+            const ev = evaluateDraft(it, drafts[it.id]);
+            if (ev.actual === null) return -1e18;
+            const dq = ev.actual - it.current_stock;
             return sheetSortBy === "diff_qty" ? dq : dq * it.purchase_price;
           };
           return (getDiff(a) - getDiff(b)) * mult;
         }
         return a.name.localeCompare(b.name, locale, { sensitivity: "base" }) * mult;
       });
-  }, [stockItems, typeFilter, search, lang, sheetSortBy, sheetSortDir, counts]);
+  }, [stockItems, typeFilter, search, lang, sheetSortBy, sheetSortDir, drafts]);
 
   const sheetTotalPages = Math.max(1, Math.ceil(filteredItems.length / sheetPageSize));
   const safeSheetPage = Math.min(sheetPage, sheetTotalPages);
@@ -133,6 +229,22 @@ export function StocktakePage() {
     const start = (safeSheetPage - 1) * sheetPageSize;
     return filteredItems.slice(start, start + sheetPageSize);
   }, [filteredItems, safeSheetPage, sheetPageSize]);
+
+  const toggleItemOpen = (itemId: number) => {
+    setOpenItemIds((prev) => ({ ...prev, [itemId]: !prev[itemId] }));
+  };
+
+  const expandAllVisible = () => {
+    setOpenItemIds((prev) => {
+      const next = { ...prev };
+      for (const it of pagedSheetItems) next[it.id] = true;
+      return next;
+    });
+  };
+
+  const collapseAllVisible = () => {
+    setOpenItemIds({});
+  };
 
   const handleSheetSort = (field: string) => {
     const next = toggleSort(sheetSortBy, sheetSortDir, field, "asc");
@@ -146,12 +258,10 @@ export function StocktakePage() {
     let shortages = 0;
     let surpluses = 0;
     for (const item of stockItems) {
-      const raw = counts[item.id];
-      if (raw === undefined || raw.trim() === "") continue;
-      const actual = Number(raw);
-      if (!Number.isFinite(actual) || actual < 0) continue;
+      const ev = evaluateDraft(item, drafts[item.id]);
+      if (ev.actual === null) continue;
       counted++;
-      const diffQty = actual - item.current_stock;
+      const diffQty = ev.actual - item.current_stock;
       const diffVal = diffQty * item.purchase_price;
       if (diffVal < 0) shortages += Math.abs(diffVal);
       else if (diffVal > 0) surpluses += diffVal;
@@ -162,28 +272,88 @@ export function StocktakePage() {
       surpluses,
       net: surpluses - shortages,
     };
-  }, [stockItems, counts]);
+  }, [stockItems, drafts]);
+
+  const setLooseCount = (itemId: number, value: string) => {
+    setDrafts((prev) => {
+      const cur = prev[itemId] ?? { loose: "", packs: {} };
+      return { ...prev, [itemId]: { ...cur, loose: value } };
+    });
+  };
+
+  const setPackCount = (itemId: number, pkgId: number, value: string) => {
+    setDrafts((prev) => {
+      const cur = prev[itemId] ?? { loose: "", packs: {} };
+      return {
+        ...prev,
+        [itemId]: {
+          ...cur,
+          packs: { ...cur.packs, [pkgId]: value },
+        },
+      };
+    });
+  };
+
+  const stepPackCount = (item: Item, pkgId: number, pkgSize: number, delta: number) => {
+    setDrafts((prev) => {
+      const cur = prev[item.id];
+      const ev = evaluateDraft(item, cur);
+      if (!ev.hasAnyInput && delta < 0) {
+        const target = Math.max(0, Number((item.current_stock + delta * pkgSize).toFixed(4)));
+        return { ...prev, [item.id]: decomposeQtyToDraft(item, target) };
+      }
+      const baseDraft = cur ?? { loose: "", packs: {} };
+      const existingVal = Number(baseDraft.packs[pkgId] || 0);
+      const safeCur = Number.isFinite(existingVal) ? existingVal : 0;
+      const nextVal = Math.max(0, Number((safeCur + delta).toFixed(4)));
+      return {
+        ...prev,
+        [item.id]: {
+          ...baseDraft,
+          packs: {
+            ...baseDraft.packs,
+            [pkgId]: String(nextVal),
+          },
+        },
+      };
+    });
+  };
+
+  const clearItemDraft = (itemId: number) => {
+    setDrafts((prev) => {
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+  };
 
   const handleFillExpected = () => {
-    const next: Record<number, string> = {};
+    const next: Record<number, ItemCountDraft> = {};
     for (const item of stockItems) {
-      next[item.id] = String(item.current_stock);
+      next[item.id] = decomposeQtyToDraft(item, item.current_stock);
     }
-    setCounts(next);
+    setDrafts(next);
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const lines = [];
+    const lines: StocktakeLineInput[] = [];
     for (const item of stockItems) {
-      const raw = counts[item.id];
-      if (raw === undefined || raw.trim() === "") continue;
-      const actual = Number(raw);
-      if (!Number.isFinite(actual) || actual < 0) {
+      const ev = evaluateDraft(item, drafts[item.id]);
+      if (!ev.hasAnyInput) continue;
+      if (ev.isInvalid || ev.actual === null) {
         pushToast(t("val.nonNegativeCount"), "error");
         return;
       }
-      lines.push({ item_id: item.id, actual_qty: actual });
+      if (ev.usedPacks) {
+        lines.push({
+          item_id: item.id,
+          package_counts: ev.packCounts,
+          loose_qty: ev.looseVal ?? 0,
+        });
+      } else {
+        lines.push({ item_id: item.id, actual_qty: ev.actual });
+      }
     }
 
     if (lines.length === 0) return;
@@ -194,11 +364,30 @@ export function StocktakePage() {
         note: note.trim(),
         lines,
       });
-      setCounts({});
+      setDrafts({});
+      setOpenItemIds({});
+      setUnlockedZeroPkgIds({});
       setNote("");
       setCountedAt(currentLocalDateTimeInput());
       pushToast(t("toast.stocktakeDone"), "success");
       setActiveTab("history");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleDeleteZeroPackage = async (itemId: number, pkgId: number, pkgName: string) => {
+    if (!window.confirm(`${pkgName} — ${t("pkg.confirmDelete")}`)) return;
+    try {
+      await deletePackage.mutateAsync(pkgId);
+      setDrafts((prev) => {
+        const cur = prev[itemId];
+        if (!cur || !(pkgId in cur.packs)) return prev;
+        const nextPacks = { ...cur.packs };
+        delete nextPacks[pkgId];
+        return { ...prev, [itemId]: { ...cur, packs: nextPacks } };
+      });
+      pushToast(t("toast.deleted"), "success");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -312,7 +501,24 @@ export function StocktakePage() {
                 </div>
               </div>
 
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
+                {Object.values(openItemIds).some(Boolean) ? (
+                  <button
+                    type="button"
+                    onClick={collapseAllVisible}
+                    className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-600 hover:bg-stone-100"
+                  >
+                    {t("st.collapseAll")}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={expandAllVisible}
+                    className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-600 hover:bg-stone-100"
+                  >
+                    {t("st.expandAll")}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleFillExpected}
@@ -322,7 +528,7 @@ export function StocktakePage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCounts({})}
+                  onClick={() => setDrafts({})}
                   className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-600 hover:bg-stone-100"
                 >
                   {t("st.clearCounts")}
@@ -357,7 +563,7 @@ export function StocktakePage() {
                       align="right"
                       className="py-2.5"
                     />
-                    <th className="w-36 px-4 py-2.5 text-right text-xs font-semibold text-stone-500">
+                    <th className="min-w-[160px] px-4 py-2.5 text-right text-xs font-semibold text-stone-500">
                       {t("st.colActual")}
                     </th>
                     <SortableTh
@@ -380,84 +586,470 @@ export function StocktakePage() {
                     />
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-stone-100">
+                <tbody className="divide-y divide-stone-200/80">
                   {pagedSheetItems.map((item) => {
                     const u = unitLabel(item.unit);
-                    const raw = counts[item.id] ?? "";
-                    const hasInput = raw.trim() !== "";
-                    const parsedNum = Number(raw);
-                    const isInvalid =
-                      hasInput && (!Number.isFinite(parsedNum) || parsedNum < 0);
-                    const actual = hasInput && !isInvalid ? parsedNum : null;
+                    const draft = drafts[item.id];
+                    const ev = evaluateDraft(item, draft);
+                    const actual = ev.actual;
                     const diffQty =
                       actual !== null ? actual - item.current_stock : null;
                     const diffVal =
                       diffQty !== null ? diffQty * item.purchase_price : null;
+                    const hasPackages = item.packages.length > 0;
+                    const isOpen = Boolean(openItemIds[item.id]);
+                    const expectedDecomp = hasPackages
+                      ? decomposeQtyToDraft(item, item.current_stock)
+                      : null;
+
+                    const expectedParts =
+                      expectedDecomp && item.current_stock > 0
+                        ? [
+                            ...item.packages
+                              .filter((p) => Number(expectedDecomp.packs[p.id] || 0) > 0)
+                              .map((p) => `${expectedDecomp.packs[p.id]} × ${p.name}`),
+                            ...(expectedDecomp.loose
+                              ? [`${formatNumber(Number(expectedDecomp.loose), lang)} ${u}`]
+                              : []),
+                          ]
+                        : [];
+
+                    const countedParts = ev.hasAnyInput
+                      ? [
+                          ...item.packages
+                            .filter((p) => Number(draft?.packs[p.id] || 0) > 0)
+                            .map((p) => `${formatNumber(Number(draft?.packs[p.id]), lang)} × ${p.name}`),
+                          ...(ev.looseVal != null && ev.looseVal > 0
+                            ? [`${formatNumber(ev.looseVal, lang)} ${u}`]
+                            : []),
+                        ]
+                      : [];
 
                     return (
-                      <tr key={item.id} className="hover:bg-espresso-50/30">
-                        <td className="px-4 py-2">
-                          <div className="font-medium text-stone-900">
-                            {item.name}
-                          </div>
-                          <div className="text-[11px] text-stone-400">
-                            {t(`type.${item.item_type}`)} ·{" "}
-                            {formatMoney(item.purchase_price, settings, lang, {
-                              unitCost: true,
-                            })}{" "}
-                            / {u}
-                          </div>
-                        </td>
-                        <td className="px-4 py-2 text-right whitespace-nowrap text-stone-600">
-                          {formatNumber(item.current_stock, lang)} {u}
-                        </td>
-                        <td className="px-4 py-2">
-                          <input
-                            type="number"
-                            step="any"
-                            min="0"
-                            placeholder={String(item.current_stock)}
-                            value={raw}
-                            onChange={(e) =>
-                              setCounts((prev) => ({
-                                ...prev,
-                                [item.id]: e.target.value,
-                              }))
-                            }
-                            className={`h-8 w-full rounded-md border bg-white px-2.5 text-right text-sm focus:outline-none ${
-                              isInvalid
-                                ? "border-red-500 ring-2 ring-red-500/15 focus:border-red-600"
-                                : "border-stone-300 focus:border-espresso-700"
+                      <Fragment key={item.id}>
+                        {/* Collapsed summary row — click anywhere to expand/collapse */}
+                        <tr
+                          onClick={() => toggleItemOpen(item.id)}
+                          className={`cursor-pointer transition ${
+                            isOpen
+                              ? "bg-espresso-50/70"
+                              : ev.isInvalid
+                                ? "bg-red-50/40 hover:bg-red-50/70"
+                                : ev.hasAnyInput
+                                  ? "bg-emerald-50/25 hover:bg-espresso-50/50"
+                                  : "hover:bg-stone-50"
+                          }`}
+                        >
+                          <td className="px-4 py-3">
+                            <div className="flex items-start gap-2.5">
+                              <span
+                                className={`mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded border transition ${
+                                  isOpen
+                                    ? "border-espresso-700 bg-espresso-700 text-white"
+                                    : "border-stone-300 bg-white text-stone-500"
+                                }`}
+                              >
+                                {isOpen ? (
+                                  <ChevronDown className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5" />
+                                )}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-semibold text-stone-900">
+                                    {item.name}
+                                  </span>
+                                  {hasPackages && (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-espresso-50 px-2 py-0.5 text-[11px] font-medium text-espresso-800">
+                                      <Boxes className="h-3 w-3" />
+                                      {item.packages.length}
+                                    </span>
+                                  )}
+                                  {ev.hasAnyInput && !ev.isInvalid && (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
+                                      <Check className="h-3 w-3" />
+                                      {t("st.countedBadge")}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 text-[11px] text-stone-500">
+                                  {t(`type.${item.item_type}`)} ·{" "}
+                                  {formatMoney(item.purchase_price, settings, lang, {
+                                    unitCost: true,
+                                  })}{" "}
+                                  / {u}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <div className="font-semibold text-stone-800">
+                              {formatNumber(item.current_stock, lang)} {u}
+                            </div>
+                            {expectedParts.length > 0 && (
+                              <div className="mt-0.5 text-[11px] text-stone-500">
+                                {expectedParts.join(" + ")}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            {ev.isInvalid ? (
+                              <span className="rounded bg-red-50 px-2 py-0.5 text-xs font-semibold text-red-700">
+                                {t("val.nonNegativeCount")}
+                              </span>
+                            ) : actual !== null ? (
+                              <div>
+                                <div className="font-bold text-espresso-900">
+                                  {formatNumber(actual, lang)} {u}
+                                </div>
+                                {countedParts.length > 0 && (
+                                  <div className="mt-0.5 text-[11px] text-espresso-700">
+                                    {countedParts.join(" + ")}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-xs text-stone-400">
+                                {t("st.uncounted")}
+                              </span>
+                            )}
+                          </td>
+
+                          <td
+                            className={`px-4 py-3 text-right whitespace-nowrap font-semibold ${
+                              diffQty == null || Math.abs(diffQty) < 1e-6
+                                ? "text-stone-400"
+                                : diffQty < 0
+                                  ? "text-red-700"
+                                  : "text-emerald-700"
                             }`}
-                          />
-                        </td>
-                        <td
-                          className={`px-4 py-2 text-right whitespace-nowrap font-medium ${
-                            diffQty == null || Math.abs(diffQty) < 1e-6
-                              ? "text-stone-400"
-                              : diffQty < 0
-                                ? "text-red-700"
-                                : "text-emerald-700"
-                          }`}
-                        >
-                          {diffQty == null
-                            ? "—"
-                            : `${diffQty > 0 ? "+" : ""}${formatNumber(diffQty, lang)} ${u}`}
-                        </td>
-                        <td
-                          className={`px-4 py-2 text-right whitespace-nowrap font-semibold ${
-                            diffVal == null || Math.abs(diffVal) < 1e-4
-                              ? "text-stone-400"
-                              : diffVal < 0
-                                ? "text-red-700"
-                                : "text-emerald-700"
-                          }`}
-                        >
-                          {diffVal == null
-                            ? "—"
-                            : `${diffVal > 0 ? "+" : ""}${formatMoney(diffVal, settings, lang)}`}
-                        </td>
-                      </tr>
+                          >
+                            {diffQty == null
+                              ? "—"
+                              : `${diffQty > 0 ? "+" : ""}${formatNumber(diffQty, lang)} ${u}`}
+                          </td>
+
+                          <td
+                            className={`px-4 py-3 text-right whitespace-nowrap font-bold ${
+                              diffVal == null || Math.abs(diffVal) < 1e-4
+                                ? "text-stone-400"
+                                : diffVal < 0
+                                  ? "text-red-700"
+                                  : "text-emerald-700"
+                            }`}
+                          >
+                            {diffVal == null
+                              ? "—"
+                              : `${diffVal > 0 ? "+" : ""}${formatMoney(diffVal, settings, lang)}`}
+                          </td>
+                        </tr>
+
+                        {/* Expanded adjustment drawer */}
+                        {isOpen && (() => {
+                          const pkgQuery = (pkgFilters[item.id] ?? "").trim().toLowerCase();
+                          const locale = lang === "uk" ? "uk" : "en";
+                          const visiblePackages = [...item.packages]
+                            .sort((a, b) =>
+                              a.name.localeCompare(b.name, locale, { sensitivity: "base" }),
+                            )
+                            .filter(
+                              (pkg) =>
+                                !pkgQuery || pkg.name.toLowerCase().includes(pkgQuery),
+                            );
+
+                          return (
+                          <tr className="bg-stone-50/90">
+                            <td
+                              colSpan={5}
+                              className="border-l-4 border-espresso-700 px-5 py-4"
+                            >
+                              <div className="space-y-3.5">
+                                {hasPackages && (
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="relative max-w-xs flex-1 min-w-[200px]">
+                                      <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-stone-400" />
+                                      <input
+                                        type="search"
+                                        value={pkgFilters[item.id] ?? ""}
+                                        onChange={(e) =>
+                                          setPkgFilters((prev) => ({
+                                            ...prev,
+                                            [item.id]: e.target.value,
+                                          }))
+                                        }
+                                        placeholder={t("st.searchPackages")}
+                                        className="h-8 w-full rounded-lg border border-stone-300 bg-white pr-2.5 pl-8 text-xs focus:border-espresso-700 focus:outline-none"
+                                      />
+                                    </div>
+                                    {pkgQuery && visiblePackages.length === 0 && (
+                                      <span className="text-xs text-stone-500">
+                                        {t("st.noMatchingPackages")}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+
+                                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                                  {visiblePackages.map((pkg) => {
+                                    const rawPkg = draft?.packs[pkg.id] ?? "";
+                                    const pkgNum = Number(rawPkg);
+                                    const pkgInvalid =
+                                      rawPkg.trim() !== "" &&
+                                      (!Number.isFinite(pkgNum) || pkgNum < 0);
+                                    const pkgSubtotal =
+                                      rawPkg.trim() !== "" && !pkgInvalid
+                                        ? pkgNum * pkg.quantity_in_base
+                                        : null;
+                                    const cannotHoldFullPack =
+                                      item.current_stock + 1e-9 < pkg.quantity_in_base;
+                                    const showInput =
+                                      !cannotHoldFullPack ||
+                                      Boolean(unlockedZeroPkgIds[pkg.id]) ||
+                                      rawPkg.trim() !== "";
+
+                                    return (
+                                      <div
+                                        key={pkg.id}
+                                        className={`rounded-xl border p-3 shadow-2xs ${
+                                          cannotHoldFullPack && !showInput
+                                            ? "border-dashed border-stone-300 bg-stone-50/80"
+                                            : "border-stone-200 bg-white"
+                                        }`}
+                                      >
+                                        <div className="flex items-start justify-between gap-2">
+                                          <div className="min-w-0">
+                                            <div className="truncate text-xs font-semibold text-stone-900">
+                                              {pkg.name}
+                                            </div>
+                                            <div className="text-[11px] text-stone-500">
+                                              {formatNumber(pkg.quantity_in_base, lang)} {u} ·{" "}
+                                              {formatMoney(
+                                                item.purchase_price * pkg.quantity_in_base,
+                                                settings,
+                                                lang,
+                                              )}
+                                            </div>
+                                          </div>
+                                          {pkgSubtotal !== null && pkgSubtotal > 0 && (
+                                            <span className="shrink-0 rounded-md bg-espresso-50 px-1.5 py-0.5 text-[11px] font-semibold text-espresso-800">
+                                              = {formatNumber(pkgSubtotal, lang)} {u}
+                                            </span>
+                                          )}
+                                        </div>
+
+                                        {!showInput ? (
+                                          <div className="mt-3 flex items-center justify-between gap-2">
+                                            <span className="text-[11px] text-stone-500">
+                                              {t("pkg.zeroInStorage")}
+                                            </span>
+                                            <div className="flex items-center gap-1.5">
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  setUnlockedZeroPkgIds((prev) => ({
+                                                    ...prev,
+                                                    [pkg.id]: true,
+                                                  }))
+                                                }
+                                                className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
+                                              >
+                                                {t("pkg.addSurplusCount")}
+                                              </button>
+                                              <button
+                                                type="button"
+                                                disabled={deletePackage.isPending}
+                                                onClick={() =>
+                                                  handleDeleteZeroPackage(
+                                                    item.id,
+                                                    pkg.id,
+                                                    pkg.name,
+                                                  )
+                                                }
+                                                className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-40"
+                                              >
+                                                <Trash2 className="h-3.5 w-3.5" />
+                                                {t("wh.deleteBtn")}
+                                              </button>
+                                            </div>
+                                          </div>
+                                        ) : (
+                                          <div className="mt-2.5 flex items-center gap-1.5">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                stepPackCount(
+                                                  item,
+                                                  pkg.id,
+                                                  pkg.quantity_in_base,
+                                                  -1,
+                                                )
+                                              }
+                                              aria-label={`Decrease ${pkg.name}`}
+                                              className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-stone-300 bg-stone-50 text-stone-700 hover:bg-stone-200"
+                                            >
+                                              <Minus className="h-4 w-4" />
+                                            </button>
+                                            <input
+                                              type="number"
+                                              step="any"
+                                              min="0"
+                                              placeholder="0"
+                                              value={rawPkg}
+                                              onChange={(e) =>
+                                                setPackCount(item.id, pkg.id, e.target.value)
+                                              }
+                                              className={`h-9 min-w-0 flex-1 rounded-lg border bg-white px-2.5 text-center text-sm font-semibold focus:outline-none ${
+                                                pkgInvalid
+                                                  ? "border-red-500 ring-2 ring-red-500/15"
+                                                  : "border-stone-300 focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15"
+                                              }`}
+                                            />
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                stepPackCount(
+                                                  item,
+                                                  pkg.id,
+                                                  pkg.quantity_in_base,
+                                                  1,
+                                                )
+                                              }
+                                              aria-label={`Increase ${pkg.name}`}
+                                              className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-stone-300 bg-stone-50 text-stone-700 hover:bg-stone-200"
+                                            >
+                                              <Plus className="h-4 w-4" />
+                                            </button>
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+
+                                  {/* Base unit / loose remainder card */}
+                                  <div className="rounded-xl border border-stone-200 bg-white p-3 shadow-2xs">
+                                    <div className="flex items-start justify-between gap-2">
+                                      <div>
+                                        <div className="text-xs font-semibold text-stone-900">
+                                          {hasPackages
+                                            ? `${t("pkg.loose")} (${u})`
+                                            : `${t("st.baseUnitLabel")} (${u})`}
+                                        </div>
+                                        <div className="text-[11px] text-stone-500">
+                                          {formatMoney(item.purchase_price, settings, lang, {
+                                            unitCost: true,
+                                          })}{" "}
+                                          / {u}
+                                        </div>
+                                      </div>
+                                    </div>
+                                    <div className="mt-2.5 flex items-center gap-2">
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        min="0"
+                                        placeholder={
+                                          hasPackages ? "0" : String(item.current_stock)
+                                        }
+                                        value={draft?.loose ?? ""}
+                                        onChange={(e) =>
+                                          setLooseCount(item.id, e.target.value)
+                                        }
+                                        className={`h-9 min-w-0 flex-1 rounded-lg border bg-white px-3 text-right text-sm font-semibold focus:outline-none ${
+                                          ev.isInvalid
+                                            ? "border-red-500 ring-2 ring-red-500/15"
+                                            : "border-stone-300 focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15"
+                                        }`}
+                                      />
+                                      <span className="text-xs font-semibold text-stone-500">
+                                        {u}
+                                      </span>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {/* Drawer footer: live total + quick actions */}
+                                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-stone-200/80 pt-3">
+                                  <div className="flex flex-wrap items-center gap-4 text-xs">
+                                    <div>
+                                      <span className="text-stone-500">
+                                        {t("st.colExpected")}:{" "}
+                                      </span>
+                                      <strong className="text-stone-800">
+                                        {formatNumber(item.current_stock, lang)} {u}
+                                      </strong>
+                                    </div>
+                                    <div>
+                                      <span className="text-stone-500">
+                                        {t("pkg.totalCounted")}:{" "}
+                                      </span>
+                                      <strong className="text-espresso-900">
+                                        {actual !== null
+                                          ? `${formatNumber(actual, lang)} ${u}`
+                                          : "—"}
+                                      </strong>
+                                    </div>
+                                    {diffQty !== null && diffVal !== null && (
+                                      <div
+                                        className={`font-semibold ${
+                                          Math.abs(diffQty) < 1e-6
+                                            ? "text-stone-500"
+                                            : diffQty < 0
+                                              ? "text-red-700"
+                                              : "text-emerald-700"
+                                        }`}
+                                      >
+                                        {diffQty > 0 ? "+" : ""}
+                                        {formatNumber(diffQty, lang)} {u} (
+                                        {diffVal > 0 ? "+" : ""}
+                                        {formatMoney(diffVal, settings, lang)})
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setDrafts((prev) => ({
+                                          ...prev,
+                                          [item.id]: decomposeQtyToDraft(
+                                            item,
+                                            item.current_stock,
+                                          ),
+                                        }))
+                                      }
+                                      className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+                                    >
+                                      = {t("st.matchExpected")}
+                                    </button>
+                                    {ev.hasAnyInput && (
+                                      <button
+                                        type="button"
+                                        onClick={() => clearItemDraft(item.id)}
+                                        className="inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-600 hover:bg-red-50 hover:text-red-700"
+                                      >
+                                        <X className="h-3.5 w-3.5" />
+                                        {t("st.clearCounts")}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleItemOpen(item.id)}
+                                      className="rounded-lg bg-espresso-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-espresso-800"
+                                    >
+                                      {t("st.doneBtn")}
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                          );
+                        })()}
+                      </Fragment>
                     );
                   })}
                 </tbody>
@@ -660,8 +1252,26 @@ export function StocktakePage() {
                                     {unitLabel(line.item_unit)}
                                   </td>
                                   <td className="py-1.5 pr-3 text-right font-medium text-stone-900">
-                                    {formatNumber(line.actual_qty, lang)}{" "}
-                                    {unitLabel(line.item_unit)}
+                                    <div>
+                                      {formatNumber(line.actual_qty, lang)}{" "}
+                                      {unitLabel(line.item_unit)}
+                                    </div>
+                                    {(line.package_counts.length > 0 ||
+                                      (line.loose_qty != null && line.loose_qty > 0)) && (
+                                      <div className="text-[11px] font-normal text-espresso-700">
+                                        {[
+                                          ...line.package_counts.map(
+                                            (pc) =>
+                                              `${formatNumber(pc.quantity, lang)} × ${pc.package_name}`,
+                                          ),
+                                          ...(line.loose_qty != null && line.loose_qty > 0
+                                            ? [
+                                                `${formatNumber(line.loose_qty, lang)} ${unitLabel(line.item_unit)}`,
+                                              ]
+                                            : []),
+                                        ].join(" + ")}
+                                      </div>
+                                    )}
                                   </td>
                                   <td
                                     className={`py-1.5 pr-3 text-right font-medium ${

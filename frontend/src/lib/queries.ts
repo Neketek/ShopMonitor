@@ -11,6 +11,8 @@ import type {
   CategoryUpdateInput,
   DailyRevenueUpsertInput,
   ItemCreateInput,
+  ItemPackageCreateInput,
+  ItemPackageUpdateInput,
   ItemUpdateInput,
   OperatingExpenseCreateInput,
   OperatingExpenseUpdateInput,
@@ -27,6 +29,7 @@ export const queryKeys = {
   settings: ["settings"] as const,
   dashboard: ["dashboard"] as const,
   categories: ["categories"] as const,
+  packages: ["packages"] as const,
   items: ["items"] as const,
   recipes: ["recipes"] as const,
   movements: ["movements"] as const,
@@ -43,6 +46,28 @@ export function useAppSettings() {
   return useQuery({
     queryKey: queryKeys.settings,
     queryFn: api.getSettings,
+  });
+}
+
+export function useUploadLogo() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (file: File) => api.uploadLogo(file),
+    onSuccess: (updated) => {
+      qc.setQueryData(queryKeys.settings, updated);
+      qc.invalidateQueries({ queryKey: queryKeys.settings });
+    },
+  });
+}
+
+export function useDeleteLogo() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.deleteLogo(),
+    onSuccess: (updated) => {
+      qc.setQueryData(queryKeys.settings, updated);
+      qc.invalidateQueries({ queryKey: queryKeys.settings });
+    },
   });
 }
 
@@ -105,6 +130,62 @@ export function useDeleteCategory() {
       qc.invalidateQueries({ queryKey: queryKeys.categories });
       qc.invalidateQueries({ queryKey: queryKeys.items });
       qc.invalidateQueries({ queryKey: queryKeys.recipes });
+    },
+  });
+}
+
+export function usePackages(params: { item_id?: number; search?: string } = {}) {
+  return useQuery({
+    queryKey: [...queryKeys.packages, params],
+    queryFn: () => api.listPackages(params),
+  });
+}
+
+export function usePackagesPaged(params: {
+  page: number;
+  page_size: number;
+  sort_by: string;
+  sort_dir: SortDir;
+  item_id?: number;
+  search?: string;
+}) {
+  return useQuery({
+    queryKey: [...queryKeys.packages, "paged", params],
+    queryFn: () => api.listPackagesPaged(params),
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useCreatePackage() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: ItemPackageCreateInput) => api.createPackage(body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: queryKeys.packages });
+      qc.invalidateQueries({ queryKey: queryKeys.items });
+    },
+  });
+}
+
+export function useUpdatePackage() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: number; body: ItemPackageUpdateInput }) =>
+      api.updatePackage(id, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: queryKeys.packages });
+      qc.invalidateQueries({ queryKey: queryKeys.items });
+    },
+  });
+}
+
+export function useDeletePackage() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: number) => api.deletePackage(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: queryKeys.packages });
+      qc.invalidateQueries({ queryKey: queryKeys.items });
     },
   });
 }

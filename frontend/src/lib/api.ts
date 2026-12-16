@@ -13,6 +13,9 @@ import type {
   FinanceSummary,
   Item,
   ItemCreateInput,
+  ItemPackage,
+  ItemPackageCreateInput,
+  ItemPackageUpdateInput,
   ItemUpdateInput,
   OperatingExpense,
   OperatingExpenseCreateInput,
@@ -89,6 +92,47 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
+  uploadLogo: async (file: File): Promise<AppSettings> => {
+    const fd = new FormData();
+    fd.append("file", file);
+    const lang = useUiStore.getState().lang;
+    let res: Response;
+    try {
+      res = await fetch("/api/settings/logo", {
+        method: "POST",
+        headers: { "Accept-Language": lang },
+        body: fd,
+      });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : "Failed to fetch";
+      throw new Error(localizeErrorMessage(raw, lang), { cause: err });
+    }
+    const text = await res.text();
+    let data: unknown = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = text;
+      }
+    }
+    if (!res.ok) {
+      const detail =
+        data && typeof data === "object" && "detail" in data
+          ? (data as { detail: unknown }).detail
+          : null;
+      const rawMessage =
+        typeof detail === "string"
+          ? detail
+          : detail
+            ? JSON.stringify(detail)
+            : `Request failed (${res.status})`;
+      throw new Error(localizeErrorMessage(rawMessage, lang));
+    }
+    return data as AppSettings;
+  },
+  deleteLogo: () =>
+    request<AppSettings>("/api/settings/logo", { method: "DELETE" }),
   getDashboard: () => request<DashboardSummary>("/api/dashboard"),
 
   listCategories: () => request<Category[]>("/api/categories"),
@@ -120,6 +164,44 @@ export const api = {
     }),
   deleteCategory: (id: number) =>
     request<void>(`/api/categories/${id}`, { method: "DELETE" }),
+
+  listPackages: (params: { item_id?: number; search?: string } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.item_id != null) qs.set("item_id", String(params.item_id));
+    if (params.search?.trim()) qs.set("search", params.search.trim());
+    const suffix = qs.toString() ? `?${qs}` : "";
+    return request<ItemPackage[]>(`/api/packages${suffix}`);
+  },
+  listPackagesPaged: (params: {
+    page: number;
+    page_size: number;
+    sort_by: string;
+    sort_dir: SortDir;
+    item_id?: number;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams({
+      page: String(params.page),
+      page_size: String(params.page_size),
+      sort_by: params.sort_by,
+      sort_dir: params.sort_dir,
+    });
+    if (params.item_id != null) qs.set("item_id", String(params.item_id));
+    if (params.search?.trim()) qs.set("search", params.search.trim());
+    return request<PaginatedResponse<ItemPackage>>(`/api/packages/paged?${qs}`);
+  },
+  createPackage: (body: ItemPackageCreateInput) =>
+    request<ItemPackage>("/api/packages", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updatePackage: (id: number, body: ItemPackageUpdateInput) =>
+    request<ItemPackage>(`/api/packages/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  deletePackage: (id: number) =>
+    request<void>(`/api/packages/${id}`, { method: "DELETE" }),
 
   listItems: (params: { include_inactive?: boolean } = {}) => {
     const qs = new URLSearchParams();

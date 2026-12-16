@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Plus, Trash2, RotateCcw } from "lucide-react";
 import {
   useAppSettings,
+  useCreatePackage,
   useCreateReceipts,
   useItems,
   useMovementsPaged,
@@ -22,6 +23,7 @@ import type { SortDir, StockReceiptLineInput } from "../types/api";
 interface ReceiptDraftLine {
   key: number;
   item_id: string;
+  package_id: string;
   quantity: string;
   mode: "total" | "unit";
   amount: string;
@@ -61,10 +63,16 @@ export function ReceivingPage() {
   };
 
   const createReceipts = useCreateReceipts();
+  const createPackage = useCreatePackage();
   const reverseMovement = useReverseMovement();
   const pushToast = useUiStore((s) => s.pushToast);
   const pendingReceiveItemId = useUiStore((s) => s.pendingReceiveItemId);
   const setPendingReceiveItemId = useUiStore((s) => s.setPendingReceiveItemId);
+
+  // Quick-add package inline state per line key
+  const [quickPkgLineKey, setQuickPkgLineKey] = useState<number | null>(null);
+  const [quickPkgName, setQuickPkgName] = useState("");
+  const [quickPkgSize, setQuickPkgSize] = useState("");
 
   const stockItems = useMemo(
     () => items.filter((i) => i.is_active && i.track_stock),
@@ -81,6 +89,7 @@ export function ReceivingPage() {
     {
       key: lineSeq++,
       item_id: pendingReceiveItemId != null ? String(pendingReceiveItemId) : "",
+      package_id: "",
       quantity: "",
       mode: "total",
       amount: "",
@@ -109,11 +118,16 @@ export function ReceivingPage() {
     for (const line of lines) {
       const qty = Number(line.quantity);
       const amt = line.amount === "" ? null : Number(line.amount);
+      const item = itemById.get(Number(line.item_id));
+      const pkg =
+        item && line.package_id
+          ? item.packages.find((p) => String(p.id) === line.package_id)
+          : undefined;
+      const baseQty = pkg ? qty * pkg.quantity_in_base : qty;
       if (qty > 0 && amt !== null && amt >= 0) {
         sum += line.mode === "total" ? amt : amt * qty;
-      } else if (qty > 0) {
-        const item = itemById.get(Number(line.item_id));
-        if (item) sum += qty * item.purchase_price;
+      } else if (baseQty > 0 && item) {
+        sum += baseQty * item.purchase_price;
       }
     }
     return sum;
@@ -125,6 +139,7 @@ export function ReceivingPage() {
       {
         key: lineSeq++,
         item_id: defaultItemId,
+        package_id: "",
         quantity: "",
         mode: "total",
         amount: "",
@@ -139,12 +154,42 @@ export function ReceivingPage() {
     value: ReceiptDraftLine[K],
   ) => {
     setRawLines((prev) =>
-      prev.map((l) =>
-        l.key === key
-          ? { ...l, item_id: l.item_id || defaultItemId, [field]: value }
-          : l,
-      ),
+      prev.map((l) => {
+        if (l.key !== key) return l;
+        const base = { ...l, item_id: l.item_id || defaultItemId, [field]: value };
+        if (field === "item_id") {
+          base.package_id = "";
+        }
+        return base;
+      }),
     );
+  };
+
+  const handleQuickCreatePackage = async (lineKey: number, itemIdNum: number) => {
+    const cleaned = quickPkgName.trim();
+    const sizeNum = Number(quickPkgSize);
+    if (!cleaned) {
+      pushToast(t("val.nonEmptyName"), "error");
+      return;
+    }
+    if (!Number.isFinite(sizeNum) || sizeNum <= 0) {
+      pushToast(t("val.positiveQty"), "error");
+      return;
+    }
+    try {
+      const created = await createPackage.mutateAsync({
+        item_id: itemIdNum,
+        name: cleaned,
+        quantity_in_base: sizeNum,
+      });
+      updateLine(lineKey, "package_id", String(created.id));
+      setQuickPkgLineKey(null);
+      setQuickPkgName("");
+      setQuickPkgSize("");
+      pushToast(t("toast.saved"), "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
   };
 
   const removeLine = (key: number) => {
@@ -164,6 +209,7 @@ export function ReceivingPage() {
       const entry: StockReceiptLineInput = {
         item_id: itemId,
         quantity: qty,
+        package_id: l.package_id ? Number(l.package_id) : undefined,
       };
       if (l.amount.trim() !== "") {
         const amt = Number(l.amount);
@@ -197,6 +243,7 @@ export function ReceivingPage() {
         {
           key: lineSeq++,
           item_id: defaultItemId,
+          package_id: "",
           quantity: "",
           mode: "total",
           amount: "",
@@ -266,7 +313,12 @@ export function ReceivingPage() {
                 {lines.map((line) => {
                   const item = itemById.get(Number(line.item_id));
                   const u = item ? unitLabel(item.unit) : "";
+                  const selectedPkg =
+                    item && line.package_id
+                      ? item.packages.find((p) => String(p.id) === line.package_id)
+                      : undefined;
                   const qty = Number(line.quantity);
+                  const baseQty = selectedPkg ? qty * selectedPkg.quantity_in_base : qty;
                   const amt = line.amount === "" ? null : Number(line.amount);
                   const hasCalc = qty > 0 && amt !== null && amt >= 0;
                   const calcTotal = hasCalc
@@ -274,18 +326,17 @@ export function ReceivingPage() {
                       ? amt
                       : amt * qty
                     : null;
-                  const calcUnit = hasCalc
-                    ? line.mode === "total"
-                      ? amt / qty
-                      : amt
-                    : null;
+                  const calcUnit =
+                    hasCalc && calcTotal !== null && baseQty > 0
+                      ? calcTotal / baseQty
+                      : null;
 
                   return (
                     <div
                       key={line.key}
                       className="rounded-lg border border-stone-200 bg-stone-50/70 p-3"
                     >
-                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-[2fr_105px_120px_115px_110px_36px] lg:items-end">
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-[1.6fr_1.3fr_95px_120px_110px_105px_36px] lg:items-end">
                         <div>
                           <label className="mb-1 block text-[11px] font-semibold text-stone-600">
                             {t("rcv.item")}
@@ -306,8 +357,50 @@ export function ReceivingPage() {
                         </div>
 
                         <div>
+                          <div className="mb-1 flex items-center justify-between">
+                            <label className="block text-[11px] font-semibold text-stone-600">
+                              {t("pkg.unitOrPack")}
+                            </label>
+                            {item && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (quickPkgLineKey === line.key) {
+                                    setQuickPkgLineKey(null);
+                                  } else {
+                                    setQuickPkgLineKey(line.key);
+                                    setQuickPkgName("");
+                                    setQuickPkgSize("");
+                                  }
+                                }}
+                                className="text-[11px] font-semibold text-espresso-700 hover:underline"
+                              >
+                                {t("pkg.quickAdd")}
+                              </button>
+                            )}
+                          </div>
+                          <select
+                            value={line.package_id}
+                            onChange={(e) =>
+                              updateLine(line.key, "package_id", e.target.value)
+                            }
+                            className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2 text-sm focus:border-espresso-700 focus:outline-none"
+                          >
+                            <option value="">
+                              {t("pkg.baseUnitOption")} ({u})
+                            </option>
+                            {item?.packages.map((pkg) => (
+                              <option key={pkg.id} value={pkg.id}>
+                                {pkg.name} ({formatNumber(pkg.quantity_in_base, lang)} {u})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
                           <label className="mb-1 block text-[11px] font-semibold text-stone-600">
-                            {t("rcv.qty")} {u ? `(${u})` : ""}
+                            {t("rcv.qty")}{" "}
+                            {selectedPkg ? `(${selectedPkg.name})` : u ? `(${u})` : ""}
                           </label>
                           <input
                             type="number"
@@ -338,7 +431,9 @@ export function ReceivingPage() {
                             className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2 text-sm focus:border-espresso-700 focus:outline-none"
                           >
                             <option value="total">{t("rcv.modeTotal")}</option>
-                            <option value="unit">{t("rcv.modeUnit")}</option>
+                            <option value="unit">
+                              {selectedPkg ? t("pkg.perPack") : t("rcv.modeUnit")}
+                            </option>
                           </select>
                         </div>
 
@@ -386,18 +481,95 @@ export function ReceivingPage() {
                         </button>
                       </div>
 
-                      <div className="mt-2 flex flex-wrap justify-between gap-2 text-xs text-stone-500">
-                        <span>
-                          {item
-                            ? `${t("rcv.prevPrice")}: ${formatMoney(item.purchase_price, settings, lang, { unitCost: true })} / ${u}`
-                            : ""}
-                        </span>
+                      {quickPkgLineKey === line.key && item && (
+                        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-espresso-200 bg-white p-2.5">
+                          <input
+                            value={quickPkgName}
+                            onChange={(e) => setQuickPkgName(e.target.value)}
+                            placeholder={t("pkg.namePlaceholder")}
+                            className="h-8 min-w-[160px] flex-1 rounded-md border border-stone-300 px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
+                          />
+                          <input
+                            type="number"
+                            step="any"
+                            min="0.0001"
+                            value={quickPkgSize}
+                            onChange={(e) => setQuickPkgSize(e.target.value)}
+                            placeholder={`${t("pkg.size")} (${u})`}
+                            className="h-8 w-36 rounded-md border border-stone-300 px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleQuickCreatePackage(line.key, item.id)}
+                            disabled={createPackage.isPending}
+                            className="h-8 rounded-md bg-espresso-700 px-3 text-xs font-semibold text-white hover:bg-espresso-800 disabled:opacity-50"
+                          >
+                            {t("common.add")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setQuickPkgLineKey(null)}
+                            className="h-8 rounded-md border border-stone-300 px-2.5 text-xs text-stone-600 hover:bg-stone-100"
+                          >
+                            {t("common.cancel")}
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="mt-2 flex flex-wrap items-start justify-between gap-2 text-xs text-stone-500">
+                        <div>
+                          {item && selectedPkg ? (
+                            <>
+                              <span className="font-medium text-stone-700">
+                                {t("rcv.prevPrice")}:{" "}
+                                {formatMoney(
+                                  item.purchase_price * selectedPkg.quantity_in_base,
+                                  settings,
+                                  lang,
+                                )}{" "}
+                                / {selectedPkg.name}
+                              </span>
+                              <span className="ml-1.5 text-[11px] text-stone-400">
+                                ({formatMoney(item.purchase_price, settings, lang, { unitCost: true })} / {u})
+                              </span>
+                            </>
+                          ) : item ? (
+                            <span>
+                              {t("rcv.prevPrice")}:{" "}
+                              {formatMoney(item.purchase_price, settings, lang, { unitCost: true })} / {u}
+                            </span>
+                          ) : null}
+                          {selectedPkg && qty > 0 && (
+                            <span className="ml-2 font-medium text-espresso-700">
+                              = {formatNumber(baseQty, lang)} {u}
+                            </span>
+                          )}
+                        </div>
                         {calcUnit !== null && calcTotal !== null && (
-                          <span className="font-semibold text-espresso-800">
-                            {t("rcv.calcUnit")}:{" "}
-                            {formatMoney(calcUnit, settings, lang, { unitCost: true })}{" "}
-                            / {u} · {formatMoney(calcTotal, settings, lang)}
-                          </span>
+                          <div className="text-right">
+                            {selectedPkg ? (
+                              <>
+                                <div className="font-semibold text-espresso-800">
+                                  {t("rcv.calcUnit")}:{" "}
+                                  {formatMoney(
+                                    calcUnit * selectedPkg.quantity_in_base,
+                                    settings,
+                                    lang,
+                                  )}{" "}
+                                  / {selectedPkg.name} · {formatMoney(calcTotal, settings, lang)}
+                                </div>
+                                <div className="text-[11px] text-stone-400">
+                                  {formatMoney(calcUnit, settings, lang, { unitCost: true })} / {u}
+                                </div>
+                              </>
+                            ) : (
+                              <span className="font-semibold text-espresso-800">
+                                {t("rcv.calcUnit")}:{" "}
+                                {formatMoney(calcUnit, settings, lang, { unitCost: true })}{" "}
+                                / {u} · {formatMoney(calcTotal, settings, lang)}
+                              </span>
+                            )}
+                          </div>
                         )}
                       </div>
                     </div>
@@ -539,12 +711,44 @@ export function ReceivingPage() {
                         {m.item_name}
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
-                        {m.quantity_delta >= 0 ? "+" : ""}
-                        {formatNumber(m.quantity_delta, lang)}{" "}
-                        {unitLabel(m.item_unit)}
+                        <div>
+                          {m.quantity_delta >= 0 ? "+" : ""}
+                          {formatNumber(m.quantity_delta, lang)}{" "}
+                          {unitLabel(m.item_unit)}
+                        </div>
+                        {m.package_name_snapshot && m.package_quantity != null && (
+                          <div className="text-[11px] text-espresso-700">
+                            {formatNumber(m.package_quantity, lang)} ×{" "}
+                            {m.package_name_snapshot}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
-                        {formatMoney(m.unit_cost, settings, lang, { unitCost: true })}
+                        {m.package_name_snapshot && m.package_size_snapshot != null ? (
+                          <>
+                            <div className="font-medium text-stone-900">
+                              {formatMoney(
+                                m.unit_cost * m.package_size_snapshot,
+                                settings,
+                                lang,
+                              )}{" "}
+                              <span className="text-xs font-normal text-stone-500">
+                                / {m.package_name_snapshot}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-stone-400">
+                              {formatMoney(m.unit_cost, settings, lang, { unitCost: true })} /{" "}
+                              {unitLabel(m.item_unit)}
+                            </div>
+                          </>
+                        ) : (
+                          <span>
+                            {formatMoney(m.unit_cost, settings, lang, { unitCost: true })}
+                            <span className="ml-1 text-xs text-stone-400">
+                              / {unitLabel(m.item_unit)}
+                            </span>
+                          </span>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap font-medium">
                         {formatMoney(m.total_cost, settings, lang)}
