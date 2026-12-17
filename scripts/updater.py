@@ -72,6 +72,21 @@ class UpdateResult:
     update_available: bool = False
 
 
+_ANSI_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def _format_cmd_for_log(cmd: list[str]) -> str:
+    parts: list[str] = []
+    for idx, part in enumerate(cmd):
+        display = Path(part).name if idx == 0 and ("/" in part or "\\" in part) else part
+        parts.append(f'"{display}"' if " " in display else display)
+    return " ".join(parts)
+
+
 def _subprocess_kwargs(env: dict[str, str] | None = None) -> dict:
     kwargs: dict = {
         "cwd": str(ROOT_DIR),
@@ -99,11 +114,51 @@ def _run(
     cmd: list[str],
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
+    *,
+    log: LogFn | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    kwargs = _subprocess_kwargs(env=env)
+    child_env = (env if env is not None else os.environ).copy()
+    if log is not None:
+        child_env.setdefault("PYTHONUNBUFFERED", "1")
+        child_env.setdefault("PYTHONUTF8", "1")
+        child_env.setdefault("PYTHONIOENCODING", "utf-8")
+        child_env.setdefault("NO_COLOR", "1")
+
+    kwargs = _subprocess_kwargs(env=child_env if (env is not None or log is not None) else None)
     if cwd is not None:
         kwargs["cwd"] = str(cwd)
-    return subprocess.run(cmd, **kwargs)
+
+    if log is None:
+        return subprocess.run(cmd, **kwargs)
+
+    # Stream merged stdout + stderr live to `log` so the launcher Log window displays real-time output
+    kwargs.pop("capture_output", None)
+    kwargs["stdout"] = subprocess.PIPE
+    kwargs["stderr"] = subprocess.STDOUT
+    kwargs["bufsize"] = 1
+
+    log(f"> {_format_cmd_for_log(cmd)}")
+    output_lines: list[str] = []
+    try:
+        proc = subprocess.Popen(cmd, **kwargs)
+    except OSError as exc:
+        err = f"Failed to run {cmd[0]}: {exc}"
+        log(f"ERROR: {err}")
+        return subprocess.CompletedProcess(cmd, 127, stdout="", stderr=err)
+
+    assert proc.stdout is not None
+    try:
+        for raw_line in proc.stdout:
+            cleaned = _strip_ansi(raw_line).strip()
+            if cleaned:
+                output_lines.append(cleaned)
+                log(cleaned)
+    finally:
+        proc.stdout.close()
+    returncode = proc.wait()
+    if returncode != 0:
+        log(f"Command exited with code {returncode}.")
+    return subprocess.CompletedProcess(cmd, returncode, stdout="\n".join(output_lines), stderr="")
 
 
 def get_venv_python(root_dir: Path = ROOT_DIR) -> Path:
@@ -269,6 +324,7 @@ def ensure_local_python(
         ],
         cwd=root_dir,
         env=uv_env,
+        log=log,
     )
     if res.returncode != 0:
         raise RuntimeError(f"uv could not install local Python {PYTHON_VERSION}: {_cmd_error_text(res)}")
@@ -383,7 +439,7 @@ def _ensure_origin_remote(repo_url: str, log: LogFn, root_dir: Path = ROOT_DIR) 
     res = _run(["git", "remote", "get-url", "origin"], cwd=root_dir)
     if res.returncode != 0:
         log(f"Configuring git remote 'origin' -> {repo_url}")
-        add = _run(["git", "remote", "add", "origin", repo_url], cwd=root_dir)
+        add = _run(["git", "remote", "add", "origin", repo_url], cwd=root_dir, log=log)
         if add.returncode != 0:
             raise RuntimeError(_cmd_error_text(add))
         return "origin"
@@ -410,6 +466,7 @@ def _run_migrations(log: LogFn, root_dir: Path = ROOT_DIR) -> None:
     mig = _run(
         [str(python_exe), "-c", "from app.db import init_db; init_db()"],
         cwd=root_dir,
+        log=log,
     )
     if mig.returncode != 0:
         raise RuntimeError(f"Database migration failed: {_cmd_error_text(mig)}")
@@ -431,7 +488,7 @@ def _sync_python_env(
         uv_env = get_uv_env(root_dir, only_managed=False)
 
     log("Syncing Python dependencies with uv...")
-    sync = _run([str(uv_exe), "sync"], cwd=root_dir, env=uv_env)
+    sync = _run([str(uv_exe), "sync"], cwd=root_dir, env=uv_env, log=log)
     if sync.returncode != 0:
         detail = _cmd_error_text(sync)
         if os.name == "nt" and _is_running_from_venv(root_dir):
@@ -461,12 +518,12 @@ def _build_frontend_bundle(
     need_install = install_deps or not (frontend_dir / "node_modules").exists()
     if need_install:
         log("Installing frontend packages...")
-        ni = _run([npm_cmd, "install"], cwd=frontend_dir)
+        ni = _run([npm_cmd, "install"], cwd=frontend_dir, log=log)
         if ni.returncode != 0:
             raise RuntimeError(f"npm install failed: {_cmd_error_text(ni)}")
 
     log("Building frontend bundle...")
-    nb = _run([npm_cmd, "run", "build"], cwd=frontend_dir)
+    nb = _run([npm_cmd, "run", "build"], cwd=frontend_dir, log=log)
     if nb.returncode != 0:
         raise RuntimeError(f"npm run build failed: {_cmd_error_text(nb)}")
 
@@ -554,7 +611,7 @@ def _apply_post_pull_steps(
         and (changed_files & {"scripts/create_shortcut.py", "scripts/launcher.py", "assets/shopmonitor.ico"})
     ):
         py_cmd = str(find_standalone_python(root_dir, gui=False) or sys.executable)
-        sc_res = _run([py_cmd, str(root_dir / "scripts" / "create_shortcut.py")], cwd=root_dir)
+        sc_res = _run([py_cmd, str(root_dir / "scripts" / "create_shortcut.py")], cwd=root_dir, log=log)
         if sc_res.returncode != 0:
             log(f"WARNING: Could not refresh ShopMonitor.lnk: {_cmd_error_text(sc_res)}")
 
@@ -588,7 +645,7 @@ def check_or_update(
     remote_target = _ensure_origin_remote(resolved_url, log)
 
     log(f"Fetching updates from {resolved_url} ({branch})...")
-    fetch = _run(["git", "fetch", "--tags", remote_target, branch])
+    fetch = _run(["git", "fetch", "--tags", remote_target, branch], log=log)
     if fetch.returncode != 0:
         raise RuntimeError(f"git fetch failed: {_cmd_error_text(fetch)}")
 
@@ -701,7 +758,7 @@ def check_or_update(
     backup_path = backup_database(log)
 
     log(f"Pulling latest changes (fast-forward from {remote_target}/{branch})...")
-    pull = _run(["git", "pull", "--ff-only", remote_target, branch])
+    pull = _run(["git", "pull", "--ff-only", remote_target, branch], log=log)
     if pull.returncode != 0:
         raise RuntimeError(f"git pull failed: {_cmd_error_text(pull)}")
 
@@ -718,18 +775,15 @@ def check_or_update(
                     json.dumps(sorted(changed_files)),
                 ],
                 cwd=ROOT_DIR,
+                log=log,
             )
-            if post_res.stdout:
-                for line in post_res.stdout.splitlines():
-                    if line.strip():
-                        log(line.strip())
             if post_res.returncode != 0:
                 raise RuntimeError(f"Post-pull updater step failed: {_cmd_error_text(post_res)}")
         else:
             _apply_post_pull_steps(changed_files, log=log, root_dir=ROOT_DIR)
     except Exception as exc:
         log(f"Post-pull step failed ({exc}); rolling back repository to {old_commit}...")
-        rb = _run(["git", "reset", "--hard", local_hash])
+        rb = _run(["git", "reset", "--hard", local_hash], log=log)
         if rb.returncode != 0:
             log(f"WARNING: git rollback failed: {_cmd_error_text(rb)}")
         raise

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import json
 import os
 import socket
@@ -21,18 +22,23 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 import urllib.request
 import webbrowser
+from collections import deque
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox, scrolledtext
+from types import TracebackType
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from scripts.updater import (
+    _format_cmd_for_log,
+    _strip_ansi,
     check_or_update,
     find_standalone_python,
     get_app_version,
@@ -86,6 +92,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "popupBusyCloseTitle": "Триває операція",
         "popupBusyCloseBody": "Зачекайте завершення встановлення або оновлення перед закриттям лаунчера.",
         "popupStartErrorTitle": "Не вдалося запустити сервер",
+        "popupServerExitedBody": "Сервер несподівано завершив роботу (код {code}).\nПеревірте журнал для деталей.",
+        "popupUnexpectedErrorTitle": "Помилка лаунчера",
         "popupPortBusyTitle": "Порт уже зайнятий",
         "popupPortBusyBody": (
             "Порт {port} уже використовується іншою програмою.\nЗакрийте її або змініть SHOPMONITOR_PORT у файлі .env."
@@ -133,6 +141,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "popupBusyCloseTitle": "Operation in Progress",
         "popupBusyCloseBody": "Please wait for the current install or update to finish before closing the launcher.",
         "popupStartErrorTitle": "Failed to Start Server",
+        "popupServerExitedBody": (
+            "The server exited unexpectedly (exit code {code}).\nCheck the log window for details."
+        ),
+        "popupUnexpectedErrorTitle": "Launcher Error",
         "popupPortBusyTitle": "Port Already in Use",
         "popupPortBusyBody": (
             "Port {port} is already in use by another program.\nClose that program or set SHOPMONITOR_PORT in .env."
@@ -178,6 +190,30 @@ def _get_host_and_port() -> tuple[str, int]:
     except ValueError:
         port = 8000
     return host, port
+
+
+def _is_port_in_use(host: str, port: int) -> bool:
+    """Return True if another process already holds host:port (fast bind probe on Windows & POSIX)."""
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    busy_errnos = {errno.EADDRINUSE, 10048, 10013}
+    targets: list[tuple[int, str]]
+    if ":" in probe_host:
+        targets = [(socket.AF_INET6, probe_host)]
+    else:
+        targets = [(socket.AF_INET, probe_host), (socket.AF_INET, "0.0.0.0")]
+        if probe_host.lower() == "localhost":
+            targets.append((socket.AF_INET6, "::1"))
+
+    for family, addr in targets:
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                sock.bind((addr, port))
+        except OSError as exc:
+            if exc.errno in busy_errnos:
+                return True
+    return False
 
 
 def _create_windows_kill_on_close_job() -> int | None:
@@ -236,6 +272,50 @@ def _assign_process_to_job(job_handle: int | None, proc: subprocess.Popen[str]) 
             ctypes.windll.kernel32.AssignProcessToJobObject(ctypes.c_void_p(job_handle), ctypes.c_void_p(int(handle)))
 
 
+class _TeeLogStream:
+    """Thread-safe stdout/stderr stream adapter that tees output into the launcher Log window."""
+
+    encoding = "utf-8"
+
+    def __init__(self, log_fn: Callable[[str], None], original: object | None = None) -> None:
+        self._log_fn = log_fn
+        self._original = original
+        self._buf = ""
+        self._lock = threading.Lock()
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        if self._original is not None:
+            with contextlib.suppress(Exception):
+                self._original.write(data)  # type: ignore[attr-defined]
+        lines: list[str] = []
+        with self._lock:
+            self._buf += data.replace("\r\n", "\n").replace("\r", "\n")
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                if line.strip():
+                    lines.append(line)
+        for line in lines:
+            self._log_fn(line)
+        return len(data)
+
+    def flush(self) -> None:
+        if self._original is not None:
+            with contextlib.suppress(Exception):
+                self._original.flush()  # type: ignore[attr-defined]
+        leftover = ""
+        with self._lock:
+            if self._buf.strip():
+                leftover = self._buf
+            self._buf = ""
+        if leftover:
+            self._log_fn(leftover)
+
+    def isatty(self) -> bool:
+        return False
+
+
 class ShopMonitorLauncher:
     def __init__(self) -> None:
         if os.name == "nt":
@@ -245,8 +325,12 @@ class ShopMonitorLauncher:
         self.lang = "uk"
         self.server_proc: subprocess.Popen[str] | None = None
         self.server_ready: bool = False
+        self._stopping_procs: set[subprocess.Popen[str]] = set()
         self._closing: bool = False
         self._job_handle: int | None = _create_windows_kill_on_close_job()
+        self._orig_stdout = sys.stdout
+        self._orig_stderr = sys.stderr
+        self._orig_thread_excepthook = threading.excepthook
         self.busy_mode: str | None = None  # "install" | "update" | None
         # Remote status: idle | checking | up_to_date | available | check_failed | updated | ssh_disabled | error
         self.remote_status: str = "idle"
@@ -259,7 +343,7 @@ class ShopMonitorLauncher:
 
         self.root = tk.Tk()
         self.root.title("ShopMonitor")
-        self.root.geometry("520x430")
+        self.root.geometry("540x450")
         self.root.minsize(480, 380)
         self.root.configure(bg="#f7f4ef")
 
@@ -272,6 +356,12 @@ class ShopMonitorLauncher:
             self.remote_status = "ssh_disabled"
 
         self._build_ui()
+        # Capture all GUI exceptions, thread crashes, and stray stdout/stderr into the Log window
+        self.root.report_callback_exception = self._handle_tk_exception
+        sys.stdout = _TeeLogStream(self._log, self._orig_stdout)  # type: ignore[assignment]
+        sys.stderr = _TeeLogStream(self._log, self._orig_stderr)  # type: ignore[assignment]
+        threading.excepthook = self._handle_thread_exception
+
         self._refresh_texts()
         self._log(f"ShopMonitor v{self._cached_version} ({self._cached_commit})")
         self._log(f"Repo: {self.repo_url}")
@@ -283,6 +373,26 @@ class ShopMonitorLauncher:
             self.root.after(150, self._check_updates_on_startup)
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _handle_tk_exception(
+        self,
+        exc_type: type[BaseException],
+        exc_value: BaseException,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb)).strip()
+        self._log(f"ERROR: Unhandled UI exception: {exc_value}")
+        if tb_text:
+            self._log(tb_text)
+        if not self._closing:
+            with contextlib.suppress(Exception):
+                messagebox.showerror(self.t("popupUnexpectedErrorTitle"), str(exc_value), parent=self.root)
+
+    def _handle_thread_exception(self, args: threading.ExceptHookArgs) -> None:
+        tb_text = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)).strip()
+        self._log(f"ERROR: Unhandled background error: {args.exc_value}")
+        if tb_text:
+            self._log(tb_text)
 
     def _ui_call(self, fn: Callable[[], None]) -> None:
         if self._closing:
@@ -636,18 +746,30 @@ class ShopMonitorLauncher:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _browser_url(self) -> str:
-        host, port = _get_host_and_port()
+    def _browser_url(self, host: str | None = None, port: int | None = None) -> str:
+        if host is None or port is None:
+            host, port = _get_host_and_port()
         if ":" in host and not host.startswith("["):
             return f"http://[{host}]:{port}"
         return f"http://{host}:{port}"
 
     def _log(self, text: str) -> None:
+        cleaned = _strip_ansi(str(text))
+        lines = [line for line in cleaned.splitlines() if line.strip()]
+        if not lines:
+            return
         stamp = datetime.now().strftime("%H:%M:%S")
+        formatted = "".join(f"[{stamp}] {line}\n" for line in lines)
 
         def append() -> None:
+            if not hasattr(self, "log_box"):
+                return
             self.log_box.config(state="normal")
-            self.log_box.insert("end", f"[{stamp}] {text}\n")
+            self.log_box.insert("end", formatted)
+            # Keep memory & Tk text rendering fast during long server sessions
+            total_lines = int(self.log_box.index("end-1c").split(".")[0])
+            if total_lines > 2000:
+                self.log_box.delete("1.0", f"{total_lines - 1800}.0")
             self.log_box.see("end")
             self.log_box.config(state="disabled")
 
@@ -669,45 +791,49 @@ class ShopMonitorLauncher:
             return
 
         python_exe = get_venv_python()
-        cmd = [str(python_exe), str(ROOT_DIR / "scripts" / "run_app.py"), "--no-browser"]
+        cmd = [str(python_exe), "-u", str(ROOT_DIR / "scripts" / "run_app.py"), "--no-browser"]
+        child_env = os.environ.copy()
+        child_env["PYTHONUNBUFFERED"] = "1"
+        child_env["PYTHONUTF8"] = "1"
+        child_env["PYTHONIOENCODING"] = "utf-8"
+        child_env.setdefault("NO_COLOR", "1")
         kwargs: dict = {
             "cwd": str(ROOT_DIR),
+            "env": child_env,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
             "text": True,
             "encoding": "utf-8",
             "errors": "replace",
+            "bufsize": 1,
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
         self.server_ready = False
-        url = self._browser_url()
-        # Avoid false "ready" race if another ShopMonitor instance already listens on this port
-        try:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(f"{url}/api/health", timeout=0.35) as resp:
-                if resp.status == 200:
-                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    if isinstance(payload, dict) and payload.get("status") == "ok":
-                        self._log(f"ShopMonitor is already running on {url} -> opening browser.")
-                        webbrowser.open(url)
-                        return
-        except Exception:
-            pass
+        host, port = _get_host_and_port()
+        url = self._browser_url(host, port)
+        # Check if something is already bound to host:port before spawning uvicorn
+        if _is_port_in_use(host, port):
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(f"{url}/api/health", timeout=0.5) as resp:
+                    if resp.status == 200:
+                        payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        if isinstance(payload, dict) and payload.get("status") == "ok":
+                            self._log(f"ShopMonitor is already running on {url} -> opening browser.")
+                            webbrowser.open(url)
+                            return
+            except Exception:
+                pass
 
-        # Detect unrelated process already bound to host:port before spawning uvicorn
-        probe_host = "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host
-        try:
-            with socket.create_connection((probe_host, self.port), timeout=0.25):
-                msg = self.t("popupPortBusyBody").format(port=self.port)
-                self._log(f"ERROR: Port {self.port} is already in use by another application.")
-                messagebox.showerror(self.t("popupPortBusyTitle"), msg, parent=self.root)
-                return
-        except OSError:
-            pass
+            msg = self.t("popupPortBusyBody").format(port=port)
+            self._log(f"ERROR: Port {port} is already in use by another application.")
+            messagebox.showerror(self.t("popupPortBusyTitle"), msg, parent=self.root)
+            return
 
         self._log(f"Starting ShopMonitor on {url} ...")
+        self._log(f"> {_format_cmd_for_log(cmd)}")
         try:
             proc = subprocess.Popen(cmd, **kwargs)
         except OSError as exc:
@@ -720,11 +846,10 @@ class ShopMonitorLauncher:
         self.server_proc = proc
         self._refresh_texts()
 
-        threading.Thread(target=self._wait_ready_and_open, args=(proc,), daemon=True).start()
+        threading.Thread(target=self._wait_ready_and_open, args=(proc, url), daemon=True).start()
         threading.Thread(target=self._stream_server_output, args=(proc,), daemon=True).start()
 
-    def _wait_ready_and_open(self, proc: subprocess.Popen[str]) -> None:
-        url = self._browser_url()
+    def _wait_ready_and_open(self, proc: subprocess.Popen[str], url: str) -> None:
         health_url = f"{url}/api/health"
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         deadline = time.monotonic() + 45.0
@@ -734,6 +859,10 @@ class ShopMonitorLauncher:
             try:
                 with opener.open(health_url, timeout=0.4) as resp:
                     if resp.status == 200:
+                        payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        if not (isinstance(payload, dict) and payload.get("status") == "ok"):
+                            time.sleep(0.2)
+                            continue
                         if self.server_proc is not proc or proc.poll() is not None:
                             return
 
@@ -753,39 +882,74 @@ class ShopMonitorLauncher:
             self._log(f"Server is still starting after 45s. Check logs or open {url} manually once ready.")
 
     def _stream_server_output(self, proc: subprocess.Popen[str]) -> None:
-        if not proc.stdout:
-            return
-        try:
-            for line in proc.stdout:
-                cleaned = line.strip()
-                if cleaned:
-                    self._log(cleaned)
-        except Exception as exc:
-            self._log(f"Log stream warning: {exc}")
-        finally:
-            self._ui_call(lambda: self._on_server_exited(proc))
+        recent_lines: deque[str] = deque(maxlen=25)
+        if proc.stdout:
+            try:
+                for line in proc.stdout:
+                    cleaned = _strip_ansi(line).strip()
+                    if cleaned:
+                        recent_lines.append(cleaned)
+                        self._log(cleaned)
+            except Exception as exc:
+                self._log(f"Log stream warning: {exc}")
+            finally:
+                with contextlib.suppress(Exception):
+                    proc.stdout.close()
+        returncode = proc.wait()
+        self._ui_call(lambda: self._on_server_exited(proc, returncode, list(recent_lines)))
 
-    def _on_server_exited(self, proc: subprocess.Popen[str]) -> None:
+    def _on_server_exited(self, proc: subprocess.Popen[str], returncode: int, recent_lines: list[str]) -> None:
+        was_stopping = proc in self._stopping_procs
+        self._stopping_procs.discard(proc)
+
         if self.server_proc is not proc:
+            if not was_stopping:
+                self._log(f"Server process exited (exit code {returncode}).")
             return
+
+        was_ready = self.server_ready
         self.server_proc = None
         self.server_ready = False
         self.status_lbl.config(text=self.t("statusStopped"), fg="#6e6357")
         self._refresh_texts()
 
+        if was_stopping:
+            self._log(f"Server stopped (exit code {returncode}).")
+            return
+
+        if returncode != 0:
+            self._log(f"ERROR: Server exited unexpectedly (exit code {returncode}).")
+        else:
+            self._log("Server exited (exit code 0).")
+
+        if not was_ready and not self._closing:
+            body = self.t("popupServerExitedBody").format(code=returncode)
+            if recent_lines:
+                tail = "\n".join(recent_lines[-12:])
+                body = f"{body}\n\n{tail}"
+            messagebox.showerror(self.t("popupStartErrorTitle"), body, parent=self.root)
+
     def _stop_server(self) -> None:
         proc = self.server_proc
         if proc and proc.poll() is None:
+            self._stopping_procs.add(proc)
             self._log("Stopping server...")
             if os.name == "nt":
                 # Terminate full process tree (handles uvicorn --reload grandchildren too)
                 with contextlib.suppress(Exception):
-                    subprocess.run(
+                    kill_res = subprocess.run(
                         ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                         capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                         timeout=5,
                     )
+                    if kill_res.returncode != 0 and proc.poll() is None:
+                        err_txt = (kill_res.stderr or kill_res.stdout or "").strip()
+                        if err_txt:
+                            self._log(f"taskkill: {err_txt}")
             if proc.poll() is None:
                 proc.terminate()
                 try:
@@ -826,6 +990,8 @@ class ShopMonitorLauncher:
             except Exception as exc:
                 error_msg = str(exc)
                 self._log(f"ERROR: {error_msg}")
+                if not isinstance(exc, RuntimeError):
+                    self._log(traceback.format_exc())
 
             new_ver = get_app_version()
             new_sha = get_git_short_commit()
@@ -904,6 +1070,9 @@ class ShopMonitorLauncher:
             return
         self._closing = True
         self._stop_server()
+        sys.stdout = self._orig_stdout
+        sys.stderr = self._orig_stderr
+        threading.excepthook = self._orig_thread_excepthook
         if os.name == "nt" and self._job_handle:
             with contextlib.suppress(Exception):
                 ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._job_handle))
@@ -928,16 +1097,29 @@ def _reexec_outside_venv_if_possible() -> None:
             return
         env = os.environ.copy()
         env["SHOPMONITOR_REEXEC"] = "1"
-        subprocess.Popen([str(standalone), *sys.argv], cwd=str(ROOT_DIR), env=env)
+        subprocess.Popen([str(standalone), str(Path(__file__).resolve()), *sys.argv[1:]], cwd=str(ROOT_DIR), env=env)
         sys.exit(0)
     except Exception:
         return
 
 
+def _show_fatal_startup_error(tb_text: str) -> None:
+    if sys.stderr is not None:
+        with contextlib.suppress(Exception):
+            sys.stderr.write(tb_text + "\n")
+    if os.name == "nt":
+        with contextlib.suppress(Exception):
+            ctypes.windll.user32.MessageBoxW(0, tb_text[:3000], "ShopMonitor Launcher Error", 0x10)
+
+
 def main() -> None:
-    _reexec_outside_venv_if_possible()
-    app = ShopMonitorLauncher()
-    app.run()
+    try:
+        _reexec_outside_venv_if_possible()
+        app = ShopMonitorLauncher()
+        app.run()
+    except Exception:
+        _show_fatal_startup_error(traceback.format_exc())
+        raise
 
 
 if __name__ == "__main__":

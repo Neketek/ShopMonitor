@@ -458,6 +458,8 @@ def test_updater_dotenv_and_rollback_on_failure(tmp_path: Path, monkeypatch: pyt
         cmd: list[str],
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
+        *,
+        log: object = None,
     ) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["git", "remote", "get-url"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/Neketek/ShopMonitor.git\n", stderr="")
@@ -1107,7 +1109,11 @@ def test_known_bugs_fixes_backend_and_scripts(
 
     # 6. updater.py blocks detached HEAD / wrong branch AND restores frontend/dist on failed build
     def fake_detached(
-        cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None
+        cmd: list[str],
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        *,
+        log: object = None,
     ) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["git", "remote", "get-url"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/Neketek/ShopMonitor.git\n", stderr="")

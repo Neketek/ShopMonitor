@@ -10,6 +10,7 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine
 from sqlalchemy.engine import URL
 
@@ -124,15 +125,127 @@ def db_session(db_path: Path | None = None, *, write: bool = False) -> Iterator[
         conn.close()
 
 
-def _is_legacy_untracked_db(db_path: Path) -> bool:
-    if not db_path.exists():
+def _has_user_tables(db_path: Path) -> bool:
+    if not db_path.exists() or db_path.stat().st_size == 0:
         return False
     conn = sqlite3.connect(str(db_path), timeout=5.0)
     try:
+        conn.execute("PRAGMA busy_timeout=5000;")
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'alembic_version' LIMIT 1"
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def _is_legacy_untracked_db(db_path: Path) -> bool:
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        return False
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000;")
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
     finally:
         conn.close()
     return "items" in tables and "alembic_version" not in tables
+
+
+def _get_current_revisions(db_path: Path) -> set[str]:
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        return set()
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000;")
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'alembic_version'"
+        ).fetchone()
+        if not has_table:
+            return set()
+        return {str(row[0]) for row in conn.execute("SELECT version_num FROM alembic_version").fetchall()}
+    finally:
+        conn.close()
+
+
+def _needs_prelive_schema_extensions(db_path: Path) -> bool:
+    """Return True if an existing DB is missing any 0001-era additive tables or columns."""
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        return False
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000;")
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+        if "items" not in tables:
+            return False
+        if any(t not in tables for t in ("categories", "item_packages")):
+            return True
+        item_cols = {row[1] for row in conn.execute("PRAGMA table_info(items)").fetchall()}
+        if "category_id" not in item_cols:
+            return True
+        if "recipes" in tables:
+            rec_cols = {row[1] for row in conn.execute("PRAGMA table_info(recipes)").fetchall()}
+            if "category_id" not in rec_cols:
+                return True
+        if "stock_movements" in tables:
+            sm_cols = {row[1] for row in conn.execute("PRAGMA table_info(stock_movements)").fetchall()}
+            if any(
+                c not in sm_cols
+                for c in ("package_id", "package_name_snapshot", "package_quantity", "package_size_snapshot")
+            ):
+                return True
+        if "stocktake_lines" in tables:
+            st_cols = {row[1] for row in conn.execute("PRAGMA table_info(stocktake_lines)").fetchall()}
+            if "count_breakdown" not in st_cols:
+                return True
+        return False
+    finally:
+        conn.close()
+
+
+def backup_database_file(db_path: Path | None = None, *, reason: str = "pre-migration") -> Path | None:
+    """Create a consistent atomic SQLite backup in `<db_dir>/backups/` and return its path."""
+    target = (db_path or get_db_path()).resolve()
+    if not target.exists() or target.stat().st_size == 0:
+        return None
+
+    backups_dir = target.parent / "backups"
+    backups_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
+    backup_file = backups_dir / f"{target.stem}-{reason}-{stamp}.db"
+    tmp_file = backups_dir / f".{target.stem}-{reason}-{stamp}.tmp"
+
+    src = sqlite3.connect(str(target), timeout=5.0)
+    dst = sqlite3.connect(str(tmp_file))
+    try:
+        src.execute("PRAGMA busy_timeout=5000;")
+        src.backup(dst)
+    except Exception:
+        dst.close()
+        src.close()
+        tmp_file.unlink(missing_ok=True)
+        raise
+    else:
+        dst.close()
+        src.close()
+        os.replace(tmp_file, backup_file)
+
+    return backup_file
+
+
+def _needs_migration(db_path: Path, cfg: Config) -> tuple[bool, str]:
+    """Return (needs_backup_and_migration, current_state_label) for an existing populated DB."""
+    if not _has_user_tables(db_path):
+        return False, "empty"
+    if _is_legacy_untracked_db(db_path):
+        return True, "legacy (no alembic_version)"
+    current_revs = _get_current_revisions(db_path)
+    target_heads = set(ScriptDirectory.from_config(cfg).get_heads())
+    if current_revs != target_heads:
+        return True, ", ".join(sorted(current_revs)) or "none"
+    if _needs_prelive_schema_extensions(db_path):
+        return True, ", ".join(sorted(current_revs)) or "prelive"
+    return False, ", ".join(sorted(current_revs))
 
 
 def _ensure_prelive_schema_extensions(db_path: Path) -> None:
@@ -237,26 +350,51 @@ def _migration_file_lock(db_path: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def run_migrations(db_path: Path | None = None) -> None:
+def run_migrations(db_path: Path | None = None) -> Path | None:
     target = (db_path or get_db_path()).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     cfg = make_alembic_config(target)
 
     with _migration_file_lock(target):
-        if _is_legacy_untracked_db(target):
-            # Adopt an existing pre-Alembic database without losing data,
-            # align it to 0001 baseline, then run all incremental migrations to head.
-            engine = create_engine(_sqlite_url(target))
-            try:
-                Base.metadata.create_all(engine)
-            finally:
-                engine.dispose()
-            _ensure_prelive_schema_extensions(target)
-            command.stamp(cfg, INITIAL_REVISION)
-            command.upgrade(cfg, "head")
-        else:
-            _ensure_prelive_schema_extensions(target)
-            command.upgrade(cfg, "head")
+        needs_mig, current_desc = _needs_migration(target, cfg)
+        target_desc = ", ".join(sorted(ScriptDirectory.from_config(cfg).get_heads()))
+        backup_path: Path | None = None
+
+        if needs_mig:
+            backup_path = backup_database_file(target, reason="pre-migration")
+            if backup_path is not None:
+                print(f"Created pre-migration database backup: {backup_path}", flush=True)
+            print(f"Applying database migrations ({current_desc} -> {target_desc})...", flush=True)
+
+        # Mark backup handled so alembic/env.py doesn't create a duplicate backup in the same run
+        cfg.attributes["backup_done"] = True
+
+        try:
+            if _is_legacy_untracked_db(target):
+                # Adopt an existing pre-Alembic database without losing data,
+                # align it to 0001 baseline, then run all incremental migrations to head.
+                engine = create_engine(_sqlite_url(target))
+                try:
+                    Base.metadata.create_all(engine)
+                finally:
+                    engine.dispose()
+                _ensure_prelive_schema_extensions(target)
+                command.stamp(cfg, INITIAL_REVISION)
+                command.upgrade(cfg, "head")
+            else:
+                _ensure_prelive_schema_extensions(target)
+                command.upgrade(cfg, "head")
+        except Exception:
+            if backup_path is not None:
+                print(
+                    f"ERROR: Database migration failed. Pre-migration backup saved at: {backup_path}",
+                    flush=True,
+                )
+            raise
+
+        if needs_mig:
+            print(f"Database migrations complete ({target_desc}).", flush=True)
+        return backup_path
 
 
 def init_db(db_path: Path | None = None) -> None:

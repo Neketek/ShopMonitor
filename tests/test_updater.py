@@ -87,6 +87,8 @@ def test_local_uv_config_venv_detection_and_install_flow(tmp_path: Path, monkeyp
         cmd: list[str],
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
+        *,
+        log: object = None,
     ) -> subprocess.CompletedProcess[str]:
         recorded_cmds.append((cmd, env))
         if len(cmd) >= 2 and cmd[1] == "sync":
@@ -193,6 +195,8 @@ def test_remote_commit_comparison_and_update_with_backup_and_migration(
         cmd: list[str],
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
+        *,
+        log: object = None,
     ) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["git", "remote", "get-url"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/Neketek/ShopMonitor.git\n", stderr="")
@@ -262,3 +266,115 @@ def test_ssh_remote_disables_automatic_update() -> None:
             repo_url="git@github.com:Neketek/ShopMonitor.git",
             log=lambda _: None,
         )
+
+
+def test_updater_run_streams_stdout_stderr_and_strips_ansi() -> None:
+    import sys
+
+    from scripts.updater import _run
+
+    logs: list[str] = []
+    code = (
+        "import sys; "
+        "print('\\x1b[32mhello stdout\\x1b[0m'); "
+        "print('\\x1b[31mboom stderr\\x1b[0m', file=sys.stderr); "
+        "sys.exit(3)"
+    )
+    res = _run([sys.executable, "-c", code], log=logs.append)
+    assert res.returncode == 3
+    assert any(line.startswith("> ") for line in logs)
+    assert "hello stdout" in logs
+    assert "boom stderr" in logs
+    assert all("\x1b[" not in line for line in logs)
+    assert any("exited with code 3" in line for line in logs)
+
+
+def test_launcher_start_server_streams_logs_and_handles_port_collision(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+    import sys
+
+    import scripts.launcher as launcher_mod
+
+    # Build a headless ShopMonitorLauncher instance without requiring a real Tk display
+    inst = launcher_mod.ShopMonitorLauncher.__new__(launcher_mod.ShopMonitorLauncher)
+    inst.lang = "en"
+    inst.server_proc = None
+    inst.server_ready = False
+    inst._stopping_procs = set()
+    inst._closing = False
+    inst._job_handle = None
+    inst.root = None  # type: ignore[assignment]
+    inst.status_lbl = type("FakeLbl", (), {"config": lambda self, **kw: None})()  # type: ignore[assignment]
+
+    logged: list[str] = []
+    popups: list[tuple[str, str]] = []
+    inst._log = logged.append  # type: ignore[method-assign]
+    inst._refresh_texts = lambda: None  # type: ignore[method-assign]
+    inst._ui_call = lambda fn: fn()  # type: ignore[method-assign]
+
+    monkeypatch.setattr(launcher_mod, "is_environment_ready", lambda: True)
+    monkeypatch.setattr(launcher_mod.messagebox, "showerror", lambda title, msg, **kw: popups.append((title, msg)))
+
+    # 1. Port collision on an occupied non-ShopMonitor TCP port shows error popup cleanly (no AttributeError)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        busy_port = srv.getsockname()[1]
+        monkeypatch.setattr(launcher_mod, "_get_host_and_port", lambda: ("127.0.0.1", busy_port))
+        inst._start_server()
+
+    assert any(f"Port {busy_port} is already in use" in line for line in logged)
+    assert len(popups) == 1
+    assert "Port Already in Use" in popups[0][0]
+
+    # 2. Launching a child process streams stdout/stderr lines and logs unexpected exit code
+    logged.clear()
+    popups.clear()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_sock:
+        free_sock.bind(("127.0.0.1", 0))
+        free_port = free_sock.getsockname()[1]
+    monkeypatch.setattr(launcher_mod, "_get_host_and_port", lambda: ("127.0.0.1", free_port))
+    monkeypatch.setattr(launcher_mod, "get_venv_python", lambda: Path(sys.executable))
+
+    real_popen = subprocess.Popen
+
+    def fake_popen(cmd: list[str], **kwargs: object) -> subprocess.Popen[str]:
+        assert "-u" in cmd
+        assert kwargs.get("bufsize") == 1
+        env = kwargs.get("env")
+        assert isinstance(env, dict) and env.get("PYTHONUNBUFFERED") == "1"
+        child_code = "import sys; print('server boot line'); print('fatal boot err', file=sys.stderr); sys.exit(2)"
+        return real_popen([sys.executable, "-u", "-c", child_code], **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(launcher_mod.subprocess, "Popen", fake_popen)
+    inst._start_server()
+    proc = inst.server_proc
+    assert proc is not None
+    proc.wait(timeout=10)
+    # Wait briefly for reader thread to flush exit callback
+    import time
+
+    deadline = time.monotonic() + 5.0
+    while inst.server_proc is not None and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    assert "server boot line" in logged
+    assert "fatal boot err" in logged
+    assert any("exit code 2" in line for line in logged)
+    assert len(popups) == 1
+    assert "fatal boot err" in popups[0][1]
+
+    # 3. _TeeLogStream and _handle_tk_exception forward output & tracebacks into _log
+    logged.clear()
+    popups.clear()
+    tee = launcher_mod._TeeLogStream(logged.append)
+    tee.write("line one\nline two\n")
+    assert logged == ["line one", "line two"]
+
+    try:
+        raise ValueError("boom callback")
+    except ValueError as err:
+        inst._handle_tk_exception(type(err), err, err.__traceback__)
+    assert any("Unhandled UI exception: boom callback" in line for line in logged)
+    assert any("ValueError: boom callback" in line for line in logged)
+    assert len(popups) == 1

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from logging.config import fileConfig
+from pathlib import Path
 
 from alembic import context
 from sqlalchemy import create_engine, pool
-from sqlalchemy.engine import URL
+from sqlalchemy.engine import URL, make_url
 
 from app.config import settings
 from app.models import Base
@@ -29,6 +30,16 @@ def get_database_url() -> URL | str:
     return URL.create("sqlite", database=str(db_path))
 
 
+def _resolve_sqlite_db_path(url: URL | str) -> Path | None:
+    url_obj = url if isinstance(url, URL) else make_url(url)
+    if url_obj.get_backend_name() != "sqlite":
+        return None
+    db = url_obj.database
+    if not db or db == ":memory:":
+        return None
+    return Path(db).resolve()
+
+
 def run_migrations_offline() -> None:
     url = get_database_url()
     context.configure(
@@ -44,8 +55,9 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
+    url = get_database_url()
     connectable = create_engine(
-        get_database_url(),
+        url,
         poolclass=pool.NullPool,
     )
 
@@ -56,6 +68,25 @@ def run_migrations_online() -> None:
             render_as_batch=True,
             compare_type=True,
         )
+
+        # If invoked directly via `alembic upgrade/downgrade` (outside run_migrations),
+        # automatically create a pre-migration backup when pending steps will mutate an existing DB.
+        if not config.attributes.get("backup_done"):
+            mig_ctx = context.get_context()
+            fn = mig_ctx.opts.get("fn")
+            if getattr(fn, "__name__", "") in ("upgrade", "downgrade"):
+                pending = fn(mig_ctx.get_current_heads(), mig_ctx)
+                # Release any implicit read transaction before opening a backup connection
+                connection.rollback()
+                if pending:
+                    db_path = _resolve_sqlite_db_path(url)
+                    if db_path is not None:
+                        from app.db import _has_user_tables, backup_database_file
+
+                        if _has_user_tables(db_path):
+                            bkp = backup_database_file(db_path, reason="pre-migration")
+                            if bkp is not None:
+                                print(f"Created pre-migration database backup: {bkp}", flush=True)
 
         with context.begin_transaction():
             context.run_migrations()
