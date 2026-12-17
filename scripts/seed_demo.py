@@ -458,7 +458,7 @@ def seed_packages(db_path: Path | None = None) -> int:
     target = db_path or get_db_path()
     init_db(target)
     created_count = 0
-    with db_session(target) as conn:
+    with db_session(target, write=True) as conn:
         items_by_name = {
             r["name"]: int(r["id"]) for r in conn.execute("SELECT id, name FROM items WHERE track_stock = 1").fetchall()
         }
@@ -489,8 +489,9 @@ def seed_packages(db_path: Path | None = None) -> int:
 def seed_database(db_path: Path | None = None, reset: bool = False) -> dict[str, int]:
     target = db_path or get_db_path()
     if reset:
-        # Remove WAL/SHM journal sidecars BEFORE the main .db file to avoid leaving orphaned WALs on Windows
-        for suffix in ("-wal", "-shm", ""):
+        # Unlink the main .db file FIRST so a lock error never wipes -wal before failing,
+        # then remove WAL/SHM/rollback-journal sidecars.
+        for suffix in ("", "-wal", "-shm", "-journal"):
             p = Path(f"{target}{suffix}")
             if p.exists():
                 try:
@@ -501,10 +502,12 @@ def seed_database(db_path: Path | None = None, reset: bool = False) -> dict[str,
                     ) from exc
 
     init_db(target)
-    with db_session(target) as conn:
+    with db_session(target, write=True) as conn:
         existing_items = conn.execute("SELECT COUNT(*) AS cnt FROM items").fetchone()["cnt"]
         existing_recipes = conn.execute("SELECT COUNT(*) AS cnt FROM recipes").fetchone()["cnt"]
-        if existing_items > 0 or existing_recipes > 0:
+        existing_cats = conn.execute("SELECT COUNT(*) AS cnt FROM categories").fetchone()["cnt"]
+        existing_sups = conn.execute("SELECT COUNT(*) AS cnt FROM suppliers").fetchone()["cnt"]
+        if existing_items > 0 or existing_recipes > 0 or existing_cats > 0 or existing_sups > 0:
             raise RuntimeError("Database already contains data. Run with --reset to wipe and re-seed.")
 
         cat_name_to_id: dict[str, int] = {}

@@ -159,10 +159,15 @@ export function WriteoffsPage() {
         pushToast(t("val.positiveQty"), "error");
         return;
       }
+      const item = itemById.get(itemId);
+      const validPkg =
+        item && l.package_id
+          ? item.packages.find((p) => String(p.id) === l.package_id)
+          : undefined;
       validatedLines.push({
         item_id: itemId,
         quantity: qty,
-        package_id: l.package_id ? Number(l.package_id) : undefined,
+        package_id: validPkg ? validPkg.id : undefined,
         reason: l.reason.trim(),
       });
     }
@@ -200,7 +205,10 @@ export function WriteoffsPage() {
       await reverseMovement.mutateAsync(id);
       pushToast(t("toast.reversed"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -280,7 +288,7 @@ export function WriteoffsPage() {
                           {t("pkg.unitOrPack")}
                         </label>
                         <select
-                          value={line.package_id}
+                          value={selectedPkg ? line.package_id : ""}
                           onChange={(e) =>
                             updateLine(line.key, "package_id", e.target.value)
                           }
@@ -361,7 +369,7 @@ export function WriteoffsPage() {
                         type="button"
                         onClick={() => removeLine(line.key)}
                         disabled={lines.length <= 1}
-                        aria-label="Remove line"
+                        aria-label={t("wh.deleteBtn")}
                         className="grid h-9 w-9 place-items-center rounded-lg border border-stone-200 bg-white text-stone-500 hover:bg-red-50 hover:text-red-700 disabled:opacity-40"
                       >
                         <Trash2 className="h-3.5 w-3.5" />

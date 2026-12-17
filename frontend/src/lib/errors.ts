@@ -10,6 +10,8 @@ const EXACT_UK: Record<string, string> = {
   "Shop logo not found": "Логотип закладу не знайдено.",
   "Stored logo data is corrupted": "Збережені дані логотипу пошкоджено.",
   "Excel file exceeds 15 MB limit": "Розмір Excel-файлу перевищує ліміт 15 МБ.",
+  "Excel file exceeds maximum allowed uncompressed size":
+    "Розпакований розмір Excel-файлу перевищує допустимий ліміт.",
   "Excel file is empty": "Excel-файл порожній.",
   "Excel file contains no worksheets": "Excel-файл не містить жодного аркуша.",
   "Category not found": "Категорію не знайдено.",
@@ -83,8 +85,6 @@ const EXACT_UK: Record<string, string> = {
     "Підсумкові суми в Excel-файлі перевищують допустимий діапазон.",
   "Validation error": "Помилка перевірки введених даних.",
   "Input should be a finite number": "Введіть коректне скінченне число.",
-  "Input should be a valid number": "Введіть коректне число.",
-  "Input should be a valid integer": "Введіть коректне ціле число.",
   "Field required": "Обов’язкове поле не заповнено.",
 };
 
@@ -256,8 +256,25 @@ const PATTERN_UK: PatternRule[] = [
     (_, name) => `Техкарта «${name}» в архіві. Відновіть її перед проведенням продажу.`,
   ],
   [
+    /^Excel file exceeds maximum allowed row count \((\d+)\)$/,
+    (_, max) => `Excel-файл перевищує максимальну кількість рядків (${max}).`,
+  ],
+  [
+    /^Ingredient '(.+)' in recipe '(.+)' is archived\./,
+    (_, ing, rec) =>
+      `Інгредієнт «${ing}» у техкарті «${rec}» в архіві. Відновіть його або приберіть із рецепта перед проведенням продажу.`,
+  ],
+  [
     /^Ingredient '(.+)' is archived\./,
     (_, name) => `Інгредієнт «${name}» в архіві. Відновіть його перед додаванням до рецепта.`,
+  ],
+  [
+    /^Input should be a valid number\b/,
+    () => "Введіть коректне число.",
+  ],
+  [
+    /^Input should be a valid integer\b/,
+    () => "Введіть коректне ціле число.",
   ],
   [
     /^Target '(.+)' is archived\./,

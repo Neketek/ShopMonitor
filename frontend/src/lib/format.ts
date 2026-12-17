@@ -102,9 +102,22 @@ export function normalizeDecimalInput(
       cleaned.lastIndexOf(",") > cleaned.lastIndexOf(".")
         ? cleaned.replace(/\./g, "").replace(/,/g, ".")
         : cleaned.replace(/,/g, "");
+  } else if (/^-?\d{1,3}(,\d{3})+$/.test(cleaned)) {
+    cleaned = cleaned.replace(/,/g, "");
+  } else if (/^-?\d{1,3}(\.\d{3})+$/.test(cleaned)) {
+    cleaned = cleaned.replace(/\./g, "");
   } else {
     cleaned = cleaned.replace(/,/g, ".");
   }
   const pattern = allowNegative ? /^-?\d*\.?\d*$/ : /^\d*\.?\d*$/;
   return pattern.test(cleaned) ? cleaned : null;
+}
+
+export function safeFiniteNumber(
+  value: string | number | null | undefined,
+  fallback = 0,
+): number {
+  if (value === "" || value == null) return fallback;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : fallback;
 }

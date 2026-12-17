@@ -9,6 +9,7 @@ from app.db import escape_like, utc_now_iso
 from app.schemas import ItemCreate, ItemPackageSummary, ItemResponse, ItemUpdate, PaginatedResponse
 from app.services.categories import ensure_category_exists
 from app.services.packages import get_packages_map_for_items
+from app.services.stock import ensure_no_newer_stocktake
 
 ITEM_SORT_COLUMNS: dict[str, str] = {
     "name": "PY_LOWER(i.name)",
@@ -358,6 +359,9 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
     new_notes = payload.notes.strip() if payload.notes is not None else existing["notes"]
     new_active = int(payload.is_active) if payload.is_active is not None else int(existing["is_active"])
     now = utc_now_iso()
+
+    if stock_changed:
+        ensure_no_newer_stocktake(conn, item_id, new_name, now, action="record")
 
     # Build targeted SET clause so partial edits never overwrite untouched stock/price fields
     set_parts = [

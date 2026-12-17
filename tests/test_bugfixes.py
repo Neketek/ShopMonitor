@@ -479,7 +479,7 @@ def test_updater_dotenv_and_rollback_on_failure(tmp_path: Path, monkeypatch: pyt
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "diff" in cmd and "--name-only" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout="app/main.py\n", stderr="")
-        if cmd[:3] == ["git", "pull", "--ff-only"]:
+        if cmd[:3] == ["git", "merge", "--ff-only"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="Updating...\n", stderr="")
         if len(cmd) >= 3 and "init_db()" in cmd[2]:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="migration boom")
@@ -767,87 +767,39 @@ def test_round2_bidirectional_stocktake_chronology_and_reconciliation(client: Te
     assert sale["total_cogs"] == pytest.approx(sum(ln["total_cogs"] for ln in sale["lines"]))
 
 
-def test_round2_legacy_db_upgrade_cyrillic_mappings_and_boundary_dates(
+def test_round2_migration_upgrade_cyrillic_mappings_and_boundary_dates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import sqlite3
 
-    legacy_db = tmp_path / "legacy_stage2.db"
-    conn = sqlite3.connect(str(legacy_db))
+    from alembic import command
+
+    from app.db import make_alembic_config
+
+    mig_db = tmp_path / "upgrade_stage2.db"
+    cfg = make_alembic_config(mig_db)
+    cfg.attributes["backup_done"] = True
+    command.upgrade(cfg, "0001_initial_schema")
+
+    conn = sqlite3.connect(str(mig_db))
     try:
-        conn.executescript(
-            """
-            CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE items (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                item_type TEXT NOT NULL,
-                unit TEXT NOT NULL,
-                track_stock INTEGER NOT NULL DEFAULT 1,
-                current_stock REAL NOT NULL DEFAULT 0,
-                purchase_price REAL NOT NULL DEFAULT 0,
-                sale_price REAL,
-                min_stock REAL NOT NULL DEFAULT 0,
-                notes TEXT NOT NULL DEFAULT '',
-                is_active INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE stock_movements (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE RESTRICT,
-                movement_type TEXT NOT NULL,
-                quantity_delta REAL NOT NULL,
-                unit_cost REAL NOT NULL DEFAULT 0,
-                total_cost REAL NOT NULL DEFAULT 0,
-                sale_price_snapshot REAL,
-                reference_type TEXT,
-                reference_id INTEGER,
-                reason TEXT NOT NULL DEFAULT '',
-                is_reversed INTEGER NOT NULL DEFAULT 0,
-                occurred_at TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE pos_name_mappings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                pos_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                target_type TEXT NOT NULL,
-                target_id INTEGER NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE sales_batches (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                source TEXT NOT NULL,
-                source_filename TEXT NOT NULL DEFAULT '',
-                occurred_at TEXT NOT NULL,
-                date_from TEXT,
-                date_to TEXT,
-                receipt_count INTEGER NOT NULL DEFAULT 0,
-                total_revenue REAL NOT NULL DEFAULT 0,
-                total_cogs REAL NOT NULL DEFAULT 0,
-                note TEXT NOT NULL DEFAULT '',
-                is_reversed INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE imported_fiscal_receipts (
-                num_fiscal TEXT PRIMARY KEY,
-                batch_id INTEGER NOT NULL REFERENCES sales_batches(id) ON DELETE CASCADE,
-                imported_at TEXT NOT NULL
-            );
-            INSERT INTO items (name, item_type, unit, current_stock, purchase_price, created_at, updated_at)
-            VALUES ('Legacy Milk', 'ingredient', 'ml', 1000, 0.04, '2026-01-01', '2026-01-01');
-            INSERT INTO pos_name_mappings (pos_name, target_type, target_id, created_at)
-            VALUES ('Капучино', 'item', 1, '2026-01-01'), ('капучино', 'item', 1, '2026-01-02');
-            """
+        conn.execute(
+            "INSERT INTO items (name, item_type, unit, track_stock, current_stock, purchase_price, "
+            "min_stock, notes, is_active, created_at, updated_at) "
+            "VALUES ('Initial Milk', 'ingredient', 'ml', 1, 1000, 0.04, 0, '', 1, '2026-01-01', '2026-01-01')"
+        )
+        conn.execute(
+            "INSERT INTO pos_name_mappings (pos_name, target_type, target_id, created_at) "
+            "VALUES ('Капучино', 'item', 1, '2026-01-01'), ('капучино', 'item', 1, '2026-01-02')"
         )
         conn.commit()
     finally:
         conn.close()
 
-    monkeypatch.setattr(settings, "db_path", legacy_db)
+    monkeypatch.setattr(settings, "db_path", mig_db)
     app = create_app()
     with TestClient(app) as tc:
-        # Legacy DB adopted & upgraded cleanly: GET /api/items, receipts, and Cyrillic mapping upsert all succeed
+        # 0001 DB upgraded cleanly to HEAD: GET /api/items, receipts, and Cyrillic mapping dedup all succeed
         items_res = tc.get("/api/items")
         assert items_res.status_code == 200
         item_id = items_res.json()[0]["id"]
@@ -1150,3 +1102,341 @@ def test_known_bugs_fixes_backend_and_scripts(
     with pytest.raises(RuntimeError, match="vite failed"):
         _apply_post_pull_steps({"frontend/src/App.tsx"}, log=lambda _: None, root_dir=fake_root)
     assert (fake_root / "frontend" / "dist" / "index.html").read_text(encoding="utf-8") == "OLD_DIST"
+
+
+def test_round3_accounting_ledger_parser_and_logo_integrity(client: TestClient) -> None:
+    import io
+    import struct
+    import zipfile
+    import zlib
+
+    from openpyxl import Workbook
+
+    # 1. H1A: Interleaved backdated receipt reversal restores original purchase_price cleanly
+    it_a = client.post(
+        "/api/items",
+        json={"name": "H1A Beans", "item_type": "ingredient", "unit": "g", "purchase_price": 10.0},
+    ).json()
+    r1 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-05-10T10:00:00+00:00",
+            "lines": [{"item_id": it_a["id"], "quantity": 10, "unit_cost": 20.0}],
+        },
+    ).json()[0]
+    r2 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-05-05T10:00:00+00:00",
+            "lines": [{"item_id": it_a["id"], "quantity": 10, "unit_cost": 15.0}],
+        },
+    ).json()[0]
+    assert client.get(f"/api/items/{it_a['id']}").json()["purchase_price"] == pytest.approx(20.0)
+    assert client.post(f"/api/stock/movements/{r1['id']}/reverse").status_code == 200
+    assert client.get(f"/api/items/{it_a['id']}").json()["purchase_price"] == pytest.approx(15.0)
+    assert client.post(f"/api/stock/movements/{r2['id']}/reverse").status_code == 200
+    assert client.get(f"/api/items/{it_a['id']}").json()["purchase_price"] == pytest.approx(10.0)
+
+    # 2. H1B: Reversing promoted backdated receipt falls back to earlier active backdated receipt (15.0, not 10.0)
+    it_b = client.post(
+        "/api/items",
+        json={"name": "H1B Milk", "item_type": "ingredient", "unit": "ml", "purchase_price": 10.0},
+    ).json()
+    rb1 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-05-10T10:00:00+00:00",
+            "lines": [{"item_id": it_b["id"], "quantity": 10, "unit_cost": 20.0}],
+        },
+    ).json()[0]
+    rb2 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-05-05T10:00:00+00:00",
+            "lines": [{"item_id": it_b["id"], "quantity": 10, "unit_cost": 15.0}],
+        },
+    ).json()[0]
+    rb3 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-05-08T10:00:00+00:00",
+            "lines": [{"item_id": it_b["id"], "quantity": 10, "unit_cost": 17.0}],
+        },
+    ).json()[0]
+    assert client.post(f"/api/stock/movements/{rb1['id']}/reverse").status_code == 200
+    assert client.get(f"/api/items/{it_b['id']}").json()["purchase_price"] == pytest.approx(17.0)
+    assert client.post(f"/api/stock/movements/{rb3['id']}/reverse").status_code == 200
+    assert client.get(f"/api/items/{it_b['id']}").json()["purchase_price"] == pytest.approx(15.0)
+    assert client.post(f"/api/stock/movements/{rb2['id']}/reverse").status_code == 200
+    assert client.get(f"/api/items/{it_b['id']}").json()["purchase_price"] == pytest.approx(10.0)
+
+    # 3. H1C: Reversing a receipt that changed sale_price reverts it even when a newer receipt had sale_price=None
+    it_c = client.post(
+        "/api/items",
+        json={"name": "H1C Bar", "item_type": "resale", "unit": "pcs", "purchase_price": 10.0, "sale_price": 50.0},
+    ).json()
+    rc1 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-05-01T10:00:00+00:00",
+            "lines": [{"item_id": it_c["id"], "quantity": 5, "unit_cost": 11.0, "sale_price": 60.0}],
+        },
+    ).json()[0]
+    client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-05-02T10:00:00+00:00",
+            "lines": [{"item_id": it_c["id"], "quantity": 5, "unit_cost": 12.0}],
+        },
+    )
+    assert client.get(f"/api/items/{it_c['id']}").json()["sale_price"] == pytest.approx(60.0)
+    assert client.post(f"/api/stock/movements/{rc1['id']}/reverse").status_code == 200
+    assert client.get(f"/api/items/{it_c['id']}").json()["sale_price"] == pytest.approx(50.0)
+
+    # 4. H2: Reversing initial opening-stock receipt is blocked (409) after a stocktake
+    it_init = client.post(
+        "/api/items",
+        json={"name": "H2 Flour", "item_type": "ingredient", "unit": "g", "current_stock": 500, "purchase_price": 0.05},
+    ).json()
+    init_movs = client.get("/api/stock/movements", params={"item_id": it_init["id"]}).json()
+    init_mov_id = init_movs[0]["id"]
+    st_res = client.post(
+        "/api/inventory/stocktakes",
+        json={"counted_at": "2026-08-01T12:00:00+00:00", "lines": [{"item_id": it_init["id"], "actual_qty": 450}]},
+    )
+    assert st_res.status_code == 201
+    assert client.post(f"/api/stock/movements/{init_mov_id}/reverse").status_code == 409
+
+    # 5. H3: Equal-timestamp receipt recorded before a stocktake cannot be reversed after that stocktake (409)
+    it_eq = client.post(
+        "/api/items",
+        json={"name": "H3 Sugar", "item_type": "ingredient", "unit": "g", "purchase_price": 0.02},
+    ).json()
+    eq_ts = "2026-07-01T12:00:00+00:00"
+    eq_rcpt = client.post(
+        "/api/stock/receipts",
+        json={"occurred_at": eq_ts, "lines": [{"item_id": it_eq["id"], "quantity": 100, "unit_cost": 0.03}]},
+    ).json()[0]
+    assert (
+        client.post(
+            "/api/inventory/stocktakes",
+            json={"counted_at": eq_ts, "lines": [{"item_id": it_eq["id"], "actual_qty": 90}]},
+        ).status_code
+        == 201
+    )
+    assert client.post(f"/api/stock/movements/{eq_rcpt['id']}/reverse").status_code == 409
+
+    # 6. H4: Manual stock PATCH blocked (409) when a newer/future stocktake exists for the item
+    it_man = client.post(
+        "/api/items",
+        json={"name": "H4 Syrup", "item_type": "ingredient", "unit": "ml", "current_stock": 100, "purchase_price": 0.1},
+    ).json()
+    assert (
+        client.post(
+            "/api/inventory/stocktakes",
+            json={"counted_at": "2029-01-01T00:00:00+00:00", "lines": [{"item_id": it_man["id"], "actual_qty": 80}]},
+        ).status_code
+        == 201
+    )
+    assert client.patch(f"/api/items/{it_man['id']}", json={"current_stock": 120}).status_code == 409
+
+    # 7. H5: Partial PATCH /api/finances/revenues/{id} preserves omitted fields
+    rev = client.post(
+        "/api/finances/revenues",
+        json={
+            "revenue_date": "2026-09-01",
+            "cash_amount": 150.0,
+            "card_amount": 250.0,
+            "receipts_count": 18,
+            "note": "Initial",
+        },
+    ).json()
+    patched_rev = client.patch(
+        f"/api/finances/revenues/{rev['id']}",
+        json={"revenue_date": "2026-09-02"},
+    )
+    assert patched_rev.status_code == 200
+    pr = patched_rev.json()
+    assert pr["revenue_date"] == "2026-09-02"
+    assert pr["cash_amount"] == pytest.approx(150.0)
+    assert pr["card_amount"] == pytest.approx(250.0)
+    assert pr["receipts_count"] == 18
+    assert pr["note"] == "Initial"
+
+    # 8. M1 + M5: Dashboard avg margin skips empty placeholder recipes; archived tracked ingredient blocks sales
+    it_coffee = client.post(
+        "/api/items",
+        json={
+            "name": "M1 Coffee",
+            "item_type": "ingredient",
+            "unit": "g",
+            "current_stock": 1000,
+            "purchase_price": 1.0,
+        },
+    ).json()
+    rec_real = client.post(
+        "/api/recipes",
+        json={
+            "name": "Real Espresso",
+            "sale_price": 40.0,
+            "ingredients": [{"item_id": it_coffee["id"], "quantity": 20}],
+        },
+    ).json()
+    # Real Espresso: cost=20, sale=40 -> margin=50%
+    client.post(
+        "/api/recipes",
+        json={"name": "Future Placeholder", "sale_price": 100.0, "ingredients": []},
+    )
+    dash = client.get("/api/dashboard").json()
+    assert dash["avg_recipe_margin_percent"] == pytest.approx(50.0)
+
+    # Archiving tracked ingredient blocks selling active recipe (M5)
+    assert client.patch(f"/api/items/{it_coffee['id']}", json={"is_active": False}).status_code == 200
+    archived_sale = client.post(
+        "/api/sales",
+        json={
+            "source": "manual",
+            "lines": [
+                {
+                    "pos_name": "Real Espresso",
+                    "quantity": 1,
+                    "unit_price": 40.0,
+                    "target_type": "recipe",
+                    "target_id": rec_real["id"],
+                }
+            ],
+        },
+    )
+    assert archived_sale.status_code == 400
+    assert "archived" in archived_sale.json()["detail"].lower()
+
+    # 9. M2 + M3: Generic sheet Price=0/Total=150 passes preview & posts cleanly; >200 ingredients rejected (422)
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.append(["Name", "Qty", "Price", "Total"])
+    ws.append(["Bulk Promo", 2, 0, 150])
+    xlsx_buf = io.BytesIO()
+    wb.save(xlsx_buf)
+    prev = client.post(
+        "/api/sales/import/preview",
+        files={
+            "file": (
+                "promo.xlsx",
+                xlsx_buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert prev.status_code == 200
+    prow = prev.json()["rows"][0]
+    assert prow["unit_price"] == pytest.approx(75.0)
+    assert (
+        client.post(
+            "/api/sales",
+            json={
+                "source": "excel",
+                "lines": [
+                    {
+                        "pos_name": prow["pos_name"],
+                        "quantity": prow["quantity"],
+                        "unit_price": prow["unit_price"],
+                        "line_total": prow["line_total"],
+                    }
+                ],
+            },
+        ).status_code
+        == 201
+    )
+
+    too_many_ing = client.post(
+        "/api/recipes",
+        json={
+            "name": "Huge Recipe",
+            "sale_price": 10,
+            "ingredients": [{"item_id": it_a["id"], "quantity": 1} for _ in range(201)],
+        },
+    )
+    assert too_many_ing.status_code == 422
+
+    # Uncompressed ZIP bomb guard (>50 MB)
+    bomb_buf = io.BytesIO()
+    with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/worksheets/sheet1.xml", b"0" * (52 * 1024 * 1024))
+    bomb_res = client.post(
+        "/api/sales/import/preview",
+        files={
+            "file": (
+                "bomb.xlsx",
+                bomb_buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert bomb_res.status_code == 400
+    assert "uncompressed" in bomb_res.json()["detail"].lower()
+
+    # 10. M4: Hardened PNG/JPEG/WebP/GIF validators
+    def _png_chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+    valid_idat = _png_chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00\xff"))
+    iend = _png_chunk(b"IEND", b"")
+
+    # PNG with <script> in tEXt chunk rejected
+    poly_png = (
+        b"\x89PNG\r\n\x1a\n" + ihdr + _png_chunk(b"tEXt", b"Comment\x00<script>alert(1)</script>") + valid_idat + iend
+    )
+    assert client.post("/api/settings/logo", files={"file": ("poly.png", poly_png, "image/png")}).status_code == 400
+
+    # PNG with truncated IDAT (missing Adler-32 / EOF) rejected
+    trunc_zlib = zlib.compress(b"\x00\xff\x00\x00\xff")[:-4]
+    trunc_png = b"\x89PNG\r\n\x1a\n" + ihdr + _png_chunk(b"IDAT", trunc_zlib) + iend
+    assert client.post("/api/settings/logo", files={"file": ("trunc.png", trunc_png, "image/png")}).status_code == 400
+
+    # JPEG with <script> inside post-SOS scan rejected
+    bad_jpg = (
+        b"\xff\xd8"
+        b"\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+        b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+        b"<script>alert(1)</script>"
+        b"\xff\xd9"
+    )
+    assert client.post("/api/settings/logo", files={"file": ("poly.jpg", bad_jpg, "image/jpeg")}).status_code == 400
+
+    # Fake WebP rejected, valid WebP VP8L containing raw '<svg' pixel bytes accepted
+    fake_webp = b"RIFF" + struct.pack("<I", 20) + b"WEBP" + b"VP8 " + struct.pack("<I", 8) + b"garbage!"
+    assert client.post("/api/settings/logo", files={"file": ("fake.webp", fake_webp, "image/webp")}).status_code == 400
+
+    vp8l_payload = b"\x2f\x00\x00\x00\x10<svg"  # signature 0x2f + arbitrary pixel bytes containing '<svg'
+    vp8l_chunk = (
+        b"VP8L" + struct.pack("<I", len(vp8l_payload)) + vp8l_payload + (b"\x00" if len(vp8l_payload) & 1 else b"")
+    )
+    valid_webp = b"RIFF" + struct.pack("<I", 4 + len(vp8l_chunk)) + b"WEBP" + vp8l_chunk
+    assert client.post("/api/settings/logo", files={"file": ("ok.webp", valid_webp, "image/webp")}).status_code == 200
+
+    # GIF without Image Descriptor rejected; valid 1x1 GIF accepted; GIF with <script> comment rejected
+    no_img_gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x3b"
+    assert client.post("/api/settings/logo", files={"file": ("empty.gif", no_img_gif, "image/gif")}).status_code == 400
+    valid_gif = (
+        b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff"
+        b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b"
+    )
+    assert client.post("/api/settings/logo", files={"file": ("ok.gif", valid_gif, "image/gif")}).status_code == 200
+    comment_payload = b"<script>alert(1)</script>"
+    comment_gif = valid_gif[:-1] + b"\x21\xfe" + bytes([len(comment_payload)]) + comment_payload + b"\x00\x3b"
+    assert client.post("/api/settings/logo", files={"file": ("bad.gif", comment_gif, "image/gif")}).status_code == 400
+
+    # 11. L1: POST /api/stock/receipts with empty comment="" preserves non-empty note
+    r_note = client.post(
+        "/api/stock/receipts",
+        json={
+            "comment": "",
+            "note": "Legacy Note Preserved",
+            "lines": [{"item_id": it_a["id"], "quantity": 1, "unit_cost": 10.0}],
+        },
+    )
+    assert r_note.status_code == 201
+    assert r_note.json()[0]["reason"] == "Legacy Note Preserved"

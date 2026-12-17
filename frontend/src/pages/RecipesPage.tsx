@@ -88,7 +88,10 @@ export function RecipesPage() {
         if (sortBy === "cost_price") return (a.cost_price - b.cost_price) * mult;
         if (sortBy === "sale_price") return (a.sale_price - b.sale_price) * mult;
         if (sortBy === "margin_percent") {
-          return ((a.margin_percent ?? -999) - (b.margin_percent ?? -999)) * mult;
+          const aVal = a.margin_percent ?? Number.NEGATIVE_INFINITY;
+          const bVal = b.margin_percent ?? Number.NEGATIVE_INFINITY;
+          if (aVal === bVal) return 0;
+          return (aVal < bVal ? -1 : 1) * mult;
         }
         return a.name.localeCompare(b.name, locale, { sensitivity: "base" }) * mult;
       });
@@ -138,7 +141,7 @@ export function RecipesPage() {
               type="button"
               onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
               className="grid h-9 w-9 place-items-center rounded-lg border border-stone-300 bg-white text-stone-700 hover:bg-stone-100"
-              aria-label="Toggle sort direction"
+              aria-label={t("table.sortBy")}
             >
               {sortDir === "asc" ? (
                 <ArrowUp className="h-4 w-4" />

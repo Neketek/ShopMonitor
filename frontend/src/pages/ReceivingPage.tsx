@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Plus, Trash2, RotateCcw } from "lucide-react";
 import {
   useAppSettings,
@@ -7,6 +7,7 @@ import {
   useItems,
   useMovementsPaged,
   useReverseMovement,
+  useSuppliers,
 } from "../lib/queries";
 import {
   currentLocalDateTimeInput,
@@ -41,6 +42,7 @@ export function ReceivingPage() {
   const { t, unitLabel, lang } = useT();
   const { data: settings } = useAppSettings();
   const { data: items = [] } = useItems();
+  const { data: suppliers } = useSuppliers();
 
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
@@ -76,6 +78,10 @@ export function ReceivingPage() {
 
   // Quick-add package inline state per line key
   const [quickPkgLineKey, setQuickPkgLineKey] = useState<number | null>(null);
+  const quickPkgLineKeyRef = useRef<number | null>(null);
+  useEffect(() => {
+    quickPkgLineKeyRef.current = quickPkgLineKey;
+  }, [quickPkgLineKey]);
   const [quickPkgName, setQuickPkgName] = useState("");
   const [quickPkgSize, setQuickPkgSize] = useState("");
 
@@ -90,6 +96,11 @@ export function ReceivingPage() {
 
   const [occurredAt, setOccurredAt] = useState(currentLocalDateTimeInput);
   const [supplierId, setSupplierId] = useState("");
+  const effectiveSupplierId = useMemo(() => {
+    if (!supplierId) return "";
+    if (!suppliers) return supplierId;
+    return suppliers.some((s) => String(s.id) === supplierId) ? supplierId : "";
+  }, [supplierId, suppliers]);
   const [comment, setComment] = useState("");
   const [rawLines, setRawLines] = useState<ReceiptDraftLine[]>(() => [
     {
@@ -203,9 +214,11 @@ export function ReceivingPage() {
           return { ...l, item_id: curItemId, package_id: String(created.id) };
         }),
       );
-      setQuickPkgLineKey(null);
-      setQuickPkgName("");
-      setQuickPkgSize("");
+      if (quickPkgLineKeyRef.current === lineKey) {
+        setQuickPkgLineKey(null);
+        setQuickPkgName("");
+        setQuickPkgSize("");
+      }
       pushToast(t("toast.saved"), "success");
     } catch (err) {
       pushToast(
@@ -234,10 +247,15 @@ export function ReceivingPage() {
         pushToast(t("val.positiveQty"), "error");
         return;
       }
+      const item = itemById.get(itemId);
+      const validPkg =
+        item && l.package_id
+          ? item.packages.find((p) => String(p.id) === l.package_id)
+          : undefined;
       const entry: StockReceiptLineInput = {
         item_id: itemId,
         quantity: qty,
-        package_id: l.package_id ? Number(l.package_id) : undefined,
+        package_id: validPkg ? validPkg.id : undefined,
       };
       if (l.amount.trim() !== "") {
         const amt = Number(l.amount);
@@ -269,7 +287,7 @@ export function ReceivingPage() {
       const isoOccurredAt = localDateTimeInputToIso(occurredAt);
       await createReceipts.mutateAsync({
         occurred_at: isoOccurredAt,
-        supplier_id: supplierId ? Number(supplierId) : null,
+        supplier_id: effectiveSupplierId ? Number(effectiveSupplierId) : null,
         comment: cleanedComment,
         lines: payloadLines,
       });
@@ -302,7 +320,10 @@ export function ReceivingPage() {
       await reverseMovement.mutateAsync(id);
       pushToast(t("toast.reversed"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -341,7 +362,7 @@ export function ReceivingPage() {
                     {t("rcv.supplier")}
                   </label>
                   <SupplierSelectWithCreate
-                    value={supplierId}
+                    value={effectiveSupplierId}
                     onChange={setSupplierId}
                   />
                 </div>
@@ -434,7 +455,7 @@ export function ReceivingPage() {
                             )}
                           </div>
                           <select
-                            value={line.package_id}
+                            value={selectedPkg ? line.package_id : ""}
                             onChange={(e) =>
                               updateLine(line.key, "package_id", e.target.value)
                             }
@@ -519,7 +540,7 @@ export function ReceivingPage() {
                           type="button"
                           onClick={() => removeLine(line.key)}
                           disabled={lines.length <= 1}
-                          aria-label="Remove line"
+                          aria-label={t("wh.deleteBtn")}
                           className="grid h-9 w-9 place-items-center rounded-lg border border-stone-200 bg-white text-stone-500 hover:bg-red-50 hover:text-red-700 disabled:opacity-40"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -531,12 +552,24 @@ export function ReceivingPage() {
                           <input
                             value={quickPkgName}
                             onChange={(e) => setQuickPkgName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                handleQuickCreatePackage(line.key, item.id);
+                              }
+                            }}
                             placeholder={t("pkg.namePlaceholder")}
                             className="h-8 min-w-[160px] flex-1 rounded-md border border-stone-300 px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
                           />
                           <DecimalInput
                             value={quickPkgSize}
                             onValueChange={setQuickPkgSize}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                handleQuickCreatePackage(line.key, item.id);
+                              }
+                            }}
                             placeholder={`${t("pkg.size")} (${u})`}
                             className="h-8 w-36 rounded-md border border-stone-300 px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
                           />

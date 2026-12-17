@@ -11,7 +11,8 @@ import {
   useItems,
   useUpdateRecipe,
 } from "../lib/queries";
-import { formatMoney } from "../lib/format";
+import { formatMoney, safeFiniteNumber } from "../lib/format";
+import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
 import type { Recipe } from "../types/api";
@@ -110,7 +111,7 @@ function RecipeModalForm({
         cost += qty * item.purchase_price;
       }
     }
-    const sale = Number(salePrice || 0);
+    const sale = safeFiniteNumber(salePrice, 0);
     const margin = sale - cost;
     const pct = sale > 0 ? (margin / sale) * 100 : null;
     return { cost, margin, pct };
@@ -207,7 +208,10 @@ function RecipeModalForm({
       onSaved?.(saved);
       onClose();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -218,7 +222,10 @@ function RecipeModalForm({
       pushToast(t("toast.deleted"), "success");
       onClose();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -233,7 +240,10 @@ function RecipeModalForm({
       onSaved?.(saved);
       onClose();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -254,7 +264,10 @@ function RecipeModalForm({
             <input
               required
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                setName(e.target.value);
+                setValidationError(null);
+              }}
               placeholder={t("recModal.namePlaceholder")}
               className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
             />
@@ -275,7 +288,10 @@ function RecipeModalForm({
             <DecimalInput
               required
               value={salePrice}
-              onValueChange={setSalePrice}
+              onValueChange={(val) => {
+                setSalePrice(val);
+                setValidationError(null);
+              }}
               className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
             />
           </div>

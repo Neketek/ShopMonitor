@@ -545,7 +545,7 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
             ing_rows = conn.execute(
                 """
                 SELECT ri.item_id, ri.quantity, i.name, i.track_stock,
-                       i.current_stock, i.purchase_price
+                       i.current_stock, i.purchase_price, i.is_active
                 FROM recipe_ingredients ri
                 JOIN items i ON i.id = ri.item_id
                 WHERE ri.recipe_id = ?
@@ -554,6 +554,14 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
             ).fetchall()
 
             for ing in ing_rows:
+                if int(ing["track_stock"]) and not int(ing["is_active"]):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Ingredient '{ing['name']}' in recipe '{target_name}' is archived. "
+                            "Restore it or remove it from the recipe before recording sales."
+                        ),
+                    )
                 used_qty = round(qty * float(ing["quantity"]), 4)
                 unit_cost = float(ing["purchase_price"])
                 comp_cost = round(used_qty * unit_cost, 4)
@@ -717,6 +725,7 @@ def reverse_sales_batch(conn: sqlite3.Connection, batch_id: int) -> SaleBatchRes
             str(m["item_name"]),
             str(m["occurred_at"]),
             action="reverse",
+            movement_created_at=str(m["created_at"]),
         )
 
     # Atomic guard against concurrent double-reversal

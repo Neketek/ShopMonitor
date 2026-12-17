@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import os
 import struct
@@ -184,6 +185,7 @@ def create_windows_shortcut(shortcut_path: Path, icon_path: Path = ICON_PATH) ->
 
     pythonw = _resolve_launcher_pythonw(ROOT_DIR)
 
+    shortcut_path = shortcut_path.resolve()
     launcher_script = ROOT_DIR / "scripts" / "launcher.py"
     shortcut_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -238,6 +240,7 @@ def create_windows_shortcut(shortcut_path: Path, icon_path: Path = ICON_PATH) ->
         "}\n"
     )
     ps_script = (
+        "$ErrorActionPreference = 'Stop'; "
         "$ws = New-Object -ComObject WScript.Shell; "
         "$sc = $ws.CreateShortcut($env:SM_SC_PATH); "
         "$sc.TargetPath = $env:SM_SC_TARGET; "
@@ -270,7 +273,16 @@ def create_windows_shortcut(shortcut_path: Path, icon_path: Path = ICON_PATH) ->
     return shortcut_path
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with contextlib.suppress(Exception):
+                reconfigure(encoding="utf-8", errors="replace")
+
+
 def main() -> None:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Create ShopMonitor Windows shortcut(s) pinnable to the taskbar.")
     parser.add_argument(
         "--desktop",
@@ -293,9 +305,14 @@ def main() -> None:
         action="store_true",
         help="Only generate assets/shopmonitor.ico without creating .lnk files.",
     )
+    parser.add_argument(
+        "--regenerate-icon",
+        action="store_true",
+        help="Force regeneration of assets/shopmonitor.ico even if it already exists.",
+    )
     args = parser.parse_args()
 
-    icon = generate_icon(ICON_PATH)
+    icon = generate_icon(ICON_PATH) if args.icon_only or args.regenerate_icon or not ICON_PATH.exists() else ICON_PATH
     print(f"Icon ready: {icon}")
     if args.icon_only:
         return

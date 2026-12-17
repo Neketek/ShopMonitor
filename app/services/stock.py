@@ -169,19 +169,34 @@ def ensure_no_newer_stocktake(
     occurred_at: str,
     *,
     action: str = "record",
+    movement_created_at: str | None = None,
 ) -> None:
-    """Block recording or reversing a movement strictly prior to an unreversed stocktake."""
-    newer_st = conn.execute(
-        """
-        SELECT s.id, s.counted_at
-        FROM stocktakes s
-        JOIN stocktake_lines sl ON sl.stocktake_id = s.id
-        WHERE sl.item_id = ? AND s.is_reversed = 0 AND s.counted_at > ?
-        ORDER BY s.counted_at DESC
-        LIMIT 1
-        """,
-        (item_id, occurred_at),
-    ).fetchone()
+    """Block recording or reversing a movement covered by an unreversed newer/subsequent stocktake."""
+    if action == "reverse" and movement_created_at is not None:
+        newer_st = conn.execute(
+            """
+            SELECT s.id, s.counted_at
+            FROM stocktakes s
+            JOIN stocktake_lines sl ON sl.stocktake_id = s.id
+            WHERE sl.item_id = ? AND s.is_reversed = 0
+              AND (s.counted_at > ? OR (s.counted_at = ? AND s.created_at >= ?))
+            ORDER BY s.counted_at DESC, s.id DESC
+            LIMIT 1
+            """,
+            (item_id, occurred_at, occurred_at, movement_created_at),
+        ).fetchone()
+    else:
+        newer_st = conn.execute(
+            """
+            SELECT s.id, s.counted_at
+            FROM stocktakes s
+            JOIN stocktake_lines sl ON sl.stocktake_id = s.id
+            WHERE sl.item_id = ? AND s.is_reversed = 0 AND s.counted_at > ?
+            ORDER BY s.counted_at DESC, s.id DESC
+            LIMIT 1
+            """,
+            (item_id, occurred_at),
+        ).fetchone()
     if newer_st is not None:
         if action == "reverse":
             raise HTTPException(
@@ -209,7 +224,7 @@ def create_receipt_batch(conn: sqlite3.Connection, payload: StockReceiptBatchInp
         sup = get_supplier_row(conn, payload.supplier_id)
         supplier_id = int(sup["id"])
         supplier_name_snapshot = str(sup["name"])
-    batch_comment = (payload.comment if payload.comment is not None else payload.note).strip()
+    batch_comment = (payload.comment or "").strip() or payload.note.strip()
     created_ids: list[int] = []
 
     for line in payload.lines:
@@ -303,9 +318,26 @@ def create_receipt_batch(conn: sqlite3.Connection, payload: StockReceiptBatchInp
             (line.item_id,),
         ).fetchone()
         is_latest_receipt = latest_receipt is None or occurred_at >= str(latest_receipt["occurred_at"])
+        if line.sale_price is not None:
+            latest_sale_receipt = conn.execute(
+                """
+                SELECT occurred_at FROM stock_movements
+                WHERE item_id = ? AND movement_type = 'receipt' AND is_reversed = 0
+                  AND COALESCE(reference_type, '') != 'initial'
+                  AND sale_price_snapshot IS NOT NULL
+                ORDER BY occurred_at DESC, id DESC
+                LIMIT 1
+                """,
+                (line.item_id,),
+            ).fetchone()
+            is_latest_sale_receipt = latest_sale_receipt is None or occurred_at >= str(
+                latest_sale_receipt["occurred_at"]
+            )
+        else:
+            is_latest_sale_receipt = False
 
         new_purchase = unit_cost if is_latest_receipt else prev_price
-        sale_price_applied = 1 if (line.sale_price is not None and is_latest_receipt) else 0
+        sale_price_applied = 1 if (line.sale_price is not None and is_latest_sale_receipt) else 0
         new_sale = float(line.sale_price) if sale_price_applied else item["sale_price"]
 
         # Latest purchase price rule: update purchase_price only if this receipt is not backdated before a newer one
@@ -480,9 +512,35 @@ def reverse_receipt(conn: sqlite3.Connection, movement_id: int) -> StockMovement
     if not item:
         raise HTTPException(status_code=404, detail="Item not found")
 
-    if (orig["reference_type"] or "") != "initial":
+    if (orig["reference_type"] or "") == "initial":
+        # Opening stock is the baseline before all stocktakes (even backdated ones)
+        any_st = conn.execute(
+            """
+            SELECT s.id
+            FROM stocktakes s
+            JOIN stocktake_lines sl ON sl.stocktake_id = s.id
+            WHERE sl.item_id = ? AND s.is_reversed = 0
+            ORDER BY s.counted_at DESC, s.id DESC
+            LIMIT 1
+            """,
+            (int(orig["item_id"]),),
+        ).fetchone()
+        if any_st is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot reverse movement for '{item['name']}' from before stocktake #{any_st['id']}. "
+                    "Reverse the newer stocktake first."
+                ),
+            )
+    else:
         ensure_no_newer_stocktake(
-            conn, int(orig["item_id"]), str(item["name"]), str(orig["occurred_at"]), action="reverse"
+            conn,
+            int(orig["item_id"]),
+            str(item["name"]),
+            str(orig["occurred_at"]),
+            action="reverse",
+            movement_created_at=str(orig["created_at"]),
         )
 
     now = utc_now_iso()
@@ -524,25 +582,35 @@ def reverse_receipt(conn: sqlite3.Connection, movement_id: int) -> StockMovement
         ).fetchone()
 
         if newer_receipt is not None:
-            # Repair chain link so reversing newer_receipt later will not restore orig's reversed cost
-            if (
-                orig["previous_unit_cost"] is not None
-                and newer_receipt["previous_unit_cost"] is not None
-                and abs(float(newer_receipt["previous_unit_cost"]) - float(orig["unit_cost"])) <= 1e-6
-            ):
-                conn.execute(
-                    "UPDATE stock_movements SET previous_unit_cost = ? WHERE id = ?",
-                    (float(orig["previous_unit_cost"]), int(newer_receipt["id"])),
-                )
+            # Repair the earliest newer receipt that actually recorded a previous_unit_cost
+            # (skipping interleaved backdated receipts whose previous_unit_cost is NULL).
+            if orig["previous_unit_cost"] is not None:
+                newer_applied = conn.execute(
+                    """
+                    SELECT id, previous_unit_cost FROM stock_movements
+                    WHERE item_id = ? AND movement_type = 'receipt' AND is_reversed = 0
+                      AND COALESCE(reference_type, '') != 'initial'
+                      AND previous_unit_cost IS NOT NULL
+                      AND (occurred_at > ? OR (occurred_at = ? AND id > ?))
+                    ORDER BY occurred_at ASC, id ASC
+                    LIMIT 1
+                    """,
+                    (orig["item_id"], orig["occurred_at"], orig["occurred_at"], movement_id),
+                ).fetchone()
+                if (
+                    newer_applied is not None
+                    and abs(float(newer_applied["previous_unit_cost"]) - float(orig["unit_cost"])) <= 1e-6
+                ):
+                    conn.execute(
+                        "UPDATE stock_movements SET previous_unit_cost = ? WHERE id = ?",
+                        (float(orig["previous_unit_cost"]), int(newer_applied["id"])),
+                    )
         else:
             price_matches_receipt = abs(float(item["purchase_price"]) - float(orig["unit_cost"])) <= 1e-6
             if price_matches_receipt:
-                if (
-                    prev_receipt is not None
-                    and prev_receipt["previous_unit_cost"] is None
-                    and int(prev_receipt["id"]) > int(orig["id"])
-                ):
-                    # A backdated receipt created after orig now becomes the latest active receipt
+                if prev_receipt is not None and prev_receipt["previous_unit_cost"] is None:
+                    # An earlier backdated receipt now becomes the latest active receipt and inherits
+                    # the pre-receipt baseline so reversing it later still restores the true baseline.
                     restored_cost = float(prev_receipt["unit_cost"])
                     if orig["previous_unit_cost"] is not None:
                         conn.execute(
@@ -584,27 +652,37 @@ def reverse_receipt(conn: sqlite3.Connection, movement_id: int) -> StockMovement
             ).fetchone()
 
             if newer_sale is not None:
-                if (
-                    int(orig["sale_price_applied"]) == 1
-                    and int(newer_sale["sale_price_applied"]) == 1
-                    and newer_sale["previous_sale_price"] is not None
-                    and abs(float(newer_sale["previous_sale_price"]) - float(orig["sale_price_snapshot"])) <= 1e-6
-                ):
-                    conn.execute(
-                        "UPDATE stock_movements SET previous_sale_price = ? WHERE id = ?",
-                        (orig["previous_sale_price"], int(newer_sale["id"])),
-                    )
+                if int(orig["sale_price_applied"]) == 1:
+                    newer_applied_sale = conn.execute(
+                        """
+                        SELECT id, previous_sale_price FROM stock_movements
+                        WHERE item_id = ? AND movement_type = 'receipt' AND is_reversed = 0
+                          AND COALESCE(reference_type, '') != 'initial'
+                          AND sale_price_snapshot IS NOT NULL
+                          AND sale_price_applied = 1
+                          AND (occurred_at > ? OR (occurred_at = ? AND id > ?))
+                        ORDER BY occurred_at ASC, id ASC
+                        LIMIT 1
+                        """,
+                        (orig["item_id"], orig["occurred_at"], orig["occurred_at"], movement_id),
+                    ).fetchone()
+                    if (
+                        newer_applied_sale is not None
+                        and newer_applied_sale["previous_sale_price"] is not None
+                        and abs(float(newer_applied_sale["previous_sale_price"]) - float(orig["sale_price_snapshot"]))
+                        <= 1e-6
+                    ):
+                        conn.execute(
+                            "UPDATE stock_movements SET previous_sale_price = ? WHERE id = ?",
+                            (orig["previous_sale_price"], int(newer_applied_sale["id"])),
+                        )
             else:
                 sale_matches = (
                     item["sale_price"] is not None
                     and abs(float(item["sale_price"]) - float(orig["sale_price_snapshot"])) <= 1e-6
                 )
                 if sale_matches:
-                    if (
-                        prev_sale is not None
-                        and int(prev_sale["sale_price_applied"]) == 0
-                        and int(prev_sale["id"]) > int(orig["id"])
-                    ):
+                    if prev_sale is not None and int(prev_sale["sale_price_applied"]) == 0:
                         restored_sale = float(prev_sale["sale_price_snapshot"])
                         if int(orig["sale_price_applied"]) == 1:
                             conn.execute(

@@ -16,6 +16,7 @@ import ctypes
 import errno
 import json
 import os
+import queue
 import socket
 import subprocess
 import sys
@@ -51,6 +52,7 @@ from scripts.updater import (
     is_environment_ready,
     is_ssh_remote_url,
 )
+from scripts.updater import _read_dotenv_values as _updater_read_dotenv_values
 
 STRINGS: dict[str, dict[str, str]] = {
     "uk": {
@@ -167,35 +169,16 @@ STRINGS: dict[str, dict[str, str]] = {
 
 
 def _read_dotenv_values() -> dict[str, str]:
-    values: dict[str, str] = {}
-    env_file = ROOT_DIR / ".env"
-    if not env_file.exists():
-        return values
-    try:
-        for raw_line in env_file.read_text(encoding="utf-8-sig").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            val = v.strip()
-            if val and val[0] in ('"', "'") and val[-1:] == val[0] and len(val) >= 2:
-                val = val[1:-1]
-            else:
-                if " #" in val:
-                    val = val.split(" #", 1)[0].strip()
-                elif "\t#" in val:
-                    val = val.split("\t#", 1)[0].strip()
-            values[k.strip().upper()] = val
-    except OSError:
-        pass
-    return values
+    return _updater_read_dotenv_values(ROOT_DIR)
 
 
 def _get_host_and_port() -> tuple[str, int]:
     dotenv = _read_dotenv_values()
     host = os.environ.get("SHOPMONITOR_HOST", dotenv.get("SHOPMONITOR_HOST", "127.0.0.1")).strip()
-    if host in ("0.0.0.0", "::", ""):
+    if host in ("0.0.0.0", ""):
         host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
     raw_port = os.environ.get("SHOPMONITOR_PORT", dotenv.get("SHOPMONITOR_PORT", "8000")).strip()
     try:
         port = int(raw_port)
@@ -205,14 +188,21 @@ def _get_host_and_port() -> tuple[str, int]:
 
 
 def _is_port_in_use(host: str, port: int) -> bool:
-    """Return True if another process already holds host:port (fast bind probe on Windows & POSIX)."""
-    probe_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    busy_errnos = {errno.EADDRINUSE, 10048, 10013}
+    """Return True if another process already holds host:port (Windows & POSIX safe)."""
+    if host in ("0.0.0.0", ""):
+        probe_host = "127.0.0.1"
+    elif host == "::":
+        probe_host = "::1"
+    else:
+        probe_host = host
+
+    busy_errnos = {errno.EADDRINUSE, errno.EACCES, 10048, 10013}
+    busy_winerrors = {10048, 10013}
     targets: list[tuple[int, str]]
     if ":" in probe_host:
         targets = [(socket.AF_INET6, probe_host)]
     else:
-        targets = [(socket.AF_INET, probe_host), (socket.AF_INET, "0.0.0.0")]
+        targets = [(socket.AF_INET, probe_host)]
         if probe_host.lower() == "localhost":
             targets.append((socket.AF_INET6, "::1"))
 
@@ -223,9 +213,30 @@ def _is_port_in_use(host: str, port: int) -> bool:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                 sock.bind((addr, port))
         except OSError as exc:
-            if exc.errno in busy_errnos:
+            if exc.errno in busy_errnos or getattr(exc, "winerror", None) in busy_winerrors:
                 return True
-    return False
+
+    # Catch wildcard listeners (0.0.0.0 / ::) on POSIX or permissive sockets without probing 0.0.0.0 directly
+    try:
+        with socket.create_connection((probe_host, port), timeout=0.06):
+            return True
+    except OSError:
+        return False
+
+
+def _truncate_popup_error(text: str, max_lines: int = 25, max_chars: int = 1800) -> str:
+    cleaned = text.strip()
+    lines = cleaned.splitlines()
+    truncated = False
+    if len(lines) > max_lines:
+        cleaned = "\n".join(lines[-max_lines:])
+        truncated = True
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[-max_chars:]
+        truncated = True
+    if truncated:
+        return f"...\n{cleaned}"
+    return cleaned
 
 
 def _create_windows_kill_on_close_job() -> int | None:
@@ -234,6 +245,18 @@ def _create_windows_kill_on_close_job() -> int | None:
         return None
     try:
         kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        kernel32.SetInformationJobObject.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
             return None
@@ -266,9 +289,9 @@ def _create_windows_kill_on_close_job() -> int | None:
 
         info = _EXTENDED_LIMIT()
         info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        ok = kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        ok = kernel32.SetInformationJobObject(ctypes.c_void_p(job), 9, ctypes.byref(info), ctypes.sizeof(info))
         if not ok:
-            kernel32.CloseHandle(job)
+            kernel32.CloseHandle(ctypes.c_void_p(job))
             return None
         return int(job)
     except Exception:
@@ -281,7 +304,10 @@ def _assign_process_to_job(job_handle: int | None, proc: subprocess.Popen[str]) 
     with contextlib.suppress(Exception):
         handle = getattr(proc, "_handle", None)
         if handle:
-            ctypes.windll.kernel32.AssignProcessToJobObject(ctypes.c_void_p(job_handle), ctypes.c_void_p(int(handle)))
+            kernel32 = ctypes.windll.kernel32
+            kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+            kernel32.AssignProcessToJobObject(ctypes.c_void_p(job_handle), ctypes.c_void_p(int(handle)))
 
 
 class _TeeLogStream:
@@ -338,13 +364,16 @@ class ShopMonitorLauncher:
         self.server_proc: subprocess.Popen[str] | None = None
         self.server_ready: bool = False
         self._stopping_procs: set[subprocess.Popen[str]] = set()
+        self._stopped_by_user: bool = False
         self._closing: bool = False
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._job_handle: int | None = _create_windows_kill_on_close_job()
         self._orig_stdout = sys.stdout
         self._orig_stderr = sys.stderr
         self._orig_thread_excepthook = threading.excepthook
         self.busy_mode: str | None = None  # "install" | "update" | None
-        # Remote status: idle | checking | up_to_date | available | check_failed | updated | ssh_disabled | error
+        # Remote status: idle | checking | up_to_date | available | check_failed | updated | ssh_disabled
+        #                | error | install_error
         self.remote_status: str = "idle"
         self.remote_commits_behind: int = 0
         self.remote_short_commit: str = ""
@@ -374,6 +403,7 @@ class ShopMonitorLauncher:
         sys.stdout = _TeeLogStream(self._log, self._orig_stdout)  # type: ignore[assignment]
         sys.stderr = _TeeLogStream(self._log, self._orig_stderr)  # type: ignore[assignment]
         threading.excepthook = self._handle_thread_exception
+        self.root.after(30, self._drain_ui_queue)
 
         self._refresh_texts()
         self._log(f"ShopMonitor v{self._cached_version} ({self._cached_commit})")
@@ -411,8 +441,23 @@ class ShopMonitorLauncher:
     def _ui_call(self, fn: Callable[[], None]) -> None:
         if self._closing:
             return
-        with contextlib.suppress(RuntimeError, tk.TclError):
-            self.root.after(0, fn)
+        self._ui_queue.put(fn)
+
+    def _drain_ui_queue(self) -> None:
+        if self._closing:
+            return
+        for _ in range(100):
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception as exc:
+                self._handle_tk_exception(type(exc), exc, exc.__traceback__)
+        if not self._closing:
+            with contextlib.suppress(RuntimeError, tk.TclError):
+                self.root.after(30, self._drain_ui_queue)
 
     def t(self, key: str) -> str:
         return STRINGS[self.lang].get(key, key)
@@ -626,10 +671,15 @@ class ShopMonitorLauncher:
 
     def _apply_idle_status(self, installed: bool) -> None:
         if not installed:
-            self.status_lbl.config(text=self.t("statusNeedsInstall"), fg="#9a5b13")
+            if self.remote_status == "install_error":
+                self.status_lbl.config(text=self.t("installFailed"), fg="#b42318")
+            else:
+                self.status_lbl.config(text=self.t("statusNeedsInstall"), fg="#9a5b13")
             return
 
-        if self.remote_status == "checking":
+        if self._stopped_by_user:
+            self.status_lbl.config(text=self.t("statusStopped"), fg="#6e6357")
+        elif self.remote_status == "checking":
             self.status_lbl.config(text=self.t("statusChecking"), fg="#6e6357")
         elif self.remote_status == "up_to_date":
             self.status_lbl.config(text=f"✓ {self.t('statusUpToDate')}", fg="#246c49")
@@ -642,6 +692,8 @@ class ShopMonitorLauncher:
             self.status_lbl.config(text=self.t("statusSshDisabled"), fg="#9a5b13")
         elif self.remote_status == "check_failed":
             self.status_lbl.config(text=self.t("statusCheckFailed"), fg="#9a5b13")
+        elif self.remote_status == "install_error":
+            self.status_lbl.config(text=self.t("installFailed"), fg="#b42318")
         elif self.remote_status == "error":
             self.status_lbl.config(text=self.t("updateFailed"), fg="#b42318")
         else:
@@ -729,7 +781,12 @@ class ShopMonitorLauncher:
             )
             if self.open_btn.winfo_ismapped():
                 self.open_btn.pack_forget()
-            if not is_busy:
+            if is_busy:
+                self.status_lbl.config(
+                    text=self.t("statusInstalling" if self.busy_mode == "install" else "statusUpdating"),
+                    fg="#9a5b13",
+                )
+            else:
                 self._apply_idle_status(installed)
 
         # Show/hide SSH remote notice banner
@@ -902,6 +959,7 @@ class ShopMonitorLauncher:
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
         self.server_ready = False
+        self._stopped_by_user = False
         host, port = _get_host_and_port()
         url = self._browser_url(host, port)
         # Check if something is already bound to host:port before spawning uvicorn
@@ -1004,8 +1062,8 @@ class ShopMonitorLauncher:
         was_ready = self.server_ready
         self.server_proc = None
         self.server_ready = False
+        self._stopped_by_user = was_stopping
         self._db_status = get_database_status()
-        self.status_lbl.config(text=self.t("statusStopped"), fg="#6e6357")
         self._refresh_texts()
 
         if was_stopping:
@@ -1026,7 +1084,9 @@ class ShopMonitorLauncher:
 
     def _stop_server(self) -> None:
         proc = self.server_proc
+        stopped_active = False
         if proc and proc.poll() is None:
+            stopped_active = True
             self._stopping_procs.add(proc)
             self._log("Stopping server...")
             if os.name == "nt":
@@ -1053,7 +1113,10 @@ class ShopMonitorLauncher:
                     proc.kill()
         self.server_proc = None
         self.server_ready = False
-        self.status_lbl.config(text=self.t("statusStopped"), fg="#6e6357")
+        if stopped_active:
+            self._stopped_by_user = True
+            self._log("Server stopped.")
+        self._db_status = get_database_status()
         self._refresh_texts()
 
     def _on_install_or_update(self) -> None:
@@ -1066,11 +1129,8 @@ class ShopMonitorLauncher:
         mode = "install" if not is_environment_ready() else "update"
         if mode == "update" and self.ssh_remote:
             return
+        self._stopped_by_user = False
         self.busy_mode = mode
-        self.status_lbl.config(
-            text=self.t("statusInstalling" if mode == "install" else "statusUpdating"),
-            fg="#9a5b13",
-        )
         self._refresh_texts()
 
         def worker() -> None:
@@ -1098,14 +1158,10 @@ class ShopMonitorLauncher:
                 self._cached_commit = new_sha
                 self._db_status = new_db_status
                 if error_msg is not None:
-                    self.remote_status = "error"
+                    self.remote_status = "install_error" if mode == "install" else "error"
                     self._refresh_texts()
-                    self.status_lbl.config(
-                        text=self.t("installFailed" if mode == "install" else "updateFailed"),
-                        fg="#b42318",
-                    )
                     popup_title = self.t("popupInstallErrorTitle" if mode == "install" else "popupErrorTitle")
-                    messagebox.showerror(popup_title, error_msg, parent=self.root)
+                    messagebox.showerror(popup_title, _truncate_popup_error(error_msg), parent=self.root)
                     return
 
                 assert result is not None
@@ -1194,6 +1250,14 @@ def _reexec_outside_venv_if_possible() -> None:
             return
         env = os.environ.copy()
         env["SHOPMONITOR_REEXEC"] = "1"
+        env.pop("VIRTUAL_ENV", None)
+        venv_scripts_norm = str((venv_dir / "Scripts").resolve()).lower()
+        if "PATH" in env:
+            env["PATH"] = os.pathsep.join(
+                entry
+                for entry in env["PATH"].split(os.pathsep)
+                if entry and entry.rstrip("\\/").lower() != venv_scripts_norm
+            )
         subprocess.Popen([str(standalone), str(Path(__file__).resolve()), *sys.argv[1:]], cwd=str(ROOT_DIR), env=env)
         sys.exit(0)
     except Exception:

@@ -13,6 +13,7 @@ import {
   useUpdateItem,
 } from "../lib/queries";
 import { formatNumber } from "../lib/format";
+import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
 import type { Item, ItemType } from "../types/api";
@@ -64,10 +65,14 @@ function ItemModalForm({
   const deleteItem = useDeleteItem();
   const createPackage = useCreatePackage();
   const deletePackage = useDeletePackage();
-  const { data: existingPackages = [] } = usePackages(
-    item ? { item_id: item.id } : {},
-    { enabled: Boolean(item) },
+  const [createdItem, setCreatedItem] = useState<Item | null>(null);
+  const effectiveItem = item ?? createdItem;
+
+  const { data: fetchedPackages } = usePackages(
+    effectiveItem ? { item_id: effectiveItem.id } : {},
+    { enabled: Boolean(effectiveItem) },
   );
+  const existingPackages = fetchedPackages ?? effectiveItem?.packages ?? [];
 
   const initType = item ? item.item_type : (initialValues?.item_type ?? "ingredient");
   const initUnit = item
@@ -104,16 +109,18 @@ function ItemModalForm({
   const [stagedPackages, setStagedPackages] = useState<StagedPackage[]>([]);
   const [pendingDeletePkgIds, setPendingDeletePkgIds] = useState<number[]>([]);
 
-  const isEdit = Boolean(item);
+  const isEdit = Boolean(effectiveItem);
   const isUtility = itemType === "utility";
   const sym = settings?.currency_symbol || "$";
   const currentUnit = unitPreset === "__custom" ? customUnit.trim() : unitPreset;
-  const itemPackages = item ? existingPackages.filter((p) => p.item_id === item.id) : [];
+  const itemPackages = effectiveItem
+    ? existingPackages.filter((p) => p.item_id === effectiveItem.id)
+    : [];
   const visibleExistingPackages = itemPackages.filter(
     (p) => !pendingDeletePkgIds.includes(p.id),
   );
-  const initialStockStr = item ? String(item.current_stock) : "0";
-  const initialPurchaseStr = item ? String(item.purchase_price) : "0";
+  const initialStockStr = effectiveItem ? String(effectiveItem.current_stock) : "0";
+  const initialPurchaseStr = effectiveItem ? String(effectiveItem.purchase_price) : "0";
 
   const handleAddInlinePackage = () => {
     const cleaned = newPkgName.trim();
@@ -161,14 +168,23 @@ function ItemModalForm({
     e.preventDefault();
     const cleanedName = name.trim();
     const unit = unitPreset === "__custom" ? customUnit.trim() : unitPreset;
-    if (!cleanedName || !unit) {
+    if (!cleanedName) {
       pushToast(t("val.nonEmptyName"), "error");
       return;
     }
+    if (!unit) {
+      pushToast(t("val.nonEmptyUnit"), "error");
+      return;
+    }
 
-    const stockChanged = !isEdit || (!isUtility && currentStock.trim() !== initialStockStr);
+    const stockRaw = currentStock.trim();
+    if (!isUtility && isEdit && stockRaw === "") {
+      pushToast(t("val.validStock"), "error");
+      return;
+    }
+    const stockChanged = !isEdit || (!isUtility && stockRaw !== initialStockStr);
     const purchaseChanged = !isEdit || purchasePrice.trim() !== initialPurchaseStr;
-    const stockNum = isUtility ? 0 : Number(currentStock || 0);
+    const stockNum = isUtility ? 0 : stockRaw === "" ? 0 : Number(stockRaw);
     const minStockNum = isUtility ? 0 : Number(minStock || 0);
     const purchaseRaw = purchasePrice.trim();
     const purchaseNum = purchaseRaw === "" ? NaN : Number(purchaseRaw);
@@ -190,9 +206,9 @@ function ItemModalForm({
     try {
       let saved: Item;
       let pkgFailed = false;
-      if (isEdit && item) {
+      if (isEdit && effectiveItem) {
         saved = await updateItem.mutateAsync({
-          id: item.id,
+          id: effectiveItem.id,
           body: {
             name: cleanedName,
             item_type: itemType,
@@ -220,19 +236,25 @@ function ItemModalForm({
           notes: notes.trim(),
         });
       }
-      // Apply staged package deletions & additions atomically after item save (Cancel discards all)
+      // Apply staged package deletions & additions after item save; preserve only failed operations if any fail
       if (!isUtility) {
+        const remainingDeleteIds: number[] = [];
         for (const pkgId of pendingDeletePkgIds) {
           try {
             await deletePackage.mutateAsync(pkgId);
           } catch (pkgErr) {
             pkgFailed = true;
+            remainingDeleteIds.push(pkgId);
             pushToast(
-              pkgErr instanceof Error ? pkgErr.message : String(pkgErr),
+              localizeErrorMessage(
+                pkgErr instanceof Error ? pkgErr.message : String(pkgErr),
+                lang,
+              ),
               "error",
             );
           }
         }
+        const remainingStaged: StagedPackage[] = [];
         for (const sp of stagedPackages) {
           try {
             await createPackage.mutateAsync({
@@ -242,31 +264,48 @@ function ItemModalForm({
             });
           } catch (pkgErr) {
             pkgFailed = true;
+            remainingStaged.push(sp);
             pushToast(
-              pkgErr instanceof Error ? pkgErr.message : String(pkgErr),
+              localizeErrorMessage(
+                pkgErr instanceof Error ? pkgErr.message : String(pkgErr),
+                lang,
+              ),
               "error",
             );
           }
         }
+        setPendingDeletePkgIds(remainingDeleteIds);
+        setStagedPackages(remainingStaged);
       }
-      if (!pkgFailed) {
-        pushToast(t("toast.saved"), "success");
+      if (pkgFailed) {
+        if (!item) {
+          setCreatedItem(saved);
+        }
+        pushToast(t("itemModal.pkgSavePartialFail"), "error");
+        return;
       }
+      pushToast(t("toast.saved"), "success");
       onSaved?.(saved);
       onClose();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
   const handleDelete = async () => {
-    if (!item || !window.confirm(t("common.confirmDelete"))) return;
+    if (!effectiveItem || !window.confirm(t("common.confirmDelete"))) return;
     try {
-      await deleteItem.mutateAsync(item.id);
+      await deleteItem.mutateAsync(effectiveItem.id);
       pushToast(t("toast.deleted"), "success");
       onClose();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -306,8 +345,13 @@ function ItemModalForm({
               onChange={(e) => {
                 const next = e.target.value as ItemType;
                 setItemType(next);
-                if (next === "utility" && unitPreset === "g") {
-                  setUnitPreset("portion");
+                if (next === "utility") {
+                  if (unitPreset === "g") {
+                    setUnitPreset("portion");
+                  }
+                  setStagedPackages([]);
+                  setNewPkgName("");
+                  setNewPkgQty("");
                 }
               }}
               className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
@@ -351,12 +395,12 @@ function ItemModalForm({
                   required
                   value={customUnit}
                   onChange={(e) => setCustomUnit(e.target.value)}
-                  placeholder="kg..."
+                  placeholder={t("itemModal.unitPlaceholder")}
                   className="h-9 w-24 rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
                 />
               )}
             </div>
-            {isEdit && item && visibleExistingPackages.length > 0 && currentUnit && currentUnit !== item.unit && (
+            {isEdit && effectiveItem && visibleExistingPackages.length > 0 && currentUnit && currentUnit !== effectiveItem.unit && (
               <p className="mt-1.5 text-[11px] font-medium text-amber-700">
                 {t("itemModal.unitChangeWarn")}
               </p>
@@ -379,7 +423,7 @@ function ItemModalForm({
                   {t("itemModal.stock")}
                 </label>
                 <DecimalInput
-                  allowNegative={Boolean(isEdit && item && item.current_stock < 0)}
+                  allowNegative={Boolean(isEdit && effectiveItem && effectiveItem.current_stock < 0)}
                   value={currentStock}
                   onValueChange={setCurrentStock}
                   className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
@@ -437,7 +481,7 @@ function ItemModalForm({
               {visibleExistingPackages.length + stagedPackages.length > 0 && (
                 <div className="mb-2.5 flex flex-wrap gap-1.5">
                   {isEdit &&
-                    item &&
+                    effectiveItem &&
                     visibleExistingPackages.map((pkg) => (
                       <span
                         key={pkg.id}
@@ -446,7 +490,7 @@ function ItemModalForm({
                         <span>{pkg.name}</span>
                         <span className="text-stone-400">
                           = {formatNumber(pkg.quantity_in_base, lang)}{" "}
-                          {unitLabel(item.unit)}
+                          {unitLabel(effectiveItem.unit)}
                         </span>
                         <button
                           type="button"
@@ -490,13 +534,25 @@ function ItemModalForm({
                 <input
                   value={newPkgName}
                   onChange={(e) => setNewPkgName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleAddInlinePackage();
+                    }
+                  }}
                   placeholder={t("pkg.namePlaceholder")}
                   className="h-8 min-w-[160px] flex-1 rounded-lg border border-stone-300 bg-white px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
                 />
                 <DecimalInput
                   value={newPkgQty}
                   onValueChange={setNewPkgQty}
-                  placeholder={`${t("pkg.size")} (${currentUnit ? unitLabel(currentUnit) : "ml"})`}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleAddInlinePackage();
+                    }
+                  }}
+                  placeholder={`${t("pkg.size")} (${currentUnit ? unitLabel(currentUnit) : unitLabel("ml")})`}
                   className="h-8 w-36 rounded-lg border border-stone-300 bg-white px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
                 />
                 <button
@@ -522,12 +578,24 @@ function ItemModalForm({
               <DecimalInput
                 value={packQty}
                 onValueChange={setPackQty}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleApplyPack();
+                  }
+                }}
                 placeholder={`${t("itemModal.packQty")} (1000)`}
                 className="h-8 w-40 rounded-lg border border-stone-300 bg-white px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
               />
               <DecimalInput
                 value={packTotal}
                 onValueChange={setPackTotal}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleApplyPack();
+                  }
+                }}
                 placeholder={`${t("itemModal.packTotal")} (${sym})`}
                 className="h-8 w-36 rounded-lg border border-stone-300 bg-white px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
               />

@@ -219,7 +219,7 @@ def test_remote_commit_comparison_and_update_with_backup_and_migration(
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "diff" in cmd and "--name-only" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout="app/main.py\n", stderr="")
-        if cmd[:3] == ["git", "pull", "--ff-only"]:
+        if cmd[:3] == ["git", "merge", "--ff-only"]:
             state["pulled"] = True
             return subprocess.CompletedProcess(cmd, 0, stdout="Updating...\n", stderr="")
         if len(cmd) >= 3 and "init_db()" in cmd[2]:
@@ -422,7 +422,7 @@ def test_database_status_detection_and_launcher_labels(tmp_path: Path) -> None:
     assert st_ok.current_revision == HEAD_REVISION
     assert st_ok.pending_count == 0
 
-    # 4. Legacy pre-Alembic DB -> upgrade_required
+    # 4. Untracked DB without alembic_version -> error (legacy pre-Alembic adoption removed)
     legacy_db = tmp_path / "legacy_status.db"
     conn = sqlite3.connect(str(legacy_db))
     try:
@@ -431,8 +431,21 @@ def test_database_status_detection_and_launcher_labels(tmp_path: Path) -> None:
     finally:
         conn.close()
     st_legacy = get_database_status(ROOT_DIR, db_path=legacy_db)
-    assert st_legacy.state == "upgrade_required"
-    assert st_legacy.current_revision == "legacy"
+    assert st_legacy.state == "error"
+    assert st_legacy.current_revision == "untracked"
+
+    # 4b. Unknown/future revision in alembic_version -> error (never misreported as upgrade_required)
+    future_db = tmp_path / "future_status.db"
+    init_db(future_db)
+    fconn = sqlite3.connect(str(future_db))
+    try:
+        fconn.execute("UPDATE alembic_version SET version_num = '9999_future_schema'")
+        fconn.commit()
+    finally:
+        fconn.close()
+    st_future = get_database_status(ROOT_DIR, db_path=future_db)
+    assert st_future.state == "error"
+    assert "newer or unknown" in st_future.error.lower()
 
     # 5. Corrupt non-SQLite file -> error
     bad_db = tmp_path / "corrupt.db"
@@ -465,3 +478,249 @@ def test_database_status_detection_and_launcher_labels(tmp_path: Path) -> None:
     inst._apply_db_status()
     assert str(recorded["title"]["text"]) == f"База даних ({head_short})"
     assert "Актуальна" in str(recorded["status"]["text"])
+
+
+def test_round3_updater_launcher_shortcut_and_set_version_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import queue
+    import socket
+    import sqlite3
+
+    import app.cli as cli_mod
+    import scripts.create_shortcut as sc_mod
+    import scripts.launcher as launcher_mod
+    from scripts.set_version import check_versions, set_version
+    from scripts.updater import (
+        _apply_post_pull_steps,
+        _read_dotenv_values,
+        _resolve_db_path,
+        _sync_python_env,
+    )
+
+    # 1. C2: _apply_post_pull_steps builds frontend BEFORE running DB migrations
+    fake_root = tmp_path / "order_check"
+    (fake_root / ".venv" / "Scripts").mkdir(parents=True)
+    (fake_root / ".venv" / "Scripts" / "python.exe").write_bytes(b"")
+    (fake_root / "frontend" / "dist").mkdir(parents=True)
+    (fake_root / "frontend" / "package.json").write_text("{}", encoding="utf-8")
+    (fake_root / "frontend" / "dist" / "index.html").write_text("OLD", encoding="utf-8")
+    call_order: list[str] = []
+
+    def fail_frontend(**_kw: object) -> None:
+        call_order.append("frontend")
+        raise RuntimeError("npm build crashed")
+
+    def mark_migrations(**_kw: object) -> None:
+        call_order.append("migrations")
+
+    monkeypatch.setattr("scripts.updater._build_frontend_bundle", fail_frontend)
+    monkeypatch.setattr("scripts.updater._run_migrations", mark_migrations)
+    with pytest.raises(RuntimeError, match="npm build crashed"):
+        _apply_post_pull_steps({"frontend/src/App.tsx"}, log=lambda _: None, root_dir=fake_root)
+    assert call_order == ["frontend"]  # migrations never ran!
+    assert (fake_root / "frontend" / "dist" / "index.html").read_text(encoding="utf-8") == "OLD"
+
+    # 2. C2 rollback restores pre-update DB backup if post-pull step mutates DB then fails
+    db_file = tmp_path / "rollback.db"
+    monkeypatch.setattr(settings, "db_path", db_file)
+    init_db(db_file)
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('rollback_marker', 'before') "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    local_sha = "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    remote_sha = "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    reset_cmds: list[list[str]] = []
+
+    def fake_git(
+        cmd: list[str],
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        *,
+        log: object = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["git", "remote", "get-url"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/Neketek/ShopMonitor.git\n", stderr="")
+        if cmd[:2] == ["git", "fetch"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd == ["git", "rev-parse", "--short", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="1111111\n", stderr="")
+        if cmd == ["git", "rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{local_sha}\n", stderr="")
+        if cmd == ["git", "rev-parse", "origin/main"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{remote_sha}\n", stderr="")
+        if cmd[:3] == ["git", "rev-list", "--count"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="1\n", stderr="")
+        if cmd[:3] == ["git", "symbolic-ref", "--short"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="main\n", stderr="")
+        if cmd[:2] == ["git", "status"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "diff" in cmd and "--name-only" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="app/main.py\n", stderr="")
+        if cmd[:3] == ["git", "merge", "--ff-only"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:3] == ["git", "reset", "--hard"]:
+            reset_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    def mutate_db_then_fail(_changed: set[str], **_kw: object) -> None:
+        mconn = sqlite3.connect(str(db_file))
+        try:
+            mconn.execute("UPDATE app_settings SET value = 'mutated_after_pull' WHERE key = 'rollback_marker'")
+            mconn.commit()
+        finally:
+            mconn.close()
+        raise RuntimeError("post-pull exploded")
+
+    monkeypatch.setattr("scripts.updater._run", fake_git)
+    monkeypatch.setattr("scripts.updater._apply_post_pull_steps", mutate_db_then_fail)
+    with pytest.raises(RuntimeError, match="post-pull exploded"):
+        check_or_update(apply_update=True, log=lambda _: None)
+    assert reset_cmds == [["git", "reset", "--hard", local_sha]]
+    vconn = sqlite3.connect(str(db_file))
+    try:
+        marker = vconn.execute("SELECT value FROM app_settings WHERE key = 'rollback_marker'").fetchone()[0]
+        assert marker == "before"
+    finally:
+        vconn.close()
+
+    # 3. L4 + M11: _read_dotenv_values handles quoted values with trailing # comments; _resolve_db_path respects it
+    env_root = tmp_path / "env_root"
+    env_root.mkdir()
+    (env_root / ".env").write_text(
+        'SHOPMONITOR_DB_PATH="data/custom.db" # comment after quote\nSHOPMONITOR_HOST="::" # ipv6\n',
+        encoding="utf-8",
+    )
+    parsed_env = _read_dotenv_values(env_root)
+    assert parsed_env["SHOPMONITOR_DB_PATH"] == "data/custom.db"
+    assert parsed_env["SHOPMONITOR_HOST"] == "::"
+    assert _resolve_db_path(env_root) == (env_root / "data" / "custom.db").resolve()
+
+    # 4. M15: _sync_python_env does not treat .tools/python/.lock as an installed Python
+    lock_root = tmp_path / "lock_only"
+    (lock_root / ".venv" / "Scripts").mkdir(parents=True)
+    (lock_root / ".venv" / "Scripts" / "python.exe").write_bytes(b"")
+    (lock_root / ".tools" / "python").mkdir(parents=True)
+    (lock_root / ".tools" / "python" / ".lock").write_text("", encoding="utf-8")
+    (lock_root / ".tools" / "uv").mkdir(parents=True)
+    (lock_root / ".tools" / "uv" / "uv.exe").write_bytes(b"")
+    installed_local_py = []
+    monkeypatch.setattr("scripts.updater.ensure_local_python", lambda *a, **k: installed_local_py.append(True))
+    monkeypatch.setattr(
+        "scripts.updater._run",
+        lambda cmd, cwd=None, env=None, *, log=None: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+    _sync_python_env(log=lambda _: None, root_dir=lock_root, force_managed=False)
+    assert installed_local_py == []
+
+    # 5. H14: IPv6 "::" maps to "::1" in both launcher and cli, and WSAEACCES (10013) is detected
+    monkeypatch.setenv("SHOPMONITOR_HOST", "::")
+    monkeypatch.setenv("SHOPMONITOR_PORT", "8085")
+    assert launcher_mod._get_host_and_port() == ("::1", 8085)
+    assert cli_mod._format_browser_url("::", 8085) == "http://[::1]:8085"
+
+    class _WinAccessDeniedSocket:
+        def __enter__(self) -> _WinAccessDeniedSocket:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def setsockopt(self, *args: object) -> None:
+            return None
+
+        def bind(self, _addr: object) -> None:
+            err = PermissionError(13, "Permission denied")
+            err.winerror = 10013
+            raise err
+
+    monkeypatch.setattr(socket, "socket", lambda *a, **k: _WinAccessDeniedSocket())
+    assert launcher_mod._is_port_in_use("127.0.0.1", 8085) is True
+
+    # 6. H13: launcher _ui_call enqueues onto _ui_queue without touching root.after from worker thread
+    inst = launcher_mod.ShopMonitorLauncher.__new__(launcher_mod.ShopMonitorLauncher)
+    inst._closing = False
+    inst._ui_queue = queue.SimpleQueue()
+    scheduled: list[int] = []
+    inst.root = type("FakeRoot", (), {"after": lambda self, ms, fn: scheduled.append(ms)})()  # type: ignore[assignment]
+    ran: list[str] = []
+    inst._ui_call(lambda: ran.append("ok"))
+    assert scheduled == []  # worker call did NOT touch Tk root.after
+    inst._drain_ui_queue()
+    assert ran == ["ok"]
+    assert scheduled == [30]
+
+    # 7. M15: create_shortcut.py does not overwrite existing assets/shopmonitor.ico by default
+    existing_ico = tmp_path / "existing.ico"
+    existing_ico.write_bytes(b"SENTINEL_ICO")
+    monkeypatch.setattr(sc_mod, "ICON_PATH", existing_ico)
+    created_paths: list[Path] = []
+    monkeypatch.setattr(
+        sc_mod,
+        "create_windows_shortcut",
+        lambda target, icon=existing_ico: created_paths.append(target) or target,
+    )
+    monkeypatch.setattr("sys.argv", ["create_shortcut.py", "--output", str(tmp_path / "out.lnk")])
+    sc_mod.main()
+    assert existing_ico.read_bytes() == b"SENTINEL_ICO"
+    assert len(created_paths) == 1
+
+    # 8. H9 + M9: set_version.py handles SemVer pre-release vs PEP 440 uv.lock and detects missing entries
+    ver_root = tmp_path / "ver_repo"
+    (ver_root / "app").mkdir(parents=True)
+    (ver_root / "frontend").mkdir(parents=True)
+    (ver_root / "pyproject.toml").write_text(
+        '[project]\nname = "shopmonitor"\nversion = "1.2.0-rc.1"\n', encoding="utf-8"
+    )
+    (ver_root / "app" / "main.py").write_text(
+        'app = FastAPI(\n    version="1.2.0-rc.1",\n)\nSTATUS = {"version": "1.2.0-rc.1"}\n',
+        encoding="utf-8",
+    )
+    (ver_root / "frontend" / "package.json").write_text(
+        json.dumps({"name": "shopmonitor-frontend", "version": "1.2.0-rc.1"}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (ver_root / "frontend" / "package-lock.json").write_text(
+        json.dumps(
+            {"name": "shopmonitor-frontend", "version": "1.2.0-rc.1", "packages": {"": {"version": "1.2.0-rc.1"}}},
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # uv lock normalizes 1.2.0-rc.1 -> 1.2.0rc1 in uv.lock
+    (ver_root / "uv.lock").write_text('[[package]]\nname = "shopmonitor"\nversion = "1.2.0rc1"\n', encoding="utf-8")
+    ok_pre, _ = check_versions(ver_root)
+    assert ok_pre is True
+
+    # Missing version entry fails check_versions (M9)
+    (ver_root / "app" / "main.py").write_text("app = FastAPI()\n", encoding="utf-8")
+    ok_missing, missing_map = check_versions(ver_root)
+    assert ok_missing is False
+    assert "app/main.py (FastAPI)" not in missing_map
+
+    # set_version restores target cleanly
+    (ver_root / "app" / "main.py").write_text(
+        'app = FastAPI(\n    version="1.0.0",\n)\nSTATUS = {"version": "1.0.0"}\n',
+        encoding="utf-8",
+    )
+    set_version("1.3.0", root_dir=ver_root, update_uv_lock=False)
+    (ver_root / "uv.lock").write_text('[[package]]\nname = "shopmonitor"\nversion = "1.3.0"\n', encoding="utf-8")
+    ok_sync, _ = check_versions(ver_root)
+    assert ok_sync is True
+
+    # 9. H11 + H15 + L5: setup.ps1 contains UTF-8 native wrapper, PS 5.1 git capture, and env/CWD finally block
+    setup_text = (ROOT_DIR / "scripts" / "setup.ps1").read_text(encoding="utf-8-sig")
+    assert "Invoke-GitCapture" in setup_text
+    assert '$env:PYTHONUTF8 = "1"' in setup_text
+    assert "$origLocation" in setup_text
+    assert "$savedUvEnv" in setup_text

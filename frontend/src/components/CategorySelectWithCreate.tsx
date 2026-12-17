@@ -1,6 +1,7 @@
-import { useMemo, useState, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { Plus, Check, X } from "lucide-react";
 import { useCategories, useCreateCategory } from "../lib/queries";
+import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
 
@@ -28,7 +29,23 @@ export function CategorySelectWithCreate({
     );
   }, [categories, lang]);
 
+  useEffect(() => {
+    if (!adding) return;
+    const handleEscape = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setAdding(false);
+        setNewName("");
+      }
+    };
+    window.addEventListener("keydown", handleEscape, true);
+    return () => window.removeEventListener("keydown", handleEscape, true);
+  }, [adding]);
+
   const handleCreate = async () => {
+    if (createCategory.isPending) return;
     const cleaned = newName.trim();
     if (!cleaned) return;
     try {
@@ -38,7 +55,10 @@ export function CategorySelectWithCreate({
       setAdding(false);
       pushToast(t("toast.saved"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -72,7 +92,7 @@ export function CategorySelectWithCreate({
           type="button"
           onClick={handleCreate}
           disabled={createCategory.isPending || !newName.trim()}
-          aria-label="Create category"
+          aria-label={t("cat.quickAdd")}
           className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-espresso-700 text-white hover:bg-espresso-800 disabled:opacity-50"
         >
           <Check className="h-4 w-4" />
@@ -83,7 +103,7 @@ export function CategorySelectWithCreate({
             setAdding(false);
             setNewName("");
           }}
-          aria-label="Cancel"
+          aria-label={t("common.cancel")}
           className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-stone-300 bg-white text-stone-500 hover:bg-stone-100"
         >
           <X className="h-4 w-4" />

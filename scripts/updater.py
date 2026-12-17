@@ -28,6 +28,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.request
 import zipfile
 from collections.abc import Callable
@@ -101,6 +103,7 @@ def _format_cmd_for_log(cmd: list[str]) -> str:
 def _subprocess_kwargs(env: dict[str, str] | None = None) -> dict:
     kwargs: dict = {
         "cwd": str(ROOT_DIR),
+        "stdin": subprocess.DEVNULL,
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
@@ -127,20 +130,29 @@ def _run(
     env: dict[str, str] | None = None,
     *,
     log: LogFn | None = None,
+    timeout: float | None = 300.0,
 ) -> subprocess.CompletedProcess[str]:
     child_env = (env if env is not None else os.environ).copy()
+    child_env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    child_env.setdefault("PYTHONUTF8", "1")
+    child_env.setdefault("PYTHONIOENCODING", "utf-8")
     if log is not None:
         child_env.setdefault("PYTHONUNBUFFERED", "1")
-        child_env.setdefault("PYTHONUTF8", "1")
-        child_env.setdefault("PYTHONIOENCODING", "utf-8")
         child_env.setdefault("NO_COLOR", "1")
 
-    kwargs = _subprocess_kwargs(env=child_env if (env is not None or log is not None) else None)
+    kwargs = _subprocess_kwargs(env=child_env)
     if cwd is not None:
         kwargs["cwd"] = str(cwd)
 
     if log is None:
-        return subprocess.run(cmd, **kwargs)
+        try:
+            return subprocess.run(cmd, timeout=timeout, **kwargs)
+        except subprocess.TimeoutExpired as exc:
+            out_txt = exc.stdout if isinstance(exc.stdout, str) else ""
+            err_txt = exc.stderr if isinstance(exc.stderr, str) else ""
+            timeout_msg = f"Command timed out after {int(timeout or 0)}s"
+            combined_err = f"{err_txt.strip()}\n{timeout_msg}".strip()
+            return subprocess.CompletedProcess(cmd, 124, stdout=out_txt, stderr=combined_err)
 
     # Stream merged stdout + stderr live to `log` so the launcher Log window displays real-time output
     kwargs.pop("capture_output", None)
@@ -157,6 +169,21 @@ def _run(
         log(f"ERROR: {err}")
         return subprocess.CompletedProcess(cmd, 127, stdout="", stderr=err)
 
+    timed_out = threading.Event()
+    timer: threading.Timer | None = None
+    if timeout is not None and timeout > 0:
+
+        def _on_timeout() -> None:
+            timed_out.set()
+            with contextlib.suppress(Exception):
+                proc.terminate()
+            with contextlib.suppress(Exception):
+                proc.kill()
+
+        timer = threading.Timer(timeout, _on_timeout)
+        timer.daemon = True
+        timer.start()
+
     assert proc.stdout is not None
     try:
         for raw_line in proc.stdout:
@@ -165,8 +192,14 @@ def _run(
                 output_lines.append(cleaned)
                 log(cleaned)
     finally:
+        if timer is not None:
+            timer.cancel()
         proc.stdout.close()
     returncode = proc.wait()
+    if timed_out.is_set():
+        timeout_msg = f"Command timed out after {int(timeout or 0)}s."
+        log(f"ERROR: {timeout_msg}")
+        return subprocess.CompletedProcess(cmd, 124, stdout="\n".join(output_lines), stderr=timeout_msg)
     if returncode != 0:
         log(f"Command exited with code {returncode}.")
     return subprocess.CompletedProcess(cmd, returncode, stdout="\n".join(output_lines), stderr="")
@@ -219,8 +252,13 @@ def _read_dotenv_values(root_dir: Path = ROOT_DIR) -> dict[str, str]:
                 continue
             k, v = line.split("=", 1)
             val = v.strip()
-            if val and val[0] in ('"', "'") and val[-1:] == val[0] and len(val) >= 2:
-                val = val[1:-1]
+            if val and val[0] in ('"', "'"):
+                quote = val[0]
+                end_idx = val.find(quote, 1)
+                if end_idx != -1:
+                    trailing = val[end_idx + 1 :].strip()
+                    if not trailing or trailing.startswith("#"):
+                        val = val[1:end_idx]
             else:
                 if " #" in val:
                     val = val.split(" #", 1)[0].strip()
@@ -395,13 +433,12 @@ def is_ssh_remote_url(url: str) -> bool:
 
 def _resolve_db_path(root_dir: Path = ROOT_DIR) -> Path:
     if root_dir == ROOT_DIR:
-        # Respect app.config.settings if available (including test monkeypatches)
-        try:
-            from app.config import settings
-
-            return Path(settings.db_path)
-        except Exception:
-            pass
+        # Respect app.config.settings ONLY if already loaded (e.g. in tests),
+        # avoiding eager imports of pydantic_core/.venv binaries in the stdlib updater.
+        cfg_mod = sys.modules.get("app.config")
+        cfg_settings = getattr(cfg_mod, "settings", None) if cfg_mod is not None else None
+        if cfg_settings is not None and getattr(cfg_settings, "db_path", None):
+            return Path(cfg_settings.db_path)
 
     env_path = os.environ.get("SHOPMONITOR_DB_PATH", "").strip()
     if not env_path:
@@ -473,47 +510,30 @@ def _collect_ancestors(starts: set[str], graph: dict[str, set[str]]) -> set[str]
     return visited
 
 
-def _db_missing_prelive_extensions(conn: sqlite3.Connection, tables: set[str]) -> bool:
-    if "items" not in tables:
-        return False
-    if any(t not in tables for t in ("categories", "item_packages")):
-        return True
-    item_cols = {row[1] for row in conn.execute("PRAGMA table_info(items)").fetchall()}
-    if "category_id" not in item_cols:
-        return True
-    if "recipes" in tables:
-        rec_cols = {row[1] for row in conn.execute("PRAGMA table_info(recipes)").fetchall()}
-        if "category_id" not in rec_cols:
-            return True
-    if "stock_movements" in tables:
-        sm_cols = {row[1] for row in conn.execute("PRAGMA table_info(stock_movements)").fetchall()}
-        if any(
-            c not in sm_cols
-            for c in ("package_id", "package_name_snapshot", "package_quantity", "package_size_snapshot")
-        ):
-            return True
-    if "stocktake_lines" in tables:
-        st_cols = {row[1] for row in conn.execute("PRAGMA table_info(stocktake_lines)").fetchall()}
-        if "count_breakdown" not in st_cols:
-            return True
-    return False
-
-
 def get_database_status(root_dir: Path = ROOT_DIR, db_path: Path | None = None) -> DatabaseStatus:
     """Inspect SQLite database migration status using Python stdlib only."""
-    target = (db_path or _resolve_db_path(root_dir)).resolve()
+    fallback_target = db_path or (root_dir / "data" / "shopmonitor.db")
     graph, heads = _load_migration_graph(root_dir)
     head_label = ", ".join(heads)
 
-    if not target.exists() or target.stat().st_size == 0:
-        return DatabaseStatus(
-            state="not_initialized",
-            db_path=target,
-            head_revision=head_label,
-            pending_count=len(graph),
-        )
-
     try:
+        target = (db_path or _resolve_db_path(root_dir)).resolve()
+        if not graph or not heads:
+            return DatabaseStatus(
+                state="error",
+                db_path=target,
+                head_revision=head_label,
+                error="No Alembic migration files found in alembic/versions",
+            )
+
+        if not target.exists() or target.stat().st_size == 0:
+            return DatabaseStatus(
+                state="not_initialized",
+                db_path=target,
+                head_revision=head_label,
+                pending_count=len(graph),
+            )
+
         conn = sqlite3.connect(str(target), timeout=1.5)
         try:
             conn.execute("PRAGMA busy_timeout=1500;")
@@ -533,38 +553,49 @@ def get_database_status(root_dir: Path = ROOT_DIR, db_path: Path | None = None) 
                 )
 
             if "alembic_version" not in tables:
-                head_anc = _collect_ancestors(set(heads), graph)
-                pending = max(1, len(head_anc - {"0001_initial_schema"}))
                 return DatabaseStatus(
-                    state="upgrade_required",
+                    state="error",
                     db_path=target,
-                    current_revision="legacy",
+                    current_revision="untracked",
                     head_revision=head_label,
-                    pending_count=pending,
+                    error="Database has existing tables without alembic_version metadata (unsupported legacy DB)",
                 )
 
             current_revs = {str(row[0]) for row in conn.execute("SELECT version_num FROM alembic_version").fetchall()}
             current_label = ", ".join(sorted(current_revs))
             head_set = set(heads)
-            if current_revs != head_set:
-                head_anc = _collect_ancestors(head_set, graph)
-                cur_anc = _collect_ancestors(current_revs, graph)
-                pending = len(head_anc - cur_anc)
+            if not current_revs:
                 return DatabaseStatus(
                     state="upgrade_required",
                     db_path=target,
-                    current_revision=current_label or "none",
+                    current_revision="none",
                     head_revision=head_label,
-                    pending_count=pending,
+                    pending_count=len(_collect_ancestors(head_set, graph)),
                 )
 
-            if _db_missing_prelive_extensions(conn, tables):
+            unknown_revs = current_revs - set(graph.keys())
+            if unknown_revs:
+                return DatabaseStatus(
+                    state="error",
+                    db_path=target,
+                    current_revision=current_label,
+                    head_revision=head_label,
+                    error=(
+                        f"Database revision ({current_label}) is newer or unknown for this app version "
+                        f"(expected <= {head_label})"
+                    ),
+                )
+
+            if current_revs != head_set:
+                head_anc = _collect_ancestors(head_set, graph)
+                cur_anc = _collect_ancestors(current_revs, graph)
+                pending = max(1, len(head_anc - cur_anc))
                 return DatabaseStatus(
                     state="upgrade_required",
                     db_path=target,
                     current_revision=current_label,
                     head_revision=head_label,
-                    pending_count=1,
+                    pending_count=pending,
                 )
 
             return DatabaseStatus(
@@ -579,7 +610,7 @@ def get_database_status(root_dir: Path = ROOT_DIR, db_path: Path | None = None) 
     except Exception as exc:
         return DatabaseStatus(
             state="error",
-            db_path=target,
+            db_path=fallback_target,
             head_revision=head_label,
             error=str(exc),
         )
@@ -596,19 +627,37 @@ def backup_database(log: LogFn = print, root_dir: Path = ROOT_DIR) -> Path | Non
     backup_file = backups_dir / f"shopmonitor-pre-update-{stamp}.db"
     tmp_file = backups_dir / f".shopmonitor-pre-update-{stamp}.tmp"
 
-    src = sqlite3.connect(str(db_path), timeout=5.0)
-    dst = sqlite3.connect(str(tmp_file))
+    deadline = time.monotonic() + 15.0
+    src: sqlite3.Connection | None = None
+    dst: sqlite3.Connection | None = None
     try:
-        src.backup(dst)
+        src = sqlite3.connect(str(db_path), timeout=5.0)
+        src.execute("PRAGMA busy_timeout=5000;")
+        src.execute("SELECT 1 FROM sqlite_master LIMIT 1;").fetchone()
+        dst = sqlite3.connect(str(tmp_file), timeout=5.0)
+
+        def _check_deadline(_status: int, _remaining: int, _total: int) -> None:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"Timed out backing up database: {db_path}")
+
+        src.backup(dst, pages=64, progress=_check_deadline, sleep=0.05)
     except Exception:
-        dst.close()
-        src.close()
+        if dst is not None:
+            with contextlib.suppress(Exception):
+                dst.close()
+        if src is not None:
+            with contextlib.suppress(Exception):
+                src.close()
         tmp_file.unlink(missing_ok=True)
         raise
     else:
         dst.close()
         src.close()
-        os.replace(tmp_file, backup_file)
+        try:
+            os.replace(tmp_file, backup_file)
+        except Exception:
+            tmp_file.unlink(missing_ok=True)
+            raise
 
     try:
         display_path = str(backup_file.relative_to(root_dir))
@@ -616,6 +665,24 @@ def backup_database(log: LogFn = print, root_dir: Path = ROOT_DIR) -> Path | Non
         display_path = str(backup_file)
     log(f"Database backed up to {display_path}")
     return backup_file
+
+
+def _restore_database_backup(backup_path: Path, log: LogFn, root_dir: Path = ROOT_DIR) -> None:
+    """Restore a pre-update SQLite backup atomically and drop stale WAL/SHM/journal sidecars."""
+    if not backup_path.exists():
+        return
+    db_path = _resolve_db_path(root_dir)
+    tmp_restore = db_path.parent / f".{db_path.name}.restore-{os.getpid()}.tmp"
+    try:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(backup_path, tmp_restore)
+        os.replace(tmp_restore, db_path)
+    except Exception:
+        tmp_restore.unlink(missing_ok=True)
+        raise
+    for suffix in ("-wal", "-shm", "-journal"):
+        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+    log(f"Restored database from pre-update backup: {backup_path.name}")
 
 
 def _ensure_origin_remote(repo_url: str, log: LogFn, root_dir: Path = ROOT_DIR) -> str:
@@ -663,8 +730,7 @@ def _sync_python_env(
     force_managed: bool = False,
 ) -> None:
     uv_exe = ensure_local_uv(log=log, root_dir=root_dir)
-    local_python_dir = root_dir / ".tools" / "python"
-    local_python_present = local_python_dir.exists() and any(local_python_dir.iterdir())
+    local_python_present = find_standalone_python(root_dir) is not None
     if force_managed or not has_venv(root_dir) or local_python_present:
         ensure_local_python(uv_exe, log=log, root_dir=root_dir)
         uv_env = get_uv_env(root_dir, only_managed=True)
@@ -752,12 +818,11 @@ def _apply_post_pull_steps(
     log: LogFn = print,
     root_dir: Path = ROOT_DIR,
 ) -> None:
-    """Run dependency sync, DB migrations, frontend rebuild (with dist backup/restore), and shortcut refresh."""
+    """Run dependency sync, frontend rebuild (before DB migrations), DB migrations, and shortcut refresh."""
     if not has_venv(root_dir) or (changed_files & {"pyproject.toml", "uv.lock", "requirements.txt", ".python-version"}):
         _sync_python_env(log=log, root_dir=root_dir)
 
-    _run_migrations(log=log, root_dir=root_dir)
-
+    # Build frontend BEFORE mutating the database so a failed npm/Vite build leaves the DB untouched.
     frontend_dir = root_dir / "frontend"
     frontend_changed = any(f.startswith("frontend/") for f in changed_files)
     dist_dir = frontend_dir / "dist"
@@ -769,11 +834,14 @@ def _apply_post_pull_steps(
         had_dist_backup = False
         if dist_backup.exists():
             shutil.rmtree(dist_backup, ignore_errors=True)
+        if dist_backup.exists():
+            dist_backup = frontend_dir / f".dist.prev.{os.getpid()}.{int(time.time())}"
         if dist_dir.exists():
             try:
                 dist_dir.rename(dist_backup)
                 had_dist_backup = True
-            except OSError:
+            except OSError as exc:
+                log(f"WARNING: Could not back up previous frontend/dist ({exc}); rebuilding in place.")
                 had_dist_backup = False
         try:
             _build_frontend_bundle(log=log, root_dir=root_dir, install_deps=pkg_changed)
@@ -781,12 +849,16 @@ def _apply_post_pull_steps(
             if had_dist_backup and dist_backup.exists():
                 if dist_dir.exists():
                     shutil.rmtree(dist_dir, ignore_errors=True)
-                with contextlib.suppress(OSError):
+                try:
                     dist_backup.rename(dist_dir)
+                except OSError as restore_exc:
+                    log(f"WARNING: Could not restore previous frontend/dist ({restore_exc}).")
             raise
         else:
             if had_dist_backup and dist_backup.exists():
                 shutil.rmtree(dist_backup, ignore_errors=True)
+
+    _run_migrations(log=log, root_dir=root_dir)
 
     # Best-effort shortcut refresh on Windows when launcher/shortcut/icon files changed
     if (
@@ -933,40 +1005,58 @@ def check_or_update(
     if (dirty.stdout or "").strip():
         raise RuntimeError("Working directory has local uncommitted changes. Commit or stash them before updating.")
 
-    # Inspect changed files before pull (core.quotepath=false ensures non-ASCII paths aren't quoted on Windows)
-    diff_res = _run(["git", "-c", "core.quotepath=false", "diff", "--name-only", f"HEAD..{remote_ref}"])
+    # Inspect changed files against the exact fetched commit hash (eliminates TOCTOU vs a second fetch/pull)
+    diff_res = _run(["git", "-c", "core.quotepath=false", "diff", "--name-only", f"HEAD..{remote_hash}"])
     if diff_res.returncode != 0:
         raise RuntimeError(f"git diff failed: {_cmd_error_text(diff_res)}")
     changed_files = {line.strip() for line in (diff_res.stdout or "").splitlines() if line.strip()}
 
     backup_path = backup_database(log)
 
-    log(f"Pulling latest changes (fast-forward from {remote_target}/{branch})...")
-    pull = _run(["git", "pull", "--ff-only", remote_target, branch], log=log)
-    if pull.returncode != 0:
-        raise RuntimeError(f"git pull failed: {_cmd_error_text(pull)}")
+    log(f"Applying latest changes (fast-forward to {remote_short})...")
+    merge_res = _run(["git", "merge", "--ff-only", remote_hash], log=log)
+    if merge_res.returncode != 0:
+        raise RuntimeError(f"git merge --ff-only failed: {_cmd_error_text(merge_res)}")
 
     # Execute post-pull migration & build steps; if updater.py itself changed, run the newly pulled copy
     # in a fresh subprocess so post-pull logic uses the updated code instead of stale in-memory functions.
     try:
         if "scripts/updater.py" in changed_files:
             py_cmd = str(find_standalone_python(ROOT_DIR, gui=False) or sys.executable)
-            post_res = _run(
-                [
-                    py_cmd,
-                    str(ROOT_DIR / "scripts" / "updater.py"),
-                    "--post-pull-changed",
-                    json.dumps(sorted(changed_files)),
-                ],
-                cwd=ROOT_DIR,
-                log=log,
-            )
+            changed_tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    suffix=".json",
+                    encoding="utf-8",
+                    delete=False,
+                ) as tmp_f:
+                    json.dump(sorted(changed_files), tmp_f)
+                    changed_tmp_path = Path(tmp_f.name)
+                post_res = _run(
+                    [
+                        py_cmd,
+                        str(ROOT_DIR / "scripts" / "updater.py"),
+                        "--post-pull-changed-file",
+                        str(changed_tmp_path),
+                    ],
+                    cwd=ROOT_DIR,
+                    log=log,
+                )
+            finally:
+                if changed_tmp_path is not None:
+                    changed_tmp_path.unlink(missing_ok=True)
             if post_res.returncode != 0:
                 raise RuntimeError(f"Post-pull updater step failed: {_cmd_error_text(post_res)}")
         else:
             _apply_post_pull_steps(changed_files, log=log, root_dir=ROOT_DIR)
     except Exception as exc:
         log(f"Post-pull step failed ({exc}); rolling back repository to {old_commit}...")
+        if backup_path is not None and backup_path.exists():
+            try:
+                _restore_database_backup(backup_path, log=log, root_dir=ROOT_DIR)
+            except Exception as restore_exc:
+                log(f"WARNING: Could not restore database backup during rollback: {restore_exc}")
         rb = _run(["git", "reset", "--hard", local_hash], log=log)
         if rb.returncode != 0:
             log(f"WARNING: git rollback failed: {_cmd_error_text(rb)}")
@@ -990,7 +1080,16 @@ def check_or_update(
     )
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with contextlib.suppress(Exception):
+                reconfigure(encoding="utf-8", errors="replace")
+
+
 def main() -> None:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Git-based updater & local environment installer for ShopMonitor.")
     parser.add_argument(
         "--install",
@@ -1017,9 +1116,19 @@ def main() -> None:
         default=None,
         help=argparse.SUPPRESS,
     )
+    parser.add_argument(
+        "--post-pull-changed-file",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
 
     try:
+        if args.post_pull_changed_file is not None:
+            raw = Path(args.post_pull_changed_file).read_text(encoding="utf-8")
+            changed = set(json.loads(raw))
+            _apply_post_pull_steps(changed, log=print, root_dir=ROOT_DIR)
+            return
         if args.post_pull_changed is not None:
             changed = set(json.loads(args.post_pull_changed))
             _apply_post_pull_steps(changed, log=print, root_dir=ROOT_DIR)

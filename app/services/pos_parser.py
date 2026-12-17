@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import math
 import re
+import zipfile
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -12,6 +13,9 @@ from fastapi import HTTPException
 from openpyxl import load_workbook
 
 from app.schemas import MAX_SAFE_FLOAT
+
+MAX_EXCEL_UNCOMPRESSED_BYTES = 50 * 1024 * 1024  # 50 MB zip-bomb guard
+MAX_EXCEL_ROWS = 50_000
 
 EXCEL_EPOCH = datetime(1899, 12, 30)
 _CURRENCY_STRIP_RE = re.compile(
@@ -174,6 +178,20 @@ def _is_truthy_flag(val: Any) -> bool:
     return text not in ("", "0", "false", "no", "ні")
 
 
+def _ensure_consistent_unit_price(qty: float, unit_price: float, line_total: float) -> float:
+    """Keep unit_price consistent with sales.py's line_total <= qty * unit_price tolerance."""
+    out_price = round(unit_price, 6)
+    expected_total = round(qty * out_price, 2)
+    tolerance = max(0.05, 0.02 * max(expected_total, 1.0))
+    if line_total > expected_total + tolerance and qty > 0:
+        out_price = round(line_total / qty, 6)
+        recalc_expected = round(qty * out_price, 2)
+        recalc_tol = max(0.05, 0.02 * max(recalc_expected, 1.0))
+        if line_total > recalc_expected + recalc_tol:
+            out_price = line_total / qty
+    return out_price
+
+
 def _parse_ua_prro(
     rows_iter: list[tuple[Any, ...]],
     header_map: dict[str, int],
@@ -253,7 +271,7 @@ def _parse_ua_prro(
         if not math.isfinite(line_cost) or abs(line_cost) > MAX_SAFE_FLOAT:
             raise HTTPException(status_code=400, detail="Excel file contains out-of-range numeric values")
         # Group by effective unit price so discounted vs full-price tiers stay distinct and consistent
-        eff_price = round(line_cost / qty, 4) if qty > 0 else round(price, 4)
+        eff_price = round(line_cost / qty, 6) if qty > 0 else round(price, 6)
         key = (ware_name.lower(), eff_price)
         canonical_name.setdefault(key, ware_name)
         agg_qty[key] += qty
@@ -267,12 +285,14 @@ def _parse_ua_prro(
         rounded_qty = round(agg_qty[key], 4)
         if rounded_qty <= 0:
             continue
+        out_total = round(agg_total[key], 2)
+        out_price = _ensure_consistent_unit_price(rounded_qty, key[1], out_total)
         rows_out.append(
             RawAggregatedSale(
                 pos_name=canonical_name[key],
                 quantity=rounded_qty,
-                unit_price=key[1],
-                line_total=round(agg_total[key], 2),
+                unit_price=out_price,
+                line_total=out_total,
             )
         )
 
@@ -373,24 +393,27 @@ def _parse_generic(all_rows: list[tuple[Any, ...]]) -> ParsedExcelResult:
             skipped += 1
             continue
 
+        rounded_qty = round(qty, 4)
         if price is None and total is not None:
-            price = round(total / qty, 4)
+            price = round(total / rounded_qty, 6)
         elif price is None:
             price = 0.0
 
         if total is None:
-            total = round(qty * price, 2)
+            total = round(rounded_qty * price, 2)
 
         if not math.isfinite(price) or not math.isfinite(total) or abs(total) > MAX_SAFE_FLOAT:
             skipped += 1
             continue
 
+        out_total = round(total, 2)
+        out_price = _ensure_consistent_unit_price(rounded_qty, price, out_total)
         rows_out.append(
             RawAggregatedSale(
                 pos_name=name,
-                quantity=round(qty, 4),
-                unit_price=round(price, 4),
-                line_total=round(total, 2),
+                quantity=rounded_qty,
+                unit_price=out_price,
+                line_total=out_total,
             )
         )
 
@@ -413,12 +436,37 @@ def parse_sales_excel(
     date_to: str | None = None,
 ) -> ParsedExcelResult:
     try:
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+            total_uncompressed = 0
+            for info in zf.infolist():
+                total_uncompressed += info.file_size
+                if total_uncompressed > MAX_EXCEL_UNCOMPRESSED_BYTES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Excel file exceeds maximum allowed uncompressed size",
+                    )
+    except HTTPException:
+        raise
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Could not read Excel file (.xlsx expected): {exc}",
+        ) from exc
+
+    try:
         wb = load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
         try:
             ws = wb["Transactions"] if "Transactions" in wb.sheetnames else wb.active
             if ws is None:
                 raise HTTPException(status_code=400, detail="Excel file contains no worksheets")
-            all_rows = list(ws.iter_rows(values_only=True))
+            all_rows: list[tuple[Any, ...]] = []
+            for row_num, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                if row_num > MAX_EXCEL_ROWS:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Excel file exceeds maximum allowed row count ({MAX_EXCEL_ROWS})",
+                    )
+                all_rows.append(row)
         finally:
             wb.close()
     except HTTPException:

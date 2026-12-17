@@ -13,7 +13,7 @@ import {
   useUpdateExpense,
   useUpsertDailyRevenue,
 } from "../lib/queries";
-import { formatMoney, formatNumber } from "../lib/format";
+import { formatMoney, formatNumber, safeFiniteNumber } from "../lib/format";
 import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
@@ -41,8 +41,16 @@ function currentMonthStr(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
+function isValidMonthStr(ym: string): boolean {
+  const match = /^(\d{4})-(\d{2})$/.exec(ym);
+  if (!match) return false;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  return y >= 1971 && y <= 2998 && m >= 1 && m <= 12;
+}
+
 function monthToBounds(ym: string): { from: string; to: string } {
-  const safeYm = /^\d{4}-\d{2}$/.test(ym) ? ym : currentMonthStr();
+  const safeYm = isValidMonthStr(ym) ? ym : currentMonthStr();
   const [yStr, mStr] = safeYm.split("-");
   const y = Number(yStr);
   const m = Number(mStr);
@@ -65,6 +73,7 @@ export function FinancesPage() {
   const pushToast = useUiStore((s) => s.pushToast);
 
   const [month, setMonth] = useState(currentMonthStr);
+  const [monthInput, setMonthInput] = useState(currentMonthStr);
   const { from: dateFrom, to: dateTo } = useMemo(() => monthToBounds(month), [month]);
 
   const [activeTab, setActiveTab] = useState<FinanceTab>("revenue");
@@ -138,6 +147,7 @@ export function FinancesPage() {
   const [cardAmt, setCardAmt] = useState("");
   const [receiptsCnt, setReceiptsCnt] = useState("");
   const [revNote, setRevNote] = useState("");
+  const [isCheckingDup, setIsCheckingDup] = useState(false);
 
   // Expense form state
   const [editingExpId, setEditingExpId] = useState<number | null>(null);
@@ -147,11 +157,9 @@ export function FinancesPage() {
   const [expAmount, setExpAmount] = useState("");
   const [expNote, setExpNote] = useState("");
 
-  const liveRevTotal = Number(cashAmt || 0) + Number(cardAmt || 0);
-  const liveAvgCheck =
-    Number(receiptsCnt || 0) > 0
-      ? liveRevTotal / Number(receiptsCnt)
-      : null;
+  const liveRevTotal = safeFiniteNumber(cashAmt, 0) + safeFiniteNumber(cardAmt, 0);
+  const liveReceipts = safeFiniteNumber(receiptsCnt, 0);
+  const liveAvgCheck = liveReceipts > 0 ? liveRevTotal / liveReceipts : null;
 
   const resetRevenueForm = () => {
     setEditingRevId(null);
@@ -165,6 +173,9 @@ export function FinancesPage() {
 
   const handleSaveRevenue = async (e: FormEvent) => {
     e.preventDefault();
+    if (isCheckingDup || upsertRevenue.isPending || updateRevenue.isPending) {
+      return;
+    }
     if (!revDate) {
       pushToast(t("val.invalidDate"), "error");
       return;
@@ -187,11 +198,14 @@ export function FinancesPage() {
     if (editingRevId === null) {
       let existsForDate = revenues.some((r) => r.revenue_date === revDate);
       if (!existsForDate && editingRevDate !== revDate) {
+        setIsCheckingDup(true);
         try {
           const matches = await api.listDailyRevenues(revDate, revDate);
           existsForDate = matches.some((r) => r.revenue_date === revDate);
         } catch {
           // Proceed if lookup fails; server still validates date
+        } finally {
+          setIsCheckingDup(false);
         }
       }
       if (existsForDate) {
@@ -226,9 +240,11 @@ export function FinancesPage() {
         await upsertRevenue.mutateAsync(payload);
       }
       const entryMonth = revDate.slice(0, 7);
-      if (/^\d{4}-\d{2}$/.test(entryMonth) && entryMonth !== month) {
+      if (isValidMonthStr(entryMonth) && entryMonth !== month) {
         setMonth(entryMonth);
+        setMonthInput(entryMonth);
         setRevPage(1);
+        setExpPage(1);
       }
       resetRevenueForm();
       pushToast(t("toast.saved"), "success");
@@ -313,14 +329,19 @@ export function FinancesPage() {
         });
       }
       const entryMonth = expDate.slice(0, 7);
-      if (/^\d{4}-\d{2}$/.test(entryMonth) && entryMonth !== month) {
+      if (isValidMonthStr(entryMonth) && entryMonth !== month) {
         setMonth(entryMonth);
+        setMonthInput(entryMonth);
+        setRevPage(1);
         setExpPage(1);
       }
       resetExpenseForm();
       pushToast(t("toast.saved"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -340,7 +361,10 @@ export function FinancesPage() {
       if (editingExpId === id) resetExpenseForm();
       pushToast(t("toast.deleted"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -381,14 +405,20 @@ export function FinancesPage() {
           </label>
           <input
             type="month"
-            value={month}
+            value={monthInput}
             onChange={(e) => {
-              const nextMonth = /^\d{4}-\d{2}$/.test(e.target.value)
-                ? e.target.value
-                : currentMonthStr();
-              setMonth(nextMonth);
-              setRevPage(1);
-              setExpPage(1);
+              const raw = e.target.value;
+              setMonthInput(raw);
+              if (isValidMonthStr(raw)) {
+                setMonth(raw);
+                setRevPage(1);
+                setExpPage(1);
+              }
+            }}
+            onBlur={() => {
+              if (!isValidMonthStr(monthInput)) {
+                setMonthInput(month);
+              }
             }}
             className="h-9 rounded-lg border border-stone-300 bg-white px-3 text-sm"
           />
@@ -518,11 +548,16 @@ export function FinancesPage() {
                     {t("fin.receipts")}
                   </label>
                   <input
-                    type="number"
-                    step="1"
-                    min="0"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="off"
                     value={receiptsCnt}
-                    onChange={(e) => setReceiptsCnt(e.target.value)}
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      if (/^\d*$/.test(raw)) {
+                        setReceiptsCnt(raw);
+                      }
+                    }}
                     placeholder="0"
                     className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
                   />
@@ -557,7 +592,9 @@ export function FinancesPage() {
 
                 <button
                   type="submit"
-                  disabled={upsertRevenue.isPending || updateRevenue.isPending}
+                  disabled={
+                    isCheckingDup || upsertRevenue.isPending || updateRevenue.isPending
+                  }
                   className="rounded-lg bg-espresso-700 px-4 py-2 text-xs font-semibold text-white hover:bg-espresso-800 disabled:opacity-50"
                 >
                   {t("fin.revSave")}

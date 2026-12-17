@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from logging.config import fileConfig
 from pathlib import Path
 
@@ -56,31 +57,39 @@ def run_migrations_offline() -> None:
 
 def run_migrations_online() -> None:
     url = get_database_url()
-    connectable = create_engine(
-        url,
-        poolclass=pool.NullPool,
-    )
+    db_path = _resolve_sqlite_db_path(url)
+    need_lock = db_path is not None and not config.attributes.get("migration_locked")
+    lock_cm = nullcontext()
+    if need_lock and db_path is not None:
+        from app.db import _migration_file_lock
 
-    with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            render_as_batch=True,
-            compare_type=True,
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_cm = _migration_file_lock(db_path)
+
+    with lock_cm:
+        connectable = create_engine(
+            url,
+            poolclass=pool.NullPool,
         )
 
-        # If invoked directly via `alembic upgrade/downgrade` (outside run_migrations),
-        # automatically create a pre-migration backup when pending steps will mutate an existing DB.
-        if not config.attributes.get("backup_done"):
-            mig_ctx = context.get_context()
-            fn = mig_ctx.opts.get("fn")
-            if getattr(fn, "__name__", "") in ("upgrade", "downgrade"):
-                pending = fn(mig_ctx.get_current_heads(), mig_ctx)
-                # Release any implicit read transaction before opening a backup connection
-                connection.rollback()
-                if pending:
-                    db_path = _resolve_sqlite_db_path(url)
-                    if db_path is not None:
+        with connectable.connect() as connection:
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata,
+                render_as_batch=True,
+                compare_type=True,
+            )
+
+            # If invoked directly via `alembic upgrade/downgrade` (outside run_migrations),
+            # automatically create a pre-migration backup when pending steps will mutate an existing DB.
+            if not config.attributes.get("backup_done"):
+                mig_ctx = context.get_context()
+                fn = mig_ctx.opts.get("fn")
+                if getattr(fn, "__name__", "") in ("upgrade", "downgrade"):
+                    pending = fn(mig_ctx.get_current_heads(), mig_ctx)
+                    # Release any implicit read transaction before opening a backup connection
+                    connection.rollback()
+                    if pending and db_path is not None:
                         from app.db import _has_user_tables, backup_database_file
 
                         if _has_user_tables(db_path):
@@ -88,10 +97,10 @@ def run_migrations_online() -> None:
                             if bkp is not None:
                                 print(f"Created pre-migration database backup: {bkp}", flush=True)
 
-        with context.begin_transaction():
-            context.run_migrations()
+            with context.begin_transaction():
+                context.run_migrations()
 
-    connectable.dispose()
+        connectable.dispose()
 
 
 if context.is_offline_mode():

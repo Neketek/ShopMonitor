@@ -340,13 +340,15 @@ export function StocktakePage() {
   };
 
   const handleFillExpected = () => {
-    const next: Record<number, ItemCountDraft> = {};
-    for (const item of filteredItems) {
-      // Never auto-clamp negative stock to 0 (avoids silently fabricating surplus adjustments)
-      if (item.current_stock < 0) continue;
-      next[item.id] = decomposeQtyToDraft(item, item.current_stock);
-    }
-    setDrafts(next);
+    setDrafts((prev) => {
+      const next = { ...prev };
+      for (const item of filteredItems) {
+        // Never auto-clamp negative stock to 0 (avoids silently fabricating surplus adjustments)
+        if (item.current_stock < 0) continue;
+        next[item.id] = decomposeQtyToDraft(item, item.current_stock);
+      }
+      return next;
+    });
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -382,6 +384,7 @@ export function StocktakePage() {
       setDrafts({});
       setOpenItemIds({});
       setUnlockedZeroPkgIds({});
+      setPkgFilters({});
       setNote("");
       setCountedAt(currentLocalDateTimeInput());
       pushToast(t("toast.stocktakeDone"), "success");
@@ -407,7 +410,10 @@ export function StocktakePage() {
       });
       pushToast(t("toast.deleted"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -417,7 +423,10 @@ export function StocktakePage() {
       await reverseStocktake.mutateAsync(id);
       pushToast(t("toast.reversed"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -496,6 +505,9 @@ export function StocktakePage() {
                     onChange={(e) => {
                       setSearch(e.target.value);
                       setSheetPage(1);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") e.preventDefault();
                     }}
                     placeholder={t("wh.searchPlaceholder")}
                     className="h-8 w-52 rounded-lg border border-stone-300 bg-white pr-2.5 pl-8 text-xs"
@@ -804,6 +816,9 @@ export function StocktakePage() {
                                             [item.id]: e.target.value,
                                           }))
                                         }
+                                        onKeyDown={(e) => {
+                                          if (e.key === "Enter") e.preventDefault();
+                                        }}
                                         placeholder={t("st.searchPackages")}
                                         className="h-8 w-full rounded-lg border border-stone-300 bg-white pr-2.5 pl-8 text-xs focus:border-espresso-700 focus:outline-none"
                                       />
@@ -1022,16 +1037,18 @@ export function StocktakePage() {
                                   <div className="flex flex-wrap items-center gap-2">
                                     <button
                                       type="button"
-                                      onClick={() =>
+                                      disabled={item.current_stock < 0}
+                                      onClick={() => {
+                                        if (item.current_stock < 0) return;
                                         setDrafts((prev) => ({
                                           ...prev,
                                           [item.id]: decomposeQtyToDraft(
                                             item,
                                             item.current_stock,
                                           ),
-                                        }))
-                                      }
-                                      className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+                                        }));
+                                      }}
+                                      className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-40"
                                     >
                                       = {t("st.matchExpected")}
                                     </button>
@@ -1433,7 +1450,7 @@ export function StocktakePage() {
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-stone-600">{t("st.reportSurpluses")}</span>
                   <span className="font-medium text-emerald-700">
-                    -
+                    {periodReport.stocktake_surplus_value > 1e-9 ? "-" : ""}
                     {formatMoney(
                       periodReport.stocktake_surplus_value,
                       settings,

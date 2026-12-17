@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import time as time_mod
@@ -11,14 +12,11 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine
 from sqlalchemy.engine import URL
 
 from app.config import BASE_DIR, settings
-from app.models import Base
 
-INITIAL_REVISION = "0001_initial_schema"
-HEAD_REVISION = "0005_suppliers_and_receipt_comments"
+HEAD_REVISION = "0006_schema_integrity_repair"
 
 MIN_SAFE_DATE = date(1971, 1, 1)
 MAX_SAFE_DATE = date(2998, 12, 31)
@@ -33,7 +31,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
 
 
 def utc_now_iso() -> str:
-    return datetime.now(UTC).replace(microsecond=0).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def local_date_range_to_utc_bounds(d_from: date, d_to: date) -> tuple[str, str]:
@@ -99,21 +97,26 @@ def connect_db(db_path: Path | None = None, *, isolation_level: str | None = "")
     path = db_path or get_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=5.0, check_same_thread=False, isolation_level=isolation_level)
-    conn.row_factory = sqlite3.Row
-    # Set busy_timeout BEFORE any PRAGMA that may touch the DB header/locks
-    conn.execute("PRAGMA busy_timeout=5000;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    # Full Unicode/Cyrillic case-folding function for LIKE search & ORDER BY
-    conn.create_function("PY_LOWER", 1, _py_lower, deterministic=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        # Set busy_timeout BEFORE any PRAGMA that may touch the DB header/locks
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        # Full Unicode/Cyrillic case-folding function for LIKE search & ORDER BY
+        conn.create_function("PY_LOWER", 1, _py_lower, deterministic=True)
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 
 @contextmanager
 def db_session(db_path: Path | None = None, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-    conn = connect_db(db_path, isolation_level=None if write else "")
+    # Explicit BEGIN DEFERRED pins multi-statement read endpoints to a single consistent WAL snapshot
+    # without blocking writers; BEGIN IMMEDIATE acquires the write lock up front.
+    conn = connect_db(db_path, isolation_level=None)
     try:
-        if write:
-            conn.execute("BEGIN IMMEDIATE")
+        conn.execute("BEGIN IMMEDIATE" if write else "BEGIN DEFERRED")
         yield conn
         if conn.in_transaction:
             conn.commit()
@@ -140,18 +143,6 @@ def _has_user_tables(db_path: Path) -> bool:
         conn.close()
 
 
-def _is_legacy_untracked_db(db_path: Path) -> bool:
-    if not db_path.exists() or db_path.stat().st_size == 0:
-        return False
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    try:
-        conn.execute("PRAGMA busy_timeout=5000;")
-        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
-    finally:
-        conn.close()
-    return "items" in tables and "alembic_version" not in tables
-
-
 def _get_current_revisions(db_path: Path) -> set[str]:
     if not db_path.exists() or db_path.stat().st_size == 0:
         return set()
@@ -168,42 +159,12 @@ def _get_current_revisions(db_path: Path) -> set[str]:
         conn.close()
 
 
-def _needs_prelive_schema_extensions(db_path: Path) -> bool:
-    """Return True if an existing DB is missing any 0001-era additive tables or columns."""
-    if not db_path.exists() or db_path.stat().st_size == 0:
-        return False
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    try:
-        conn.execute("PRAGMA busy_timeout=5000;")
-        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
-        if "items" not in tables:
-            return False
-        if any(t not in tables for t in ("categories", "item_packages")):
-            return True
-        item_cols = {row[1] for row in conn.execute("PRAGMA table_info(items)").fetchall()}
-        if "category_id" not in item_cols:
-            return True
-        if "recipes" in tables:
-            rec_cols = {row[1] for row in conn.execute("PRAGMA table_info(recipes)").fetchall()}
-            if "category_id" not in rec_cols:
-                return True
-        if "stock_movements" in tables:
-            sm_cols = {row[1] for row in conn.execute("PRAGMA table_info(stock_movements)").fetchall()}
-            if any(
-                c not in sm_cols
-                for c in ("package_id", "package_name_snapshot", "package_quantity", "package_size_snapshot")
-            ):
-                return True
-        if "stocktake_lines" in tables:
-            st_cols = {row[1] for row in conn.execute("PRAGMA table_info(stocktake_lines)").fetchall()}
-            if "count_breakdown" not in st_cols:
-                return True
-        return False
-    finally:
-        conn.close()
-
-
-def backup_database_file(db_path: Path | None = None, *, reason: str = "pre-migration") -> Path | None:
+def backup_database_file(
+    db_path: Path | None = None,
+    *,
+    reason: str = "pre-migration",
+    timeout_seconds: float = 15.0,
+) -> Path | None:
     """Create a consistent atomic SQLite backup in `<db_dir>/backups/` and return its path."""
     target = (db_path or get_db_path()).resolve()
     if not target.exists() or target.stat().st_size == 0:
@@ -215,20 +176,35 @@ def backup_database_file(db_path: Path | None = None, *, reason: str = "pre-migr
     backup_file = backups_dir / f"{target.stem}-{reason}-{stamp}.db"
     tmp_file = backups_dir / f".{target.stem}-{reason}-{stamp}.tmp"
 
-    src = sqlite3.connect(str(target), timeout=5.0)
-    dst = sqlite3.connect(str(tmp_file))
+    src: sqlite3.Connection | None = None
+    dst: sqlite3.Connection | None = None
     try:
-        src.execute("PRAGMA busy_timeout=5000;")
-        src.backup(dst)
-    except Exception:
+        src = sqlite3.connect(str(target), timeout=min(5.0, timeout_seconds))
+        src.execute(f"PRAGMA busy_timeout={int(min(5.0, timeout_seconds) * 1000)};")
+        # Probe read availability under busy_timeout so an exclusively locked DB fails cleanly
+        # instead of blocking forever inside sqlite3.Connection.backup().
+        src.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+
+        dst = sqlite3.connect(str(tmp_file), timeout=5.0)
+        deadline = time_mod.monotonic() + timeout_seconds
+
+        def _check_progress(_status: int, _remaining: int, _total: int) -> None:
+            if time_mod.monotonic() > deadline:
+                raise TimeoutError(f"Database backup timed out after {timeout_seconds:.1f}s")
+
+        src.backup(dst, pages=64, progress=_check_progress, sleep=0.05)
         dst.close()
+        dst = None
         src.close()
+        src = None
+        os.replace(tmp_file, backup_file)
+    except Exception:
+        if dst is not None:
+            dst.close()
+        if src is not None:
+            src.close()
         tmp_file.unlink(missing_ok=True)
         raise
-    else:
-        dst.close()
-        src.close()
-        os.replace(tmp_file, backup_file)
 
     return backup_file
 
@@ -237,80 +213,23 @@ def _needs_migration(db_path: Path, cfg: Config) -> tuple[bool, str]:
     """Return (needs_backup_and_migration, current_state_label) for an existing populated DB."""
     if not _has_user_tables(db_path):
         return False, "empty"
-    if _is_legacy_untracked_db(db_path):
-        return True, "legacy (no alembic_version)"
     current_revs = _get_current_revisions(db_path)
+    if not current_revs:
+        raise RuntimeError(
+            f"Database '{db_path}' contains tables but is missing Alembic revision metadata "
+            "(alembic_version). Untracked/legacy databases are no longer supported."
+        )
     target_heads = set(ScriptDirectory.from_config(cfg).get_heads())
     if current_revs != target_heads:
-        return True, ", ".join(sorted(current_revs)) or "none"
-    if _needs_prelive_schema_extensions(db_path):
-        return True, ", ".join(sorted(current_revs)) or "prelive"
+        return True, ", ".join(sorted(current_revs))
     return False, ", ".join(sorted(current_revs))
-
-
-def _ensure_prelive_schema_extensions(db_path: Path) -> None:
-    """Safely add 0001-era columns/tables to pre-Alembic or pre-live local DBs without wiping data."""
-    if not db_path.exists():
-        return
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    try:
-        conn.execute("PRAGMA busy_timeout=5000;")
-        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
-        if "items" not in tables:
-            return
-        missing_tables = [t for t in ("categories", "item_packages") if t not in tables]
-        if missing_tables:
-            engine = create_engine(_sqlite_url(db_path))
-            try:
-                Base.metadata.create_all(engine, tables=[Base.metadata.tables[t] for t in missing_tables])
-            finally:
-                engine.dispose()
-
-        item_cols = {row[1] for row in conn.execute("PRAGMA table_info(items)").fetchall()}
-        if "category_id" not in item_cols:
-            conn.execute(
-                "ALTER TABLE items ADD COLUMN category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL"
-            )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_items_category ON items(category_id)")
-
-        if "recipes" in tables:
-            rec_cols = {row[1] for row in conn.execute("PRAGMA table_info(recipes)").fetchall()}
-            if "category_id" not in rec_cols:
-                conn.execute(
-                    "ALTER TABLE recipes ADD COLUMN category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL"
-                )
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_category ON recipes(category_id)")
-
-        if "stock_movements" in tables:
-            sm_cols = {row[1] for row in conn.execute("PRAGMA table_info(stock_movements)").fetchall()}
-            for col_name, ddl in (
-                (
-                    "package_id",
-                    "ALTER TABLE stock_movements ADD COLUMN package_id INTEGER "
-                    "REFERENCES item_packages(id) ON DELETE SET NULL",
-                ),
-                ("package_name_snapshot", "ALTER TABLE stock_movements ADD COLUMN package_name_snapshot TEXT"),
-                ("package_quantity", "ALTER TABLE stock_movements ADD COLUMN package_quantity REAL"),
-                ("package_size_snapshot", "ALTER TABLE stock_movements ADD COLUMN package_size_snapshot REAL"),
-            ):
-                if col_name not in sm_cols:
-                    conn.execute(ddl)
-
-        if "stocktake_lines" in tables:
-            st_cols = {row[1] for row in conn.execute("PRAGMA table_info(stocktake_lines)").fetchall()}
-            if "count_breakdown" not in st_cols:
-                conn.execute("ALTER TABLE stocktake_lines ADD COLUMN count_breakdown TEXT NOT NULL DEFAULT ''")
-
-        conn.commit()
-    finally:
-        conn.close()
 
 
 @contextmanager
 def _migration_file_lock(db_path: Path) -> Iterator[None]:
     """Serialize Alembic startup migrations across concurrent workers/processes."""
     lock_path = db_path.parent / f"{db_path.name}.migrate.lock"
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
     locked = False
     try:
         if os.name == "nt":
@@ -323,8 +242,12 @@ def _migration_file_lock(db_path: Path) -> Iterator[None]:
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     locked = True
                     break
-                except OSError:
-                    if time_mod.monotonic() >= deadline:
+                except OSError as exc:
+                    is_contention = exc.errno in (errno.EACCES, errno.EDEADLK) or getattr(exc, "winerror", None) in (
+                        32,
+                        33,
+                    )
+                    if not is_contention or time_mod.monotonic() >= deadline:
                         raise
                     time_mod.sleep(0.05)
         else:
@@ -366,24 +289,12 @@ def run_migrations(db_path: Path | None = None) -> Path | None:
                 print(f"Created pre-migration database backup: {backup_path}", flush=True)
             print(f"Applying database migrations ({current_desc} -> {target_desc})...", flush=True)
 
-        # Mark backup handled so alembic/env.py doesn't create a duplicate backup in the same run
+        # Mark backup & lock handled so alembic/env.py doesn't re-lock or create a duplicate backup
         cfg.attributes["backup_done"] = True
+        cfg.attributes["migration_locked"] = True
 
         try:
-            if _is_legacy_untracked_db(target):
-                # Adopt an existing pre-Alembic database without losing data,
-                # align it to 0001 baseline, then run all incremental migrations to head.
-                engine = create_engine(_sqlite_url(target))
-                try:
-                    Base.metadata.create_all(engine)
-                finally:
-                    engine.dispose()
-                _ensure_prelive_schema_extensions(target)
-                command.stamp(cfg, INITIAL_REVISION)
-                command.upgrade(cfg, "head")
-            else:
-                _ensure_prelive_schema_extensions(target)
-                command.upgrade(cfg, "head")
+            command.upgrade(cfg, "head")
         except Exception:
             if backup_path is not None:
                 print(
@@ -398,13 +309,15 @@ def run_migrations(db_path: Path | None = None) -> Path | None:
 
 
 def init_db(db_path: Path | None = None) -> None:
-    target = db_path or get_db_path()
+    target = (db_path or get_db_path()).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
     run_migrations(target)
-    conn = connect_db(target)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL;")
-    finally:
-        conn.close()
+    with _migration_file_lock(target):
+        conn = connect_db(target)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+        finally:
+            conn.close()
     with db_session(target, write=True) as conn:
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(

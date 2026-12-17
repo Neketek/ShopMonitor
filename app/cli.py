@@ -15,7 +15,12 @@ from app.config import settings
 
 
 def _format_browser_url(host: str, port: int) -> str:
-    browser_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    if host in ("0.0.0.0", ""):
+        browser_host = "127.0.0.1"
+    elif host == "::":
+        browser_host = "::1"
+    else:
+        browser_host = host
     if ":" in browser_host and not browser_host.startswith("["):
         return f"http://[{browser_host}]:{port}"
     return f"http://{browser_host}:{port}"
@@ -42,16 +47,20 @@ def _wait_and_open_browser(url: str, timeout: float = 30.0) -> None:
         time.sleep(0.2)
 
 
-def _ensure_stdio_for_pythonw() -> None:
+def _ensure_stdio_for_pythonw() -> bool:
     """Prevent uvicorn logging formatter crashes when launched via pythonw.exe (stdout/stderr is None)."""
+    redirected = False
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+        redirected = True
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+        redirected = True
+    return redirected
 
 
 def main(argv: list[str] | None = None) -> None:
-    _ensure_stdio_for_pythonw()
+    had_no_stdio = _ensure_stdio_for_pythonw()
 
     parser = argparse.ArgumentParser(description="Start the ShopMonitor server.")
     parser.add_argument("--host", default=settings.host, help="Bind host")
@@ -85,6 +94,7 @@ def main(argv: list[str] | None = None) -> None:
         host=args.host,
         port=args.port,
         reload=args.reload,
+        use_colors=False if had_no_stdio else None,
     )
 
 

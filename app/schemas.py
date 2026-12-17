@@ -285,7 +285,7 @@ class RecipeCreate(BaseModel):
     category_id: PosInt | None = None
     sale_price: NonNegFloat = 0.0
     notes: str = Field(default="", max_length=500)
-    ingredients: list[RecipeIngredientInput] = Field(default_factory=list)
+    ingredients: list[RecipeIngredientInput] = Field(default_factory=list, max_length=200)
 
     @field_validator("name")
     @classmethod
@@ -300,7 +300,7 @@ class RecipeUpdate(BaseModel):
     sale_price: NonNegFloat | None = None
     notes: str | None = Field(default=None, max_length=500)
     is_active: bool | None = None
-    ingredients: list[RecipeIngredientInput] | None = None
+    ingredients: list[RecipeIngredientInput] | None = Field(default=None, max_length=200)
 
     @field_validator("name")
     @classmethod
@@ -648,6 +648,21 @@ class DailyRevenueUpsertInput(BaseModel):
     @field_validator("revenue_date")
     @classmethod
     def validate_revenue_date(cls, v: str) -> str:
+        return _validate_iso_date(v)
+
+
+class DailyRevenueUpdateInput(BaseModel):
+    revenue_date: str | None = None
+    cash_amount: NonNegFloat | None = None
+    card_amount: NonNegFloat | None = None
+    receipts_count: NonNegInt | None = None
+    note: str | None = Field(default=None, max_length=300)
+
+    @field_validator("revenue_date")
+    @classmethod
+    def validate_revenue_date(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
         return _validate_iso_date(v)
 
 

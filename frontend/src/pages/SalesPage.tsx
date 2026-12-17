@@ -33,6 +33,7 @@ import {
   formatMoney,
   formatNumber,
   localDateTimeInputToIso,
+  safeFiniteNumber,
   todayLocalDateStr,
 } from "../lib/format";
 import { localizeErrorMessage } from "../lib/errors";
@@ -314,15 +315,38 @@ export function SalesPage() {
     rowKey: number,
     posName: string,
     encodedTarget: string,
+    savedName: string,
+    savedSalePrice: number | null,
   ) => {
     const normalized = posName.trim().toLowerCase();
     setStagedSales((prev) => ({
       ...prev,
       rows: prev.rows.map((r) => {
-        if (
-          r.key === rowKey ||
-          (normalized && r.pos_name.trim().toLowerCase() === normalized)
-        ) {
+        if (r.key === rowKey) {
+          const next: DraftSaleRow = { ...r, target: encodedTarget };
+          if (r.isManual) {
+            const canFillName =
+              !r.pos_name.trim() ||
+              (Boolean(r.autoName) && r.pos_name === r.autoName);
+            if (canFillName && savedName) {
+              next.pos_name = savedName;
+              next.autoName = savedName;
+            }
+            const canFillPrice =
+              r.unit_price.trim() === "" ||
+              safeFiniteNumber(r.unit_price, 0) === 0 ||
+              (Boolean(r.autoName) && r.pos_name === r.autoName);
+            if (canFillPrice && savedSalePrice != null) {
+              next.unit_price = String(savedSalePrice);
+              const q = safeFiniteNumber(r.quantity, 0);
+              if (q > 0) {
+                next.line_total = String(Number((q * savedSalePrice).toFixed(2)));
+              }
+            }
+          }
+          return next;
+        }
+        if (normalized && r.pos_name.trim().toLowerCase() === normalized) {
           return { ...r, target: encodedTarget };
         }
         return r;
@@ -336,6 +360,8 @@ export function SalesPage() {
       quickRecipeCtx.rowKey,
       quickRecipeCtx.posName,
       `recipe:${saved.id}`,
+      saved.name,
+      saved.sale_price,
     );
   };
 
@@ -345,6 +371,8 @@ export function SalesPage() {
       quickItemCtx.rowKey,
       quickItemCtx.posName,
       `item:${saved.id}`,
+      saved.name,
+      saved.sale_price,
     );
   };
 
@@ -408,10 +436,10 @@ export function SalesPage() {
                     next.pos_name = rec.name;
                     next.autoName = rec.name;
                   }
-                  if (canAutoFillPrice && rec.sale_price > 0) {
+                  if (canAutoFillPrice) {
                     next.unit_price = String(rec.sale_price);
-                    const q = Number(r.quantity);
-                    if (Number.isFinite(q) && q > 0) {
+                    const q = safeFiniteNumber(r.quantity, 0);
+                    if (q > 0) {
                       next.line_total = String(
                         Number((q * rec.sale_price).toFixed(2)),
                       );
@@ -425,12 +453,13 @@ export function SalesPage() {
                     next.pos_name = it.name;
                     next.autoName = it.name;
                   }
-                  if (canAutoFillPrice && it.sale_price != null) {
-                    next.unit_price = String(it.sale_price);
-                    const q = Number(r.quantity);
-                    if (Number.isFinite(q) && q > 0) {
+                  if (canAutoFillPrice) {
+                    const nextPrice = it.sale_price ?? 0;
+                    next.unit_price = String(nextPrice);
+                    const q = safeFiniteNumber(r.quantity, 0);
+                    if (q > 0) {
                       next.line_total = String(
-                        Number((q * it.sale_price).toFixed(2)),
+                        Number((q * nextPrice).toFixed(2)),
                       );
                     }
                   }
@@ -499,7 +528,7 @@ export function SalesPage() {
     let cogs = 0;
     let unmapped = 0;
     for (const r of rows) {
-      revenue += Number(r.line_total || 0);
+      revenue += safeFiniteNumber(r.line_total, 0);
       cogs += getRowEstCogs(r);
       if (!resolveValidTarget(r.target)) unmapped++;
     }
@@ -517,15 +546,15 @@ export function SalesPage() {
         return a.pos_name.localeCompare(b.pos_name, locale, { sensitivity: "base" }) * mult;
       }
       if (stagedSortBy === "quantity") {
-        return (Number(a.quantity || 0) - Number(b.quantity || 0)) * mult;
+        return (safeFiniteNumber(a.quantity, 0) - safeFiniteNumber(b.quantity, 0)) * mult;
       }
       if (stagedSortBy === "unit_price") {
-        return (Number(a.unit_price || 0) - Number(b.unit_price || 0)) * mult;
+        return (safeFiniteNumber(a.unit_price, 0) - safeFiniteNumber(b.unit_price, 0)) * mult;
       }
       if (stagedSortBy === "cogs") {
         return (getRowEstCogs(a) - getRowEstCogs(b)) * mult;
       }
-      return (Number(a.line_total || 0) - Number(b.line_total || 0)) * mult;
+      return (safeFiniteNumber(a.line_total, 0) - safeFiniteNumber(b.line_total, 0)) * mult;
     });
     return filtered;
   }, [rows, onlyUnmapped, stagedSortBy, stagedSortDir, lang, getRowEstCogs, resolveValidTarget]);
@@ -1019,7 +1048,7 @@ export function SalesPage() {
                                       setQuickRecipeCtx({
                                         rowKey: row.key,
                                         posName: row.pos_name.trim(),
-                                        salePrice: Number(row.unit_price || 0),
+                                        salePrice: safeFiniteNumber(row.unit_price, 0),
                                       })
                                     }
                                     className="h-7 rounded-md border border-espresso-200 bg-espresso-50 px-2 text-[11px] font-semibold text-espresso-800 hover:bg-espresso-100"
@@ -1032,7 +1061,7 @@ export function SalesPage() {
                                       setQuickItemCtx({
                                         rowKey: row.key,
                                         posName: row.pos_name.trim(),
-                                        salePrice: Number(row.unit_price || 0),
+                                        salePrice: safeFiniteNumber(row.unit_price, 0),
                                       })
                                     }
                                     className="h-7 rounded-md border border-amber-200 bg-amber-50 px-2 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
@@ -1275,7 +1304,13 @@ export function SalesPage() {
                         </div>
                         <div className="text-right text-xs">
                           <div className="text-stone-500">{t("sales.estProfit")}</div>
-                          <div className="text-sm font-bold text-emerald-700">
+                          <div
+                            className={`text-sm font-bold ${
+                              batch.gross_profit < 0
+                                ? "text-red-700"
+                                : "text-emerald-700"
+                            }`}
+                          >
                             {formatMoney(batch.gross_profit, settings, lang)}
                           </div>
                         </div>

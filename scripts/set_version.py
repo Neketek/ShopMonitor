@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -117,11 +118,49 @@ def read_versions(root_dir: Path = ROOT_DIR) -> dict[str, str]:
     return found
 
 
+def _canonical_pep440(version: str) -> str:
+    """Normalize SemVer pre-release tags (e.g. 1.1.0-rc.1 -> 1.1.0rc1) for uv.lock parity comparison."""
+    base = version.split("+", 1)[0]
+    m = re.fullmatch(r"(\d+\.\d+\.\d+)(?:-(a|alpha|b|beta|rc)[.-]?(\d+))?", base, flags=re.IGNORECASE)
+    if not m:
+        return base.lower()
+    core, pre_kind, pre_num = m.groups()
+    if not pre_kind:
+        return core
+    short = {"a": "a", "alpha": "a", "b": "b", "beta": "b", "rc": "rc"}[pre_kind.lower()]
+    return f"{core}{short}{int(pre_num)}"
+
+
+def _expected_version_labels(root_dir: Path) -> set[str]:
+    expected: set[str] = set()
+    if (root_dir / "pyproject.toml").exists():
+        expected.add("pyproject.toml")
+    if (root_dir / "app" / "main.py").exists():
+        expected.update({"app/main.py (FastAPI)", "app/main.py (/api/health)"})
+    if (root_dir / "frontend" / "package.json").exists():
+        expected.add("frontend/package.json")
+    if (root_dir / "frontend" / "package-lock.json").exists():
+        expected.update({"frontend/package-lock.json (root)", 'frontend/package-lock.json (packages[""])'})
+    if (root_dir / "uv.lock").exists():
+        expected.add("uv.lock")
+    return expected
+
+
 def check_versions(root_dir: Path = ROOT_DIR) -> tuple[bool, dict[str, str]]:
-    """Return (all_match, versions_by_file)."""
+    """Return (all_match, versions_by_file), failing if any expected version field is missing."""
     versions = read_versions(root_dir)
-    unique = set(versions.values())
-    return (len(unique) == 1 and bool(versions)), versions
+    expected = _expected_version_labels(root_dir)
+    if not versions or not expected.issubset(versions.keys()):
+        return False, versions
+
+    non_lock = {v for k, v in versions.items() if k != "uv.lock"}
+    if len(non_lock) > 1:
+        return False, versions
+    if "uv.lock" in versions and non_lock:
+        target_ver = next(iter(non_lock))
+        if _canonical_pep440(versions["uv.lock"]) != _canonical_pep440(target_ver):
+            return False, versions
+    return True, versions
 
 
 def set_version(
@@ -194,43 +233,47 @@ def set_version(
         )
         staged.append(("frontend/package-lock.json", pkg_lock, old_text, new_text))
 
-    # Write all staged files once every regex match succeeded; rollback if uv lock fails
+    # Write all staged files once every regex match succeeded; rollback ALL written files on any error
     updated_files: list[str] = []
-    for label, path, _, new_text in staged:
-        _write_raw_text(path, new_text)
-        updated_files.append(label)
+    written: list[tuple[Path, str]] = []
+    try:
+        for label, path, old_text, new_text in staged:
+            _write_raw_text(path, new_text)
+            written.append((path, old_text))
+            updated_files.append(label)
 
-    # 5. Refresh uv.lock offline
-    if update_uv_lock and (root_dir / "uv.lock").exists():
-        uv_exe = root_dir / ".tools" / "uv" / ("uv.exe" if sys.platform == "win32" else "uv")
-        uv_cmd = str(uv_exe) if uv_exe.exists() else shutil.which("uv")
-        if not uv_cmd:
-            for _, path, old_text, _ in staged:
-                _write_raw_text(path, old_text)
-            raise RuntimeError("uv executable not found; cannot refresh uv.lock (pass --no-lock to skip).")
+        # 5. Refresh uv.lock offline
+        if update_uv_lock and (root_dir / "uv.lock").exists():
+            uv_exe = root_dir / ".tools" / "uv" / ("uv.exe" if sys.platform == "win32" else "uv")
+            uv_cmd = str(uv_exe) if uv_exe.exists() else shutil.which("uv")
+            if not uv_cmd:
+                raise RuntimeError("uv executable not found; cannot refresh uv.lock (pass --no-lock to skip).")
 
-        uv_env = os.environ.copy()
-        local_cache = root_dir / ".tools" / "uv-cache"
-        local_python = root_dir / ".tools" / "python"
-        if local_cache.exists():
-            uv_env["UV_CACHE_DIR"] = str(local_cache)
-        if local_python.exists():
-            uv_env["UV_PYTHON_INSTALL_DIR"] = str(local_python)
-        res = subprocess.run(
-            [uv_cmd, "lock", "--offline"],
-            cwd=str(root_dir),
-            env=uv_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if res.returncode != 0:
-            for _, path, old_text, _ in staged:
+            uv_env = os.environ.copy()
+            local_cache = root_dir / ".tools" / "uv-cache"
+            local_python = root_dir / ".tools" / "python"
+            if local_cache.exists():
+                uv_env["UV_CACHE_DIR"] = str(local_cache)
+            if local_python.exists():
+                uv_env["UV_PYTHON_INSTALL_DIR"] = str(local_python)
+            res = subprocess.run(
+                [uv_cmd, "lock", "--offline"],
+                cwd=str(root_dir),
+                env=uv_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if res.returncode != 0:
+                err_text = (res.stderr or res.stdout or "").strip()
+                raise RuntimeError(f"uv lock --offline failed: {err_text}")
+            updated_files.append("uv.lock")
+    except Exception:
+        for path, old_text in reversed(written):
+            with contextlib.suppress(OSError):
                 _write_raw_text(path, old_text)
-            err_text = (res.stderr or res.stdout or "").strip()
-            raise RuntimeError(f"uv lock --offline failed: {err_text}")
-        updated_files.append("uv.lock")
+        raise
 
     return updated_files
 

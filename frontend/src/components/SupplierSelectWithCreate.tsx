@@ -8,6 +8,7 @@ import {
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Plus, Search, X } from "lucide-react";
 import { useCreateSupplier, useSuppliers } from "../lib/queries";
+import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
 
@@ -111,16 +112,43 @@ export function SupplierSelectWithCreate({
       setOpen(false);
     };
     const handleWindowChange = () => updatePosition();
+    const handleEscape = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
     document.addEventListener("mousedown", handleOutside);
+    window.addEventListener("keydown", handleEscape, true);
     window.addEventListener("resize", handleWindowChange);
     window.addEventListener("scroll", handleWindowChange, true);
     requestAnimationFrame(() => searchInputRef.current?.focus());
     return () => {
       document.removeEventListener("mousedown", handleOutside);
+      window.removeEventListener("keydown", handleEscape, true);
       window.removeEventListener("resize", handleWindowChange);
       window.removeEventListener("scroll", handleWindowChange, true);
     };
   }, [open]);
+
+  useEffect(() => {
+    if (!adding) return;
+    const handleEscape = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setAdding(false);
+        setNewName("");
+        setNewContact("");
+      }
+    };
+    window.addEventListener("keydown", handleEscape, true);
+    return () => window.removeEventListener("keydown", handleEscape, true);
+  }, [adding]);
 
   const openPicker = () => {
     updatePosition();
@@ -158,6 +186,7 @@ export function SupplierSelectWithCreate({
   };
 
   const handleCreate = async () => {
+    if (createSupplier.isPending) return;
     const cleanedName = newName.trim();
     if (!cleanedName) return;
     try {
@@ -171,7 +200,10 @@ export function SupplierSelectWithCreate({
       setAdding(false);
       pushToast(t("toast.saved"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -191,7 +223,7 @@ export function SupplierSelectWithCreate({
 
   if (adding) {
     return (
-      <div className="flex flex-wrap items-center gap-1.5 sm:flex-nowrap">
+      <div className="flex flex-wrap items-center gap-1.5">
         <input
           autoFocus
           maxLength={120}
@@ -199,7 +231,7 @@ export function SupplierSelectWithCreate({
           onChange={(e) => setNewName(e.target.value)}
           onKeyDown={handleCreateKeyDown}
           placeholder={t("sup.quickNamePlaceholder")}
-          className="h-9 min-w-[140px] flex-1 rounded-lg border border-espresso-600 bg-white px-2.5 text-sm focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
+          className="h-9 min-w-[130px] flex-1 rounded-lg border border-espresso-600 bg-white px-2.5 text-sm focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
         />
         <input
           maxLength={120}
@@ -207,29 +239,31 @@ export function SupplierSelectWithCreate({
           onChange={(e) => setNewContact(e.target.value)}
           onKeyDown={handleCreateKeyDown}
           placeholder={t("sup.quickContactPlaceholder")}
-          className="h-9 min-w-[120px] flex-1 rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-600 focus:outline-none"
+          className="h-9 min-w-[110px] flex-1 rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-600 focus:outline-none"
         />
-        <button
-          type="button"
-          onClick={handleCreate}
-          disabled={createSupplier.isPending || !newName.trim()}
-          aria-label={t("sup.quickAdd")}
-          className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-espresso-700 text-white hover:bg-espresso-800 disabled:opacity-50"
-        >
-          <Check className="h-4 w-4" />
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setAdding(false);
-            setNewName("");
-            setNewContact("");
-          }}
-          aria-label={t("common.cancel")}
-          className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-stone-300 bg-white text-stone-500 hover:bg-stone-100"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="inline-flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleCreate}
+            disabled={createSupplier.isPending || !newName.trim()}
+            aria-label={t("sup.quickAdd")}
+            className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-espresso-700 text-white hover:bg-espresso-800 disabled:opacity-50"
+          >
+            <Check className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAdding(false);
+              setNewName("");
+              setNewContact("");
+            }}
+            aria-label={t("common.cancel")}
+            className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-stone-300 bg-white text-stone-500 hover:bg-stone-100"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       </div>
     );
   }

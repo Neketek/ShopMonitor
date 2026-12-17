@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from app.db import local_date_range_to_utc_bounds, utc_now_iso
 from app.schemas import (
     DailyRevenueResponse,
+    DailyRevenueUpdateInput,
     DailyRevenueUpsertInput,
     FinanceSummaryResponse,
     OperatingExpenseCreateInput,
@@ -198,29 +199,40 @@ def upsert_daily_revenue(conn: sqlite3.Connection, payload: DailyRevenueUpsertIn
 def update_daily_revenue(
     conn: sqlite3.Connection,
     rev_id: int,
-    payload: DailyRevenueUpsertInput,
+    payload: DailyRevenueUpdateInput,
 ) -> DailyRevenueResponse:
     existing = conn.execute("SELECT * FROM daily_revenues WHERE id = ?", (rev_id,)).fetchone()
     if not existing:
         raise HTTPException(status_code=404, detail="Daily revenue entry not found")
 
-    if payload.revenue_date != existing["revenue_date"]:
+    new_date = payload.revenue_date if payload.revenue_date is not None else str(existing["revenue_date"])
+    if new_date != existing["revenue_date"]:
         conflict = conn.execute(
             "SELECT id FROM daily_revenues WHERE revenue_date = ? AND id != ?",
-            (payload.revenue_date, rev_id),
+            (new_date, rev_id),
         ).fetchone()
         if conflict is not None:
             raise HTTPException(
                 status_code=409,
-                detail=f"A daily revenue record for {payload.revenue_date} already exists",
+                detail=f"A daily revenue record for {new_date} already exists",
             )
 
     now = utc_now_iso()
-    cash = round(float(payload.cash_amount), 2)
-    card = round(float(payload.card_amount), 2)
+    cash = round(
+        float(payload.cash_amount if payload.cash_amount is not None else existing["cash_amount"]),
+        2,
+    )
+    card = round(
+        float(payload.card_amount if payload.card_amount is not None else existing["card_amount"]),
+        2,
+    )
     total = round(cash + card, 2)
     if not math.isfinite(total):
         raise HTTPException(status_code=400, detail="Revenue total is out of valid finite range")
+    new_receipts = (
+        int(payload.receipts_count) if payload.receipts_count is not None else int(existing["receipts_count"])
+    )
+    new_note = payload.note.strip() if payload.note is not None else str(existing["note"])
 
     try:
         conn.execute(
@@ -231,12 +243,12 @@ def update_daily_revenue(
             WHERE id = ?
             """,
             (
-                payload.revenue_date,
+                new_date,
                 cash,
                 card,
                 total,
-                int(payload.receipts_count),
-                payload.note.strip(),
+                new_receipts,
+                new_note,
                 now,
                 rev_id,
             ),
@@ -244,7 +256,7 @@ def update_daily_revenue(
     except sqlite3.IntegrityError as exc:
         raise HTTPException(
             status_code=409,
-            detail=f"A daily revenue record for {payload.revenue_date} already exists",
+            detail=f"A daily revenue record for {new_date} already exists",
         ) from exc
 
     row = conn.execute("SELECT * FROM daily_revenues WHERE id = ?", (rev_id,)).fetchone()

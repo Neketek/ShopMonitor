@@ -6,6 +6,7 @@ from app.db import db_session
 from app.schemas import (
     MAX_SQLITE_INT,
     DailyRevenueResponse,
+    DailyRevenueUpdateInput,
     DailyRevenueUpsertInput,
     FinanceSummaryResponse,
     OperatingExpenseCreateInput,
@@ -66,7 +67,7 @@ def upsert_revenue(payload: DailyRevenueUpsertInput) -> DailyRevenueResponse:
 
 @router.patch("/revenues/{rev_id}", response_model=DailyRevenueResponse)
 def update_revenue(
-    payload: DailyRevenueUpsertInput,
+    payload: DailyRevenueUpdateInput,
     rev_id: int = Path(..., ge=1, le=MAX_SQLITE_INT),
 ) -> DailyRevenueResponse:
     with db_session(write=True) as conn:

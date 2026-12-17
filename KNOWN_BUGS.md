@@ -1,6 +1,6 @@
 # Known Bugs & Remaining Limitations
 
-**Last Updated:** `2026-12-17`
+**Last Updated:** `2026-12-18`
 
 ## Active Known Limitations
 
@@ -11,7 +11,16 @@
 
 ---
 
-## Recently Resolved (Known Bugs Pass)
+## Recently Resolved
+
+### Round 3 Bug Hunt & Database Integrity Hardening
+- **Legacy pre-Alembic DB adoption removed & schema integrity repaired (`app/db.py`, `scripts/updater.py`, `alembic/versions/0006_schema_integrity_repair.py`)** — databases must be initialized/tracked via Alembic; `0006` restores `COLLATE "NOCASE"` on `items.name`/`recipes.name`, normalizes double-prefixed CHECK constraint names from `0003`, preserves `AUTOINCREMENT` & `sqlite_sequence`, guarantees `ON DELETE SET NULL`/`RESTRICT` FKs, and cleans up any `imported_at`/orphaned temp table drift.
+- **Database backup, locking & snapshot safety (`app/db.py`, `alembic/env.py`, `scripts/seed_demo.py`, `scripts/set_version.py`)** — bounded backup deadline with safe handle cleanup, direct CLI migration locking & WAL setup under lock, read-only `BEGIN DEFERRED` snapshots, safe `.db`-first unlink order in `seed_demo.py --reset`, and PEP 440 pre-release handling & atomic rollback in `set_version.py`.
+- **Backend accounting, ledger, parser & logo hardening (`app/services/stock.py`, `items.py`, `sales.py`, `finances.py`, `pos_parser.py`, `settings.py`, `schemas.py`)** — fixed backdated/interleaved receipt `purchase_price` & `sale_price` reversal chains, enforced stocktake chronology on `initial` receipts, same-second timestamps (microsecond `utc_now_iso()` + tie-breaker), and manual stock edits, made `PATCH /api/finances/revenues/{id}` truly partial, blocked sales of recipes with archived tracked ingredients, excluded 0-component placeholder recipes from dashboard average margin, hardened POS Excel zip-bomb/row/rounding consistency, and tightened PNG/JPEG/WebP/GIF validators.
+- **Windows updater, launcher, shortcut & setup hardening (`scripts/updater.py`, `launcher.py`, `create_shortcut.py`, `setup.ps1`, `app/cli.py`)** — frontend now builds before DB migrations with automatic DB backup restoration on rollback, `get_database_status` rejects untracked & unknown/future revisions, `updater.py` avoids eagerly importing `app.config` and uses `git merge --ff-only <sha>` + JSON temp file for changed paths + subprocess timeouts, `launcher.py` uses a non-blocking `queue.SimpleQueue` instead of cross-thread `root.after`, fixed `WSAEACCES` (`10013`) & IPv6 `:: -> ::1` port probing, forced UTF-8 stdio in piped PowerShell/CLI execution, and fixed PowerShell 5.1 `2>$null` stderr crashes & env/CWD cleanup in `setup.ps1`.
+- **Frontend data safety, keyboard & UI polish (`StocktakePage.tsx`, `ItemModal.tsx`, `SalesPage.tsx`, `FinancesPage.tsx`, `ReceivingPage.tsx`, `WriteoffsPage.tsx`, `DecimalInput.tsx`, `Searchable*Select.tsx`, `SupplierSelectWithCreate.tsx`, `queries.ts`, `index.css`)** — Stocktake "Pre-fill Expected" merges into existing drafts and disables negative-stock matching, blocked unintended `Enter` form submits in filter/inline inputs, kept `ItemModal` open on partial package save failure and prevented blank-stock zeroing, fixed `useCreateItem`/`useCreateRecipe` cache race, added capture-phase `Escape` to searchable popovers, fixed `DecimalInput` caret & malformed-value recovery, hardened `FinancesPage` month/receipts inputs & double-submit guard, and defined missing `espresso-400`/`espresso-900` Tailwind theme tokens.
+
+### Previous Pass (Known Bugs Pass)
 
 All 12 items previously tracked in this file have been addressed:
 - **SQL-level POS mappings pagination (`app/services/sales.py`)** — `list_mappings` & `list_mappings_paged` now join `recipes`/`items`, filter with `PY_LOWER` + `ESCAPE '\'`, and sort/paginate in SQL (`LIMIT`/`OFFSET`).

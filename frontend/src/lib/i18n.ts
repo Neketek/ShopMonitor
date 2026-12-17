@@ -1,3 +1,4 @@
+import { useCallback } from "react";
 import type { LanguageCode } from "../types/api";
 import { useUiStore } from "../store/uiStore";
 
@@ -373,8 +374,11 @@ const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
     "common.save": "Зберегти",
     "common.cancel": "Скасувати",
     "common.loading": "Завантаження...",
+    "common.close": "Закрити",
     "common.confirmDelete": "Ви впевнені, що хочете видалити?",
     "val.nonEmptyName": "Назва не може бути порожньою.",
+    "val.nonEmptyUnit": "Одиниця виміру не може бути порожньою.",
+    "val.validStock": "Вкажіть коректний залишок.",
     "val.positiveQty": "Кількість має бути більшою за 0.",
     "val.nonNegativeAmount": "Сума та ціни не можуть бути від’ємними.",
     "val.positiveAmount": "Сума витрати має бути більшою за 0.",
@@ -397,6 +401,8 @@ const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
     "fin.revEditTitle": "Редагування денного виторгу",
     "itemModal.unitChangeWarn": "Увага: зміна базової одиниці виміру не перераховує автоматично розміри існуючих упаковок.",
     "itemModal.utilityDropPkgs": "При зміні типу на «Умовний ресурс» усі прив’язані упаковки будуть видалені.",
+    "itemModal.unitPlaceholder": "кг, л, порц...",
+    "itemModal.pkgSavePartialFail": "Товар збережено, але частину змін упаковок не вдалося застосувати. Виправте помилку та спробуйте знову.",
 
     "table.showing": "Показано {from}–{to} із {total}",
     "table.perPage": "На сторінці",
@@ -787,8 +793,11 @@ const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
     "common.save": "Save",
     "common.cancel": "Cancel",
     "common.loading": "Loading...",
+    "common.close": "Close",
     "common.confirmDelete": "Are you sure you want to delete this?",
     "val.nonEmptyName": "Name must not be blank.",
+    "val.nonEmptyUnit": "Unit of measure must not be blank.",
+    "val.validStock": "Please enter a valid stock quantity.",
     "val.positiveQty": "Quantity must be greater than 0.",
     "val.nonNegativeAmount": "Amounts and prices cannot be negative.",
     "val.positiveAmount": "Expense amount must be greater than 0.",
@@ -811,6 +820,8 @@ const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
     "fin.revEditTitle": "Edit Daily Revenue",
     "itemModal.unitChangeWarn": "Note: changing the base unit will not automatically rescale existing package sizes.",
     "itemModal.utilityDropPkgs": "Switching to Utility will remove all attached packages from this item.",
+    "itemModal.unitPlaceholder": "kg, l, portion...",
+    "itemModal.pkgSavePartialFail": "Item saved, but some package changes failed. Fix the error and try again.",
 
     "table.showing": "Showing {from}–{to} of {total}",
     "table.perPage": "Per page",
@@ -838,11 +849,14 @@ export function translate(lang: LanguageCode, key: string): string {
 
 export function useT() {
   const lang = useUiStore((s) => s.lang);
-  const t = (key: string) => translate(lang, key);
-  const unitLabel = (unit: string) => {
-    const key = `unit.${unit}`;
-    const value = translate(lang, key);
-    return value === key ? unit : value;
-  };
+  const t = useCallback((key: string) => translate(lang, key), [lang]);
+  const unitLabel = useCallback(
+    (unit: string) => {
+      const key = `unit.${unit}`;
+      const value = translate(lang, key);
+      return value === key ? unit : value;
+    },
+    [lang],
+  );
   return { t, unitLabel, lang };
 }

@@ -21,7 +21,58 @@ LOGO_MIME_KEY = "shop_logo_mime"
 LOGO_UPDATED_KEY = "shop_logo_updated_at"
 
 _POLYGLOT_MARKERS = (b"<html", b"<script", b"<svg", b"<!doctype")
+_SCAN_POLYGLOT_MARKERS = (b"<html", b"<script", b"<!doctype", b"<svg>", b"<svg ")
+_MAX_TEXT_DECOMPRESS_BYTES = 64 * 1024
 _JPEG_SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF})
+
+
+def _contains_polyglot(payload: bytes, markers: tuple[bytes, ...] = _POLYGLOT_MARKERS) -> bool:
+    lowered = payload.lower()
+    return any(m in lowered for m in markers)
+
+
+def _validate_png_text_chunk(chunk_type: bytes, chunk_data: bytes) -> bool:
+    if _contains_polyglot(chunk_data):
+        return False
+    if chunk_type == b"zTXt":
+        sep = chunk_data.find(b"\x00")
+        if sep == -1 or sep + 2 > len(chunk_data):
+            return False
+        if chunk_data[sep + 1] != 0:
+            return False
+        try:
+            zdecomp = zlib.decompressobj()
+            text_raw = zdecomp.decompress(chunk_data[sep + 2 :], _MAX_TEXT_DECOMPRESS_BYTES)
+            if not zdecomp.unconsumed_tail:
+                text_raw += zdecomp.flush()
+        except zlib.error:
+            return False
+        return not _contains_polyglot(text_raw)
+    if chunk_type == b"iTXt":
+        sep1 = chunk_data.find(b"\x00")
+        if sep1 == -1 or sep1 + 3 > len(chunk_data):
+            return False
+        comp_flag = chunk_data[sep1 + 1]
+        comp_method = chunk_data[sep1 + 2]
+        sep2 = chunk_data.find(b"\x00", sep1 + 3)
+        if sep2 == -1:
+            return False
+        sep3 = chunk_data.find(b"\x00", sep2 + 1)
+        if sep3 == -1:
+            return False
+        text_bytes = chunk_data[sep3 + 1 :]
+        if comp_flag == 1:
+            if comp_method != 0:
+                return False
+            try:
+                zdecomp = zlib.decompressobj()
+                text_raw = zdecomp.decompress(text_bytes, _MAX_TEXT_DECOMPRESS_BYTES)
+                if not zdecomp.unconsumed_tail:
+                    text_raw += zdecomp.flush()
+            except zlib.error:
+                return False
+            return not _contains_polyglot(text_raw)
+    return True
 
 
 def _validate_png(data: bytes) -> bool:
@@ -51,6 +102,9 @@ def _validate_png(data: bytes) -> bool:
             seen_ihdr = True
         elif chunk_type == b"IDAT":
             idat_parts.append(chunk_data)
+        elif chunk_type in (b"tEXt", b"iTXt", b"zTXt"):
+            if not _validate_png_text_chunk(chunk_type, chunk_data):
+                return False
         elif chunk_type == b"IEND":
             if chunk_len != 0 or chunk_end + 4 != len(data):
                 return False
@@ -63,6 +117,10 @@ def _validate_png(data: bytes) -> bool:
     try:
         decomp = zlib.decompressobj()
         raw_pixels = decomp.decompress(b"".join(idat_parts), _MAX_PNG_DECOMPRESS_BYTES)
+        if not decomp.unconsumed_tail:
+            raw_pixels += decomp.flush()
+            if not decomp.eof:
+                return False
         if not raw_pixels:
             return False
     except zlib.error:
@@ -77,6 +135,7 @@ def _validate_jpeg(data: bytes) -> bool:
     pos = 2
     has_sof = False
     has_sos = False
+    seen_eoi = False
     n = len(trimmed)
     while pos < n - 1:
         if trimmed[pos] != 0xFF:
@@ -88,6 +147,7 @@ def _validate_jpeg(data: bytes) -> bool:
         marker = trimmed[pos]
         pos += 1
         if marker == 0xD9:  # EOI
+            seen_eoi = True
             break
         if marker in (0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8):
             continue
@@ -105,35 +165,87 @@ def _validate_jpeg(data: bytes) -> bool:
                 return False
             has_sof = True
         elif marker in (0xFE,) or 0xE0 <= marker <= 0xEF:
-            lowered = seg_payload.lower()
-            if any(m in lowered for m in _POLYGLOT_MARKERS):
+            if _contains_polyglot(seg_payload):
                 return False
-        elif marker == 0xDA:  # SOS — entropy-coded scan follows until EOI
+        elif marker == 0xDA:  # SOS — entropy-coded scan follows until next non-stuffed marker
+            if seg_len < 6:
+                return False
             has_sos = True
-            break
+            pos += seg_len
+            scan_start = pos
+            found_marker = False
+            while pos < n:
+                ff_idx = trimmed.find(b"\xff", pos)
+                if ff_idx == -1 or ff_idx + 1 >= n:
+                    return False
+                nxt = trimmed[ff_idx + 1]
+                if nxt == 0x00 or (0xD0 <= nxt <= 0xD7):
+                    pos = ff_idx + 2
+                    continue
+                if nxt == 0xFF:
+                    pos = ff_idx + 1
+                    continue
+                pos = ff_idx
+                found_marker = True
+                break
+            if not found_marker or pos == scan_start:
+                return False
+            if _contains_polyglot(trimmed[scan_start:pos], _SCAN_POLYGLOT_MARKERS):
+                return False
+            continue
         pos += seg_len
-    return has_sof and has_sos
+    return has_sof and has_sos and seen_eoi and pos == n
 
 
 def _validate_webp(data: bytes) -> bool:
     if len(data) < 20 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
         return False
     riff_size = struct.unpack("<I", data[4:8])[0]
-    if riff_size < 12 or abs((riff_size + 8) - len(data)) > 1:
+    riff_end = 8 + riff_size
+    if riff_size < 12 or riff_end > len(data) or (len(data) - riff_end) > 1:
         return False
-    chunk_tag = data[12:16]
-    if chunk_tag not in (b"VP8 ", b"VP8L", b"VP8X"):
-        return False
-    chunk_size = struct.unpack("<I", data[16:20])[0]
-    if chunk_size <= 0 or 20 + chunk_size > len(data) + 1:
-        return False
-    lowered = data.lower()
-    return not any(m in lowered for m in _POLYGLOT_MARKERS)
+    pos = 12
+    has_image_chunk = False
+    while pos + 8 <= riff_end:
+        chunk_tag = data[pos : pos + 4]
+        chunk_size = struct.unpack("<I", data[pos + 4 : pos + 8])[0]
+        payload_start = pos + 8
+        payload_end = payload_start + chunk_size
+        if payload_end > riff_end:
+            return False
+        payload = data[payload_start:payload_end]
+        if chunk_tag == b"VP8 ":
+            if chunk_size < 10 or (payload[0] & 0x01) != 0 or payload[3:6] != b"\x9d\x01\x2a":
+                return False
+            w_raw, h_raw = struct.unpack("<HH", payload[6:10])
+            if (w_raw & 0x3FFF) <= 0 or (h_raw & 0x3FFF) <= 0:
+                return False
+            has_image_chunk = True
+        elif chunk_tag == b"VP8L":
+            if chunk_size < 5 or payload[0] != 0x2F:
+                return False
+            has_image_chunk = True
+        elif chunk_tag == b"VP8X":
+            if chunk_size != 10:
+                return False
+            width = 1 + int.from_bytes(payload[4:7], "little")
+            height = 1 + int.from_bytes(payload[7:10], "little")
+            if width <= 0 or height <= 0:
+                return False
+        elif chunk_tag == b"ANMF":
+            if chunk_size < 16:
+                return False
+            has_image_chunk = True
+        elif chunk_tag in (b"EXIF", b"XMP ", b"ICCP") and _contains_polyglot(payload):
+            return False
+        pos = payload_end + (chunk_size & 1)
+    return has_image_chunk and pos >= riff_end
 
 
 def _validate_gif(data: bytes) -> bool:
     trimmed = data.rstrip(b"\r\n\t ")
-    if len(trimmed) < 14 or not trimmed.startswith((b"GIF87a", b"GIF89a")) or not trimmed.endswith(b"\x3b"):
+    n = len(trimmed)
+    if n < 14 or not trimmed.startswith((b"GIF87a", b"GIF89a")) or not trimmed.endswith(b"\x3b"):
         return False
     width, height = struct.unpack("<HH", trimmed[6:10])
     if width <= 0 or height <= 0:
@@ -143,10 +255,67 @@ def _validate_gif(data: bytes) -> bool:
     if packed & 0x80:
         gct_size = 3 * (1 << ((packed & 0x07) + 1))
         pos += gct_size
-        if pos >= len(trimmed):
+        if pos >= n:
             return False
-    lowered = trimmed.lower()
-    return not any(m in lowered for m in _POLYGLOT_MARKERS)
+    has_image = False
+    seen_trailer = False
+    while pos < n:
+        block = trimmed[pos]
+        if block == 0x3B:  # Trailer
+            pos += 1
+            seen_trailer = True
+            break
+        if block == 0x2C:  # Image Descriptor
+            if pos + 10 > n:
+                return False
+            img_w, img_h = struct.unpack("<HH", trimmed[pos + 5 : pos + 9])
+            if img_w <= 0 or img_h <= 0:
+                return False
+            img_packed = trimmed[pos + 9]
+            pos += 10
+            if img_packed & 0x80:
+                lct_size = 3 * (1 << ((img_packed & 0x07) + 1))
+                pos += lct_size
+            if pos >= n:
+                return False
+            lzw_min = trimmed[pos]
+            if lzw_min < 2 or lzw_min > 11:
+                return False
+            pos += 1
+            while True:
+                if pos >= n:
+                    return False
+                sub_len = trimmed[pos]
+                pos += 1
+                if sub_len == 0:
+                    break
+                pos += sub_len
+                if pos > n:
+                    return False
+            has_image = True
+        elif block == 0x21:  # Extension Introducer
+            if pos + 2 > n:
+                return False
+            label = trimmed[pos + 1]
+            pos += 2
+            ext_chunks: list[bytes] = []
+            while True:
+                if pos >= n:
+                    return False
+                sub_len = trimmed[pos]
+                pos += 1
+                if sub_len == 0:
+                    break
+                if pos + sub_len > n:
+                    return False
+                if label in (0x01, 0xFE, 0xFF):
+                    ext_chunks.append(trimmed[pos : pos + sub_len])
+                pos += sub_len
+            if ext_chunks and _contains_polyglot(b"".join(ext_chunks)):
+                return False
+        else:
+            return False
+    return has_image and seen_trailer and pos == n
 
 
 def _detect_image_mime(data: bytes) -> str | None:
@@ -275,7 +444,7 @@ def get_dashboard_summary(conn: sqlite3.Connection) -> DashboardSummaryResponse:
     ).fetchone()
 
     recipes = list_recipes(conn, include_inactive=False)
-    margins = [r.margin_percent for r in recipes if r.margin_percent is not None]
+    margins = [r.margin_percent for r in recipes if r.ingredients and r.margin_percent is not None]
     avg_margin = round(sum(margins) / len(margins), 1) if margins else None
 
     since = (datetime.now(UTC) - timedelta(days=30)).replace(microsecond=0).isoformat()

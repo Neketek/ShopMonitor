@@ -91,11 +91,34 @@ function Invoke-Native {
         [string[]]$Arguments = @()
     )
     # Prevent PowerShell 5.1 ISE / 2>&1 redirection from turning normal native stderr progress into terminating errors
+    # and force UTF-8 stdio so piped Python/Node children never crash on non-ASCII paths (e.g. Ukrainian Desktop) or Vite glyphs.
     $prevEap = $ErrorActionPreference
+    $prevPyUtf8 = $env:PYTHONUTF8
+    $prevPyIoEnc = $env:PYTHONIOENCODING
     $ErrorActionPreference = "Continue"
+    $env:PYTHONUTF8 = "1"
+    $env:PYTHONIOENCODING = "utf-8"
     try {
         & $FilePath @Arguments | Out-Host
         return [int]$LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+        if ($null -eq $prevPyUtf8) { Remove-Item Env:PYTHONUTF8 -ErrorAction SilentlyContinue } else { $env:PYTHONUTF8 = $prevPyUtf8 }
+        if ($null -eq $prevPyIoEnc) { Remove-Item Env:PYTHONIOENCODING -ErrorAction SilentlyContinue } else { $env:PYTHONIOENCODING = $prevPyIoEnc }
+    }
+}
+
+function Invoke-GitCapture {
+    param([string[]]$Arguments = @())
+    # PowerShell 5.1 turns redirected native stderr (2>$null) into terminating errors when $ErrorActionPreference = "Stop"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & git @Arguments 2>$null
+        return [pscustomobject]@{
+            ExitCode = [int]$LASTEXITCODE
+            Output   = if ($null -eq $output) { "" } else { (@($output) -join "`n").Trim() }
+        }
     } finally {
         $ErrorActionPreference = $prevEap
     }
@@ -346,20 +369,27 @@ if (-not $explicitInstallDir -and (Test-IsShopMonitorRoot $parentOfScript)) {
     }
 }
 
+$origLocation = (Get-Location).Path
+$savedUvEnv = @{}
+foreach ($uvVar in @("UV_MANAGED_PYTHON", "UV_NO_MANAGED_PYTHON", "UV_PYTHON_INSTALL_DIR", "UV_PYTHON_PREFERENCE", "UV_PYTHON_DOWNLOADS", "UV_CACHE_DIR")) {
+    $savedUvEnv[$uvVar] = [Environment]::GetEnvironmentVariable($uvVar, "Process")
+}
+
+try {
 Set-Location -LiteralPath $projectRoot
 
 if ($usedExistingCheckout) {
     if ($explicitRepoUrl) {
-        $originUrl = (& git remote get-url origin 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $originUrl -and ($originUrl.ToString().Trim() -ne $RepoUrl)) {
-            Write-Warn "Existing checkout remote 'origin' ($($originUrl.ToString().Trim())) differs from -RepoUrl ($RepoUrl). Pass -InstallDir to clone separately or update origin manually."
+        $originRes = Invoke-GitCapture -Arguments @("remote", "get-url", "origin")
+        if ($originRes.ExitCode -eq 0 -and $originRes.Output -and ($originRes.Output -ne $RepoUrl)) {
+            Write-Warn "Existing checkout remote 'origin' ($($originRes.Output)) differs from -RepoUrl ($RepoUrl). Pass -InstallDir to clone separately or update origin manually."
         }
     }
     if ($explicitBranch) {
-        $curBranch = (& git rev-parse --abbrev-ref HEAD 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $curBranch -and ($curBranch.ToString().Trim() -ne $Branch)) {
-            $dirtyTracked = (& git status --porcelain --untracked-files=no 2>$null)
-            if ($dirtyTracked) {
+        $branchRes = Invoke-GitCapture -Arguments @("rev-parse", "--abbrev-ref", "HEAD")
+        if ($branchRes.ExitCode -eq 0 -and $branchRes.Output -and ($branchRes.Output -ne $Branch)) {
+            $dirtyRes = Invoke-GitCapture -Arguments @("status", "--porcelain", "--untracked-files=no")
+            if ($dirtyRes.Output) {
                 throw "Cannot switch existing checkout to branch '$Branch': uncommitted changes present."
             }
             Write-Info "Switching existing checkout to branch '$Branch'..."
@@ -582,13 +612,34 @@ Write-Host "  - Launch GUI:  double-click ShopMonitor.lnk (right-click -> Pin to
 Write-Host "  - CLI start:   $uvCmd run app"
 
 if ($LaunchAfterSetup) {
-    $pythonw = Get-ChildItem -Path (Join-Path $localPythonDir "*\pythonw.exe") -File -ErrorAction SilentlyContinue |
-        Sort-Object FullName |
-        Select-Object -First 1
+    $pythonw = $null
+    if (Test-Path -LiteralPath $localPythonDir) {
+        $pyDirs = Get-ChildItem -LiteralPath $localPythonDir -Directory -ErrorAction SilentlyContinue | Sort-Object Name
+        foreach ($dir in $pyDirs) {
+            $cand = Join-Path $dir.FullName "pythonw.exe"
+            if (Test-Path -LiteralPath $cand) {
+                $pythonw = $cand
+                break
+            }
+        }
+    }
     if ($null -ne $pythonw) {
-        Start-Process -FilePath $pythonw.FullName -ArgumentList "`"$(Join-Path $projectRoot 'scripts\launcher.py')`"" -WorkingDirectory $projectRoot
+        Start-Process -FilePath $pythonw -ArgumentList "`"$(Join-Path $projectRoot 'scripts\launcher.py')`"" -WorkingDirectory $projectRoot
     } else {
         $venvPythonw = Join-Path $projectRoot ".venv\Scripts\pythonw.exe"
         Start-Process -FilePath $venvPythonw -ArgumentList "`"$(Join-Path $projectRoot 'scripts\launcher.py')`"" -WorkingDirectory $projectRoot
+    }
+}
+} finally {
+    if ($origLocation -and (Test-Path -LiteralPath $origLocation)) {
+        Set-Location -LiteralPath $origLocation
+    }
+    foreach ($uvVar in $savedUvEnv.Keys) {
+        $origVal = $savedUvEnv[$uvVar]
+        if ($null -eq $origVal) {
+            Remove-Item "Env:$uvVar" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($uvVar, $origVal, "Process")
+        }
     }
 }

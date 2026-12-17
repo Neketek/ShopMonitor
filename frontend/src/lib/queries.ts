@@ -7,21 +7,25 @@ import {
 import { api } from "./api";
 import type {
   AppSettingsUpdate,
+  Category,
   CategoryCreateInput,
   CategoryUpdateInput,
   DailyRevenueUpsertInput,
+  Item,
   ItemCreateInput,
   ItemPackageCreateInput,
   ItemPackageUpdateInput,
   ItemUpdateInput,
   OperatingExpenseCreateInput,
   OperatingExpenseUpdateInput,
+  Recipe,
   RecipeCreateInput,
   RecipeUpdateInput,
   SaleBatchCreateInput,
   SortDir,
   StockReceiptBatchInput,
   StocktakeCreateInput,
+  Supplier,
   SupplierCreateInput,
   SupplierUpdateInput,
   WriteoffBatchInput,
@@ -106,8 +110,15 @@ export function useCreateCategory() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: CategoryCreateInput) => api.createCategory(body),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: queryKeys.categories });
+    onSuccess: async (created) => {
+      qc.setQueryData<Category[]>(queryKeys.categories, (prev) =>
+        prev
+          ? prev.some((c) => c.id === created.id)
+            ? prev
+            : [...prev, created]
+          : [created],
+      );
+      await qc.invalidateQueries({ queryKey: queryKeys.categories });
     },
   });
 }
@@ -162,8 +173,15 @@ export function useCreateSupplier() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: SupplierCreateInput) => api.createSupplier(body),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: queryKeys.suppliers });
+    onSuccess: async (created) => {
+      qc.setQueryData<Supplier[]>(queryKeys.suppliers, (prev) =>
+        prev
+          ? prev.some((s) => s.id === created.id)
+            ? prev
+            : [...prev, created]
+          : [created],
+      );
+      await qc.invalidateQueries({ queryKey: queryKeys.suppliers });
     },
   });
 }
@@ -361,11 +379,20 @@ export function useCreateItem() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: ItemCreateInput) => api.createItem(body),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: queryKeys.items });
-      qc.invalidateQueries({ queryKey: queryKeys.categories });
-      qc.invalidateQueries({ queryKey: queryKeys.dashboard });
-      qc.invalidateQueries({ queryKey: queryKeys.movements });
+    onSuccess: async (created) => {
+      qc.setQueryData<Item[]>(queryKeys.items, (prev) =>
+        prev
+          ? prev.some((i) => i.id === created.id)
+            ? prev
+            : [...prev, created]
+          : [created],
+      );
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: queryKeys.items }),
+        qc.invalidateQueries({ queryKey: queryKeys.categories }),
+        qc.invalidateQueries({ queryKey: queryKeys.dashboard }),
+        qc.invalidateQueries({ queryKey: queryKeys.movements }),
+      ]);
     },
   });
 }
@@ -405,11 +432,20 @@ export function useCreateRecipe() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: RecipeCreateInput) => api.createRecipe(body),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: queryKeys.recipes });
-      qc.invalidateQueries({ queryKey: queryKeys.categories });
-      qc.invalidateQueries({ queryKey: queryKeys.items });
-      qc.invalidateQueries({ queryKey: queryKeys.dashboard });
+    onSuccess: async (created) => {
+      qc.setQueryData<Recipe[]>(queryKeys.recipes, (prev) =>
+        prev
+          ? prev.some((r) => r.id === created.id)
+            ? prev
+            : [...prev, created]
+          : [created],
+      );
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: queryKeys.recipes }),
+        qc.invalidateQueries({ queryKey: queryKeys.categories }),
+        qc.invalidateQueries({ queryKey: queryKeys.items }),
+        qc.invalidateQueries({ queryKey: queryKeys.dashboard }),
+      ]);
     },
   });
 }

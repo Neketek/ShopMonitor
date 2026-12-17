@@ -110,12 +110,23 @@ export function SearchableItemSelect({
       setOpen(false);
     };
     const handleScrollOrResize = () => updatePosition();
+    const handleEscape = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
 
     document.addEventListener("mousedown", handleOutside);
+    window.addEventListener("keydown", handleEscape, true);
     window.addEventListener("resize", handleScrollOrResize);
     window.addEventListener("scroll", handleScrollOrResize, true);
     return () => {
       document.removeEventListener("mousedown", handleOutside);
+      window.removeEventListener("keydown", handleEscape, true);
       window.removeEventListener("resize", handleScrollOrResize);
       window.removeEventListener("scroll", handleScrollOrResize, true);
     };
@@ -241,6 +252,7 @@ export function SearchableItemSelect({
                     onClick={() => {
                       setTypeFilter(tp);
                       setHighlightIdx(0);
+                      searchInputRef.current?.focus();
                     }}
                     className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
                       typeFilter === tp
