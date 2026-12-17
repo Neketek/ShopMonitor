@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -51,6 +52,18 @@ def _replace_once(
     return updated
 
 
+def _read_raw_text(path: Path) -> str:
+    """Read UTF-8 preserving exact original LF / CRLF line endings."""
+    with path.open("r", encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def _write_raw_text(path: Path, content: str) -> None:
+    """Write UTF-8 preserving exact original LF / CRLF line endings."""
+    with path.open("w", encoding="utf-8", newline="") as f:
+        f.write(content)
+
+
 def read_versions(root_dir: Path = ROOT_DIR) -> dict[str, str]:
     """Read current version strings from every versioned file under root_dir."""
     found: dict[str, str] = {}
@@ -58,8 +71,9 @@ def read_versions(root_dir: Path = ROOT_DIR) -> dict[str, str]:
     pyproject = root_dir / "pyproject.toml"
     if pyproject.exists():
         text = pyproject.read_text(encoding="utf-8")
+        # Constrain match to [project] section (do not cross into subsequent [sections])
         m = re.search(
-            r'(?ms)^\[project\]\s.*?^version\s*=\s*"([^"]+)"',
+            r'(?ms)^\[project\]\s*(?:(?!^\[).)*?^version\s*=\s*"([^"]+)"',
             text,
         )
         if m:
@@ -90,6 +104,16 @@ def read_versions(root_dir: Path = ROOT_DIR) -> dict[str, str]:
         if isinstance(root_pkg, dict) and isinstance(root_pkg.get("version"), str):
             found['frontend/package-lock.json (packages[""])'] = root_pkg["version"]
 
+    uv_lock = root_dir / "uv.lock"
+    if uv_lock.exists():
+        text = uv_lock.read_text(encoding="utf-8")
+        m_lock = re.search(
+            r'(?ms)^\[\[package\]\]\s*\nname\s*=\s*"shopmonitor"\s*\nversion\s*=\s*"([^"]+)"',
+            text,
+        )
+        if m_lock:
+            found["uv.lock"] = m_lock.group(1)
+
     return found
 
 
@@ -108,27 +132,26 @@ def set_version(
 ) -> list[str]:
     """Update version across all versioned project files and return modified labels."""
     normalized = normalize_version(version)
-    updated_files: list[str] = []
+    staged: list[tuple[str, Path, str, str]] = []  # (label, path, old_text, new_text)
 
-    # 1. pyproject.toml ([project] section only)
+    # 1. pyproject.toml ([project] section only — never cross into later [sections])
     pyproject = root_dir / "pyproject.toml"
     if pyproject.exists():
-        text = pyproject.read_text(encoding="utf-8")
+        old_text = _read_raw_text(pyproject)
         new_text = _replace_once(
-            text,
-            r'(?ms)(^\[project\]\s.*?^version\s*=\s*")[^"]+(")',
+            old_text,
+            r'(?ms)(^\[project\]\r?\n(?:(?!^\[).)*?^version\s*=\s*")[^"]+(")',
             rf"\g<1>{normalized}\g<2>",
             "pyproject.toml [project].version",
         )
-        pyproject.write_text(new_text, encoding="utf-8")
-        updated_files.append("pyproject.toml")
+        staged.append(("pyproject.toml", pyproject, old_text, new_text))
 
     # 2. app/main.py (FastAPI app version & /api/health payload)
     main_py = root_dir / "app" / "main.py"
     if main_py.exists():
-        text = main_py.read_text(encoding="utf-8")
+        old_text = _read_raw_text(main_py)
         new_text = _replace_once(
-            text,
+            old_text,
             r'(?m)(^\s*version=")[^"]+(",)',
             rf"\g<1>{normalized}\g<2>",
             "app/main.py FastAPI version",
@@ -139,55 +162,75 @@ def set_version(
             rf"\g<1>{normalized}\g<2>",
             "app/main.py /api/health version",
         )
-        main_py.write_text(new_text, encoding="utf-8")
-        updated_files.append("app/main.py")
+        staged.append(("app/main.py", main_py, old_text, new_text))
 
     # 3. frontend/package.json (targeted top-level replacement preserves exact formatting)
     pkg_json = root_dir / "frontend" / "package.json"
     if pkg_json.exists():
-        text = pkg_json.read_text(encoding="utf-8")
+        old_text = _read_raw_text(pkg_json)
         new_text = _replace_once(
-            text,
+            old_text,
             r'(?m)(^  "version":\s*")[^"]+(")',
             rf"\g<1>{normalized}\g<2>",
             "frontend/package.json version",
         )
-        pkg_json.write_text(new_text, encoding="utf-8")
-        updated_files.append("frontend/package.json")
+        staged.append(("frontend/package.json", pkg_json, old_text, new_text))
 
-    # 4. frontend/package-lock.json (root version + packages[""].version)
+    # 4. frontend/package-lock.json (root version + packages[""].version — never cross '}' boundary)
     pkg_lock = root_dir / "frontend" / "package-lock.json"
     if pkg_lock.exists():
-        text = pkg_lock.read_text(encoding="utf-8")
+        old_text = _read_raw_text(pkg_lock)
         new_text = _replace_once(
-            text,
+            old_text,
             r'(?m)(^  "version":\s*")[^"]+(")',
             rf"\g<1>{normalized}\g<2>",
             "frontend/package-lock.json root version",
         )
         new_text = _replace_once(
             new_text,
-            r'(?ms)(^    "":\s*\{.*?\n      "version":\s*")[^"]+(")',
+            r'(?ms)(^    "":\s*\{[^}]*?\r?\n      "version":\s*")[^"]+(")',
             rf"\g<1>{normalized}\g<2>",
             'frontend/package-lock.json packages[""].version',
         )
-        pkg_lock.write_text(new_text, encoding="utf-8")
-        updated_files.append("frontend/package-lock.json")
+        staged.append(("frontend/package-lock.json", pkg_lock, old_text, new_text))
 
-    # 5. Refresh uv.lock offline if uv is available
+    # Write all staged files once every regex match succeeded; rollback if uv lock fails
+    updated_files: list[str] = []
+    for label, path, _, new_text in staged:
+        _write_raw_text(path, new_text)
+        updated_files.append(label)
+
+    # 5. Refresh uv.lock offline
     if update_uv_lock and (root_dir / "uv.lock").exists():
         uv_exe = root_dir / ".tools" / "uv" / ("uv.exe" if sys.platform == "win32" else "uv")
         uv_cmd = str(uv_exe) if uv_exe.exists() else shutil.which("uv")
-        if uv_cmd:
-            res = subprocess.run(
-                [uv_cmd, "lock", "--offline"],
-                cwd=str(root_dir),
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(f"uv lock --offline failed: {res.stderr.strip() or res.stdout.strip()}")
-            updated_files.append("uv.lock")
+        if not uv_cmd:
+            for _, path, old_text, _ in staged:
+                _write_raw_text(path, old_text)
+            raise RuntimeError("uv executable not found; cannot refresh uv.lock (pass --no-lock to skip).")
+
+        uv_env = os.environ.copy()
+        local_cache = root_dir / ".tools" / "uv-cache"
+        local_python = root_dir / ".tools" / "python"
+        if local_cache.exists():
+            uv_env["UV_CACHE_DIR"] = str(local_cache)
+        if local_python.exists():
+            uv_env["UV_PYTHON_INSTALL_DIR"] = str(local_python)
+        res = subprocess.run(
+            [uv_cmd, "lock", "--offline"],
+            cwd=str(root_dir),
+            env=uv_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if res.returncode != 0:
+            for _, path, old_text, _ in staged:
+                _write_raw_text(path, old_text)
+            err_text = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(f"uv lock --offline failed: {err_text}")
+        updated_files.append("uv.lock")
 
     return updated_files
 

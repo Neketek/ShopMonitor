@@ -54,13 +54,22 @@ export function WarehousePage() {
   const [sortBy, setSortBy] = useState("name");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
 
+  const effectiveCategoryFilter =
+    categoryFilter &&
+    (categories.length === 0 ||
+      categories.some((c) => String(c.id) === categoryFilter))
+      ? categoryFilter
+      : "";
+
   const { data: paged, isLoading, isFetching } = useItemsPaged({
     page,
     page_size: pageSize,
     sort_by: sortBy,
     sort_dir: sortDir,
     item_type: typeFilter || undefined,
-    category_id: categoryFilter ? Number(categoryFilter) : undefined,
+    category_id: effectiveCategoryFilter
+      ? Number(effectiveCategoryFilter)
+      : undefined,
     search: search || undefined,
     include_inactive: showArchived,
   });
@@ -140,7 +149,7 @@ export function WarehousePage() {
           </div>
 
           <select
-            value={categoryFilter}
+            value={effectiveCategoryFilter}
             onChange={(e) => {
               setCategoryFilter(e.target.value);
               setPage(1);
@@ -375,7 +384,8 @@ export function WarehousePage() {
                           <button
                             type="button"
                             onClick={() => handleToggleActive(item)}
-                            className="rounded-md border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-600 hover:bg-stone-100"
+                            disabled={updateItem.isPending}
+                            className="rounded-md border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-600 hover:bg-stone-100 disabled:opacity-50"
                           >
                             {item.is_active ? t("wh.archiveBtn") : t("wh.restoreBtn")}
                           </button>

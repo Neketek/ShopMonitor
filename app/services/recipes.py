@@ -4,7 +4,7 @@ import sqlite3
 
 from fastapi import HTTPException
 
-from app.db import utc_now_iso
+from app.db import escape_like, utc_now_iso
 from app.schemas import (
     RecipeCreate,
     RecipeIngredientInput,
@@ -30,7 +30,7 @@ def _load_recipe_ingredients(conn: sqlite3.Connection, recipe_id: int) -> list[R
                 WHEN 'utility' THEN 3
                 WHEN 'resale' THEN 4
             END,
-            LOWER(i.name) ASC
+            PY_LOWER(i.name) ASC
         """,
         (recipe_id,),
     ).fetchall()
@@ -78,7 +78,12 @@ def _row_to_recipe(conn: sqlite3.Connection, row: sqlite3.Row) -> RecipeResponse
     )
 
 
-def _validate_ingredients(conn: sqlite3.Connection, ingredients: list[RecipeIngredientInput]) -> None:
+def _validate_ingredients(
+    conn: sqlite3.Connection,
+    ingredients: list[RecipeIngredientInput],
+    *,
+    allowed_existing_item_ids: set[int] | None = None,
+) -> None:
     seen: set[int] = set()
     for ing in ingredients:
         if ing.item_id in seen:
@@ -91,16 +96,23 @@ def _validate_ingredients(conn: sqlite3.Connection, ingredients: list[RecipeIngr
     if seen:
         placeholders = ",".join("?" for _ in seen)
         rows = conn.execute(
-            f"SELECT id FROM items WHERE id IN ({placeholders})",
+            f"SELECT id, name, is_active FROM items WHERE id IN ({placeholders})",
             list(seen),
         ).fetchall()
-        found = {int(r["id"]) for r in rows}
-        missing = seen - found
+        by_id = {int(r["id"]): r for r in rows}
+        missing = seen - set(by_id.keys())
         if missing:
             raise HTTPException(
                 status_code=400,
                 detail=f"Ingredient item(s) not found: {sorted(missing)}",
             )
+        allowed = allowed_existing_item_ids or set()
+        for iid, row in by_id.items():
+            if not int(row["is_active"]) and iid not in allowed:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Ingredient '{row['name']}' is archived. Restore it before adding to a recipe.",
+                )
 
 
 def list_recipes(
@@ -118,8 +130,11 @@ def list_recipes(
         clauses.append("r.category_id = ?")
         params.append(category_id)
     if search and search.strip():
-        clauses.append("(LOWER(r.name) LIKE ? OR LOWER(COALESCE(c.name, '')) LIKE ? OR LOWER(r.notes) LIKE ?)")
-        like = f"%{search.strip().lower()}%"
+        clauses.append(
+            "(PY_LOWER(r.name) LIKE ? ESCAPE '\\' OR PY_LOWER(COALESCE(c.name, '')) LIKE ? ESCAPE '\\' "
+            "OR PY_LOWER(r.notes) LIKE ? ESCAPE '\\')"
+        )
+        like = f"%{escape_like(search.strip())}%"
         params.extend([like, like, like])
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -129,7 +144,7 @@ def list_recipes(
         FROM recipes r
         LEFT JOIN categories c ON c.id = r.category_id
         {where_sql}
-        ORDER BY LOWER(COALESCE(c.name, '')) ASC, LOWER(r.name) ASC
+        ORDER BY PY_LOWER(COALESCE(c.name, '')) ASC, PY_LOWER(r.name) ASC
         """,
         params,
     ).fetchall()
@@ -154,6 +169,12 @@ def get_recipe(conn: sqlite3.Connection, recipe_id: int) -> RecipeResponse:
 
 def create_recipe(conn: sqlite3.Connection, payload: RecipeCreate) -> RecipeResponse:
     ensure_category_exists(conn, payload.category_id)
+    dup = conn.execute("SELECT id FROM recipes WHERE PY_LOWER(name) = ?", (payload.name.lower(),)).fetchone()
+    if dup:
+        raise HTTPException(
+            status_code=409,
+            detail=f"A recipe named '{payload.name}' already exists",
+        )
     _validate_ingredients(conn, payload.ingredients)
     now = utc_now_iso()
 
@@ -197,9 +218,23 @@ def update_recipe(conn: sqlite3.Connection, recipe_id: int, payload: RecipeUpdat
         raise HTTPException(status_code=404, detail="Recipe not found")
 
     if payload.ingredients is not None:
-        _validate_ingredients(conn, payload.ingredients)
+        existing_ing_ids = {
+            int(r["item_id"])
+            for r in conn.execute("SELECT item_id FROM recipe_ingredients WHERE recipe_id = ?", (recipe_id,)).fetchall()
+        }
+        _validate_ingredients(conn, payload.ingredients, allowed_existing_item_ids=existing_ing_ids)
 
     new_name = payload.name if payload.name is not None else existing["name"]
+    if payload.name is not None:
+        dup = conn.execute(
+            "SELECT id FROM recipes WHERE PY_LOWER(name) = ? AND id != ?",
+            (new_name.lower(), recipe_id),
+        ).fetchone()
+        if dup:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A recipe named '{new_name}' already exists",
+            )
     if payload.clear_category:
         new_category_id = None
     elif payload.category_id is not None:
@@ -246,6 +281,15 @@ def delete_recipe(conn: sqlite3.Connection, recipe_id: int) -> None:
     existing = conn.execute("SELECT id FROM recipes WHERE id = ?", (recipe_id,)).fetchone()
     if not existing:
         raise HTTPException(status_code=404, detail="Recipe not found")
+    in_sales = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM sales_lines WHERE target_type = 'recipe' AND target_id = ?",
+        (recipe_id,),
+    ).fetchone()["cnt"]
+    if in_sales > 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Recipe has sales history. Archive it instead of deleting.",
+        )
     conn.execute(
         "DELETE FROM pos_name_mappings WHERE target_type = 'recipe' AND target_id = ?",
         (recipe_id,),

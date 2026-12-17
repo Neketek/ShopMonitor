@@ -14,13 +14,14 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import os
-import socket
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
+import urllib.request
 import webbrowser
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox, scrolledtext
@@ -35,8 +36,8 @@ from scripts.updater import (
     get_configured_repo_url,
     get_git_short_commit,
     get_venv_python,
-    has_venv,
     install_environment,
+    is_environment_ready,
     is_ssh_remote_url,
 )
 
@@ -79,6 +80,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "popupInstallDoneBody": "Середовище ShopMonitor успішно встановлено. Тепер можна запускати застосунок.",
         "popupErrorTitle": "Помилка оновлення",
         "popupInstallErrorTitle": "Помилка встановлення",
+        "popupBusyCloseTitle": "Триває операція",
+        "popupBusyCloseBody": "Зачекайте завершення встановлення або оновлення перед закриттям лаунчера.",
+        "popupStartErrorTitle": "Не вдалося запустити сервер",
         "logTitle": "Журнал",
     },
     "en": {
@@ -119,6 +123,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "popupInstallDoneBody": "ShopMonitor environment is installed and ready to run.",
         "popupErrorTitle": "Update Error",
         "popupInstallErrorTitle": "Installation Error",
+        "popupBusyCloseTitle": "Operation in Progress",
+        "popupBusyCloseBody": "Please wait for the current install or update to finish before closing the launcher.",
+        "popupStartErrorTitle": "Failed to Start Server",
         "logTitle": "Log",
     },
 }
@@ -130,12 +137,20 @@ def _read_dotenv_values() -> dict[str, str]:
     if not env_file.exists():
         return values
     try:
-        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        for raw_line in env_file.read_text(encoding="utf-8-sig").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
-            values[k.strip()] = v.strip().strip('"').strip("'")
+            val = v.strip()
+            if val and val[0] in ('"', "'") and val[-1:] == val[0] and len(val) >= 2:
+                val = val[1:-1]
+            else:
+                if " #" in val:
+                    val = val.split(" #", 1)[0].strip()
+                elif "\t#" in val:
+                    val = val.split("\t#", 1)[0].strip()
+            values[k.strip().upper()] = val
     except OSError:
         pass
     return values
@@ -154,6 +169,62 @@ def _get_host_and_port() -> tuple[str, int]:
     return host, port
 
 
+def _create_windows_kill_on_close_job() -> int | None:
+    """Create a Win32 Job Object so child & grandchild server processes die with the launcher."""
+    if os.name != "nt":
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in ("r", "w", "o", "rb", "wb", "ob")]
+
+        class _BASIC_LIMIT(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class _EXTENDED_LIMIT(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BASIC_LIMIT),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        info = _EXTENDED_LIMIT()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        if not ok:
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _assign_process_to_job(job_handle: int | None, proc: subprocess.Popen[str]) -> None:
+    if os.name != "nt" or not job_handle:
+        return
+    with contextlib.suppress(Exception):
+        handle = getattr(proc, "_handle", None)
+        if handle:
+            ctypes.windll.kernel32.AssignProcessToJobObject(ctypes.c_void_p(job_handle), ctypes.c_void_p(int(handle)))
+
+
 class ShopMonitorLauncher:
     def __init__(self) -> None:
         if os.name == "nt":
@@ -162,6 +233,9 @@ class ShopMonitorLauncher:
 
         self.lang = "uk"
         self.server_proc: subprocess.Popen[str] | None = None
+        self.server_ready: bool = False
+        self._closing: bool = False
+        self._job_handle: int | None = _create_windows_kill_on_close_job()
         self.busy_mode: str | None = None  # "install" | "update" | None
         # Remote status: idle | checking | up_to_date | available | check_failed | updated | ssh_disabled | error
         self.remote_status: str = "idle"
@@ -169,6 +243,8 @@ class ShopMonitorLauncher:
         self.remote_short_commit: str = ""
         self.repo_url: str = get_configured_repo_url()
         self.ssh_remote: bool = is_ssh_remote_url(self.repo_url)
+        self._cached_version: str = get_app_version()
+        self._cached_commit: str = get_git_short_commit()
 
         self.root = tk.Tk()
         self.root.title("ShopMonitor")
@@ -186,16 +262,22 @@ class ShopMonitorLauncher:
 
         self._build_ui()
         self._refresh_texts()
-        self._log(f"ShopMonitor v{get_app_version()} ({get_git_short_commit()})")
+        self._log(f"ShopMonitor v{self._cached_version} ({self._cached_commit})")
         self._log(f"Repo: {self.repo_url}")
-        if not has_venv():
-            self._log("Virtual environment (.venv) not found — click Install to set up.")
+        if not is_environment_ready():
+            self._log("Environment incomplete (.venv or frontend build missing) — click Install to set up.")
         elif self.ssh_remote:
             self._log("Automatic update unavailable for SSH remote. Switch remote to HTTPS.")
         else:
             self.root.after(150, self._check_updates_on_startup)
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _ui_call(self, fn: Callable[[], None]) -> None:
+        if self._closing:
+            return
+        with contextlib.suppress(RuntimeError, tk.TclError):
+            self.root.after(0, fn)
 
     def t(self, key: str) -> str:
         return STRINGS[self.lang].get(key, key)
@@ -403,13 +485,13 @@ class ShopMonitorLauncher:
             self.status_lbl.config(text=self.t("statusReady"), fg="#734227")
 
     def _refresh_texts(self) -> None:
-        installed = has_venv()
+        installed = is_environment_ready()
         is_running = self.server_proc is not None and self.server_proc.poll() is None
         is_busy = self.busy_mode is not None
 
         self.subtitle_lbl.config(text=self.t("subtitle"))
         self.lang_btn.config(text="EN" if self.lang == "uk" else "UA")
-        self.version_lbl.config(text=f"{self.t('version')}: v{get_app_version()} ({get_git_short_commit()})")
+        self.version_lbl.config(text=f"{self.t('version')}: v{self._cached_version} ({self._cached_commit})")
         self.log_title_lbl.config(text=self.t("logTitle"))
 
         if is_running:
@@ -422,7 +504,10 @@ class ShopMonitorLauncher:
             self.open_btn.config(text=f"↗  {self.t('open')} ({self._browser_url()})")
             if not self.open_btn.winfo_ismapped():
                 self.open_btn.pack(fill="x", pady=(0, 6), before=self.log_title_lbl)
-            self.status_lbl.config(text=self.t("statusRunning"), fg="#246c49")
+            if self.server_ready:
+                self.status_lbl.config(text=self.t("statusRunning"), fg="#246c49")
+            else:
+                self.status_lbl.config(text=self.t("statusStarting"), fg="#9a5b13")
         else:
             self.run_btn.config(
                 text=f"▶  {self.t('run')}",
@@ -443,7 +528,7 @@ class ShopMonitorLauncher:
         elif self.ssh_notice_lbl.winfo_ismapped():
             self.ssh_notice_lbl.pack_forget()
 
-        # Action button switches between Install (when .venv missing) and Update
+        # Action button switches between Install (when .venv or frontend build missing) and Update
         if self.busy_mode == "install":
             self.update_btn.config(
                 text=self.t("installing"),
@@ -470,7 +555,7 @@ class ShopMonitorLauncher:
                 activeforeground="#ffffff",
                 cursor="hand2",
             )
-        elif self.ssh_remote:
+        elif self.ssh_remote or self.remote_status == "checking":
             self.update_btn.config(
                 text=f"↻  {self.t('update')}",
                 state="disabled",
@@ -503,7 +588,7 @@ class ShopMonitorLauncher:
         self.run_btn.config(state="disabled" if (is_busy or not installed) else "normal")
 
     def _check_updates_on_startup(self) -> None:
-        if self.busy_mode is not None or not has_venv() or self.ssh_remote:
+        if self.busy_mode is not None or not is_environment_ready() or self.ssh_remote:
             return
 
         self.remote_status = "checking"
@@ -526,7 +611,7 @@ class ShopMonitorLauncher:
                         self.remote_short_commit = res.remote_commit
                     self._refresh_texts()
 
-                self.root.after(0, on_done)
+                self._ui_call(on_done)
             except Exception as exc:
                 self._log(f"Startup update check skipped/failed: {exc}")
 
@@ -536,12 +621,14 @@ class ShopMonitorLauncher:
                     self.remote_status = "check_failed"
                     self._refresh_texts()
 
-                self.root.after(0, on_err)
+                self._ui_call(on_err)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _browser_url(self) -> str:
         host, port = _get_host_and_port()
+        if ":" in host and not host.startswith("["):
+            return f"http://[{host}]:{port}"
         return f"http://{host}:{port}"
 
     def _log(self, text: str) -> None:
@@ -553,7 +640,7 @@ class ShopMonitorLauncher:
             self.log_box.see("end")
             self.log_box.config(state="disabled")
 
-        self.root.after(0, append)
+        self._ui_call(append)
 
     def _open_browser(self) -> None:
         webbrowser.open(self._browser_url())
@@ -565,8 +652,8 @@ class ShopMonitorLauncher:
             self._start_server()
 
     def _start_server(self) -> None:
-        if not has_venv():
-            self._log("Cannot start server: .venv is missing. Click Install first.")
+        if not is_environment_ready():
+            self._log("Cannot start server: environment is incomplete. Click Install first.")
             self._refresh_texts()
             return
 
@@ -577,44 +664,72 @@ class ShopMonitorLauncher:
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
             "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-        self.status_lbl.config(text=self.t("statusStarting"), fg="#9a5b13")
+        self.server_ready = False
         self._log(f"Starting ShopMonitor on {self._browser_url()} ...")
-        self.server_proc = subprocess.Popen(cmd, **kwargs)
+        try:
+            proc = subprocess.Popen(cmd, **kwargs)
+        except OSError as exc:
+            self._log(f"ERROR: Failed to launch server process: {exc}")
+            messagebox.showerror(self.t("popupStartErrorTitle"), str(exc), parent=self.root)
+            self._refresh_texts()
+            return
+
+        _assign_process_to_job(self._job_handle, proc)
+        self.server_proc = proc
         self._refresh_texts()
 
-        threading.Thread(target=self._wait_ready_and_open, daemon=True).start()
-        threading.Thread(target=self._stream_server_output, daemon=True).start()
+        threading.Thread(target=self._wait_ready_and_open, args=(proc,), daemon=True).start()
+        threading.Thread(target=self._stream_server_output, args=(proc,), daemon=True).start()
 
-    def _wait_ready_and_open(self) -> None:
-        host, port = _get_host_and_port()
+    def _wait_ready_and_open(self, proc: subprocess.Popen[str]) -> None:
+        url = self._browser_url()
+        health_url = f"{url}/api/health"
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
-            if self.server_proc is None or self.server_proc.poll() is not None:
+            if self._closing or self.server_proc is not proc or proc.poll() is not None:
                 return
             try:
-                with socket.create_connection((host, port), timeout=0.25):
-                    self._log(f"Server ready -> opening {self._browser_url()}")
-                    webbrowser.open(self._browser_url())
-                    return
-            except OSError:
+                with urllib.request.urlopen(health_url, timeout=0.4) as resp:
+                    if resp.status == 200:
+                        if self.server_proc is not proc or proc.poll() is not None:
+                            return
+
+                        def mark_ready() -> None:
+                            if self.server_proc is proc and proc.poll() is None:
+                                self.server_ready = True
+                                self._refresh_texts()
+
+                        self._ui_call(mark_ready)
+                        self._log(f"Server ready -> opening {url}")
+                        webbrowser.open(url)
+                        return
+            except Exception:
                 time.sleep(0.2)
 
-    def _stream_server_output(self) -> None:
-        proc = self.server_proc
-        if not proc or not proc.stdout:
+    def _stream_server_output(self, proc: subprocess.Popen[str]) -> None:
+        if not proc.stdout:
             return
-        for line in proc.stdout:
-            cleaned = line.strip()
-            if cleaned:
-                self._log(cleaned)
-        self.root.after(0, self._on_server_exited)
+        try:
+            for line in proc.stdout:
+                cleaned = line.strip()
+                if cleaned:
+                    self._log(cleaned)
+        except Exception as exc:
+            self._log(f"Log stream warning: {exc}")
+        finally:
+            self._ui_call(lambda: self._on_server_exited(proc))
 
-    def _on_server_exited(self) -> None:
+    def _on_server_exited(self, proc: subprocess.Popen[str]) -> None:
+        if self.server_proc is not proc:
+            return
         self.server_proc = None
+        self.server_ready = False
         self.status_lbl.config(text=self.t("statusStopped"), fg="#6e6357")
         self._refresh_texts()
 
@@ -622,21 +737,34 @@ class ShopMonitorLauncher:
         proc = self.server_proc
         if proc and proc.poll() is None:
             self._log("Stopping server...")
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            if os.name == "nt":
+                # Terminate full process tree (handles uvicorn --reload grandchildren too)
+                with contextlib.suppress(Exception):
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        timeout=5,
+                    )
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         self.server_proc = None
+        self.server_ready = False
         self.status_lbl.config(text=self.t("statusStopped"), fg="#6e6357")
         self._refresh_texts()
 
     def _on_install_or_update(self) -> None:
+        if self.busy_mode is not None or self.remote_status == "checking":
+            return
         if self.server_proc is not None and self.server_proc.poll() is None:
             self._log(self.t("stopBeforeUpdate"))
             self._stop_server()
 
-        mode = "install" if not has_venv() else "update"
+        mode = "install" if not is_environment_ready() else "update"
         if mode == "update" and self.ssh_remote:
             return
         self.busy_mode = mode
@@ -659,8 +787,13 @@ class ShopMonitorLauncher:
                 error_msg = str(exc)
                 self._log(f"ERROR: {error_msg}")
 
+            new_ver = get_app_version()
+            new_sha = get_git_short_commit()
+
             def finish() -> None:
                 self.busy_mode = None
+                self._cached_version = new_ver
+                self._cached_commit = new_sha
                 if error_msg is not None:
                     self.remote_status = "error"
                     self._refresh_texts()
@@ -717,12 +850,24 @@ class ShopMonitorLauncher:
                         parent=self.root,
                     )
 
-            self.root.after(0, finish)
+            self._ui_call(finish)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_close(self) -> None:
+        if self.busy_mode is not None:
+            messagebox.showwarning(
+                self.t("popupBusyCloseTitle"),
+                self.t("popupBusyCloseBody"),
+                parent=self.root,
+            )
+            return
+        self._closing = True
         self._stop_server()
+        if os.name == "nt" and self._job_handle:
+            with contextlib.suppress(Exception):
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._job_handle))
+            self._job_handle = None
         self.root.destroy()
 
     def run(self) -> None:

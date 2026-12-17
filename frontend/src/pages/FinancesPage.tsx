@@ -38,7 +38,8 @@ function currentMonthStr(): string {
 }
 
 function monthToBounds(ym: string): { from: string; to: string } {
-  const [yStr, mStr] = ym.split("-");
+  const safeYm = /^\d{4}-\d{2}$/.test(ym) ? ym : currentMonthStr();
+  const [yStr, mStr] = safeYm.split("-");
   const y = Number(yStr);
   const m = Number(mStr);
   const lastDay = new Date(y, m, 0).getDate();
@@ -125,6 +126,7 @@ export function FinancesPage() {
   const deleteExpense = useDeleteExpense();
 
   // Daily revenue form state
+  const [editingRevDate, setEditingRevDate] = useState<string | null>(null);
   const [revDate, setRevDate] = useState(todayDateStr);
   const [cashAmt, setCashAmt] = useState("");
   const [cardAmt, setCardAmt] = useState("");
@@ -145,25 +147,49 @@ export function FinancesPage() {
       ? liveRevTotal / Number(receiptsCnt)
       : null;
 
+  const resetRevenueForm = () => {
+    setEditingRevDate(null);
+    setRevDate(todayDateStr());
+    setCashAmt("");
+    setCardAmt("");
+    setReceiptsCnt("");
+    setRevNote("");
+  };
+
   const handleSaveRevenue = async (e: FormEvent) => {
     e.preventDefault();
     if (!revDate) {
       pushToast(t("val.invalidDate"), "error");
       return;
     }
-    const cash = Number(cashAmt || 0);
-    const card = Number(cardAmt || 0);
-    const receipts = Number(receiptsCnt || 0);
-    if (
-      !Number.isFinite(cash) ||
-      cash < 0 ||
-      !Number.isFinite(card) ||
-      card < 0 ||
-      !Number.isInteger(receipts) ||
-      receipts < 0
-    ) {
+    if (cashAmt.trim() === "" && cardAmt.trim() === "" && receiptsCnt.trim() === "") {
+      pushToast(t("val.enterRevenueAmount"), "error");
+      return;
+    }
+    const cash = cashAmt.trim() === "" ? 0 : Number(cashAmt);
+    const card = cardAmt.trim() === "" ? 0 : Number(cardAmt);
+    const receipts = receiptsCnt.trim() === "" ? 0 : Number(receiptsCnt);
+    if (!Number.isFinite(cash) || cash < 0 || !Number.isFinite(card) || card < 0) {
       pushToast(t("val.nonNegativeAmount"), "error");
       return;
+    }
+    if (!Number.isInteger(receipts) || receipts < 0) {
+      pushToast(t("val.nonNegativeInteger"), "error");
+      return;
+    }
+    const existsForDate = revenues.some((r) => r.revenue_date === revDate);
+    if (existsForDate && editingRevDate !== revDate) {
+      if (
+        !window.confirm(
+          t("fin.confirmOverwriteRevenue").replace("{date}", revDate),
+        )
+      ) {
+        return;
+      }
+    } else if (cash === 0 && card === 0) {
+      if (!window.confirm(t("fin.confirmZeroRevenue").replace("{date}", revDate))) {
+        return;
+      }
     }
     try {
       await upsertRevenue.mutateAsync({
@@ -173,10 +199,12 @@ export function FinancesPage() {
         receipts_count: receipts,
         note: revNote.trim(),
       });
-      setCashAmt("");
-      setCardAmt("");
-      setReceiptsCnt("");
-      setRevNote("");
+      const entryMonth = revDate.slice(0, 7);
+      if (/^\d{4}-\d{2}$/.test(entryMonth) && entryMonth !== month) {
+        setMonth(entryMonth);
+        setRevPage(1);
+      }
+      resetRevenueForm();
       pushToast(t("toast.saved"), "success");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");
@@ -184,6 +212,7 @@ export function FinancesPage() {
   };
 
   const handleEditRevenue = (rev: DailyRevenue) => {
+    setEditingRevDate(rev.revenue_date);
     setRevDate(rev.revenue_date);
     setCashAmt(String(rev.cash_amount));
     setCardAmt(String(rev.card_amount));
@@ -246,6 +275,11 @@ export function FinancesPage() {
           amount,
           note: expNote.trim(),
         });
+      }
+      const entryMonth = expDate.slice(0, 7);
+      if (/^\d{4}-\d{2}$/.test(entryMonth) && entryMonth !== month) {
+        setMonth(entryMonth);
+        setExpPage(1);
       }
       resetExpenseForm();
       pushToast(t("toast.saved"), "success");
@@ -310,7 +344,10 @@ export function FinancesPage() {
             type="month"
             value={month}
             onChange={(e) => {
-              setMonth(e.target.value);
+              const nextMonth = /^\d{4}-\d{2}$/.test(e.target.value)
+                ? e.target.value
+                : currentMonthStr();
+              setMonth(nextMonth);
               setRevPage(1);
               setExpPage(1);
             }}
@@ -386,9 +423,21 @@ export function FinancesPage() {
       {activeTab === "revenue" && (
         <div className="space-y-5">
           <div className="rounded-xl border border-stone-200 bg-white p-5 shadow-xs">
-            <h2 className="mb-3 text-sm font-semibold text-stone-900">
-              {t("fin.revFormTitle")}
-            </h2>
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-stone-900">
+                {editingRevDate != null ? t("fin.revEditTitle") : t("fin.revFormTitle")}
+              </h2>
+              {editingRevDate != null && (
+                <button
+                  type="button"
+                  onClick={resetRevenueForm}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-stone-500 hover:text-stone-800"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  {t("common.cancel")}
+                </button>
+              )}
+            </div>
             <form noValidate onSubmit={handleSaveRevenue} className="space-y-3">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
                 <div>
@@ -586,8 +635,9 @@ export function FinancesPage() {
                             <button
                               type="button"
                               onClick={() => handleDeleteRevenue(r.id)}
+                              disabled={deleteRevenue.isPending}
                               aria-label="Delete"
-                              className="rounded-md border border-stone-200 p-1.5 text-stone-500 hover:bg-red-50 hover:text-red-700"
+                              className="rounded-md border border-stone-200 p-1.5 text-stone-500 hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -849,8 +899,9 @@ export function FinancesPage() {
                             <button
                               type="button"
                               onClick={() => handleDeleteExpense(exp.id)}
+                              disabled={deleteExpense.isPending}
                               aria-label="Delete"
-                              className="rounded-md border border-stone-200 p-1.5 text-stone-500 hover:bg-red-50 hover:text-red-700"
+                              className="rounded-md border border-stone-200 p-1.5 text-stone-500 hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>

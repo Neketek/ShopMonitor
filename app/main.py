@@ -33,6 +33,8 @@ async def lifespan(_app: FastAPI):
 
 
 def _sanitize_json_value(val: Any) -> Any:
+    if isinstance(val, (bytes, bytearray)):
+        return val.decode("utf-8", errors="replace")
     if isinstance(val, float) and not math.isfinite(val):
         return str(val)
     if isinstance(val, BaseException):
@@ -90,9 +92,13 @@ def create_app() -> FastAPI:
                 detail="Frontend build not found. Run 'npm run build' inside frontend/.",
             )
 
-        candidate = (FRONTEND_DIST / full_path).resolve()
-        if full_path and candidate.is_file() and FRONTEND_DIST.resolve() in candidate.parents:
-            return FileResponse(candidate)
+        if full_path and "\x00" not in full_path:
+            try:
+                candidate = (FRONTEND_DIST / full_path).resolve()
+                if candidate.is_file() and FRONTEND_DIST.resolve() in candidate.parents:
+                    return FileResponse(candidate)
+            except (OSError, ValueError):
+                pass
 
         return FileResponse(index_file)
 

@@ -7,7 +7,7 @@ from datetime import date
 
 from fastapi import HTTPException
 
-from app.db import utc_now_iso
+from app.db import local_date_range_to_utc_bounds, utc_now_iso
 from app.schemas import (
     PaginatedResponse,
     PeriodInventoryReportResponse,
@@ -49,7 +49,7 @@ def _parse_breakdown(raw: str) -> tuple[list[StocktakePackageCountResponse], flo
 
 def _build_stocktake_response(conn: sqlite3.Connection, row: sqlite3.Row) -> StocktakeResponse:
     line_rows = conn.execute(
-        "SELECT * FROM stocktake_lines WHERE stocktake_id = ? ORDER BY LOWER(item_name) ASC",
+        "SELECT * FROM stocktake_lines WHERE stocktake_id = ? ORDER BY PY_LOWER(item_name) ASC",
         (row["id"],),
     ).fetchall()
 
@@ -174,9 +174,49 @@ def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) ->
                 detail=f"Cannot run physical stocktake on non-stock utility item '{item['name']}'",
             )
 
+        # Prevent backdated stocktake before newer operational movements or newer stocktakes
+        newer_mv = conn.execute(
+            """
+            SELECT occurred_at FROM stock_movements
+            WHERE item_id = ? AND is_reversed = 0
+              AND movement_type != 'reversal'
+              AND COALESCE(reference_type, '') != 'initial'
+              AND occurred_at > ?
+            ORDER BY occurred_at DESC
+            LIMIT 1
+            """,
+            (line.item_id, counted_at),
+        ).fetchone()
+        if newer_mv is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot record backdated stocktake for '{item['name']}': "
+                    "newer stock movements already exist after this date."
+                ),
+            )
+        newer_st = conn.execute(
+            """
+            SELECT s.id FROM stocktakes s
+            JOIN stocktake_lines sl ON sl.stocktake_id = s.id
+            WHERE sl.item_id = ? AND s.is_reversed = 0 AND s.id != ? AND s.counted_at > ?
+            LIMIT 1
+            """,
+            (line.item_id, stocktake_id, counted_at),
+        ).fetchone()
+        if newer_st is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot record backdated stocktake for '{item['name']}': "
+                    "a newer stocktake already exists after this date."
+                ),
+            )
+
         expected_qty = round(float(item["current_stock"]), 4)
         breakdown_json = ""
-        if line.package_counts or line.loose_qty is not None:
+        use_breakdown = bool(line.package_counts) or (line.actual_qty is None and line.loose_qty is not None)
+        if use_breakdown:
             seen_pkg_ids: set[int] = set()
             packs_payload: list[dict[str, object]] = []
             total_from_packs = 0.0
@@ -210,9 +250,14 @@ def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) ->
         else:
             actual_qty = round(float(line.actual_qty or 0.0), 4)
 
+        if not math.isfinite(actual_qty) or actual_qty < 0:
+            raise HTTPException(status_code=400, detail=f"Invalid counted quantity for '{item['name']}'")
+
         diff_qty = round(actual_qty - expected_qty, 4)
         unit_cost = round(float(item["purchase_price"]), 6)
         diff_value = round(diff_qty * unit_cost, 4)
+        if not math.isfinite(diff_value):
+            raise HTTPException(status_code=400, detail=f"Discrepancy value overflow for '{item['name']}'")
 
         if diff_value < 0:
             shortage_value += abs(diff_value)
@@ -292,6 +337,35 @@ def reverse_stocktake(conn: sqlite3.Connection, stocktake_id: int) -> StocktakeR
     if int(st["is_reversed"]):
         raise HTTPException(status_code=409, detail="Stocktake is already reversed")
 
+    # Block out-of-order reversal if a newer unreversed stocktake already recounted any of these items
+    later_st = conn.execute(
+        """
+        SELECT s.id FROM stocktakes s
+        JOIN stocktake_lines sl ON sl.stocktake_id = s.id
+        WHERE s.is_reversed = 0
+          AND (s.counted_at > ? OR (s.counted_at = ? AND s.id > ?))
+          AND sl.item_id IN (SELECT item_id FROM stocktake_lines WHERE stocktake_id = ?)
+        LIMIT 1
+        """,
+        (st["counted_at"], st["counted_at"], stocktake_id, stocktake_id),
+    ).fetchone()
+    if later_st is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot reverse stocktake #{stocktake_id} because a newer stocktake "
+                f"(#{later_st['id']}) already exists for one or more of its items. Reverse the newer stocktake first."
+            ),
+        )
+
+    # Atomic guard against concurrent double-reversal
+    upd_st = conn.execute(
+        "UPDATE stocktakes SET is_reversed = 1 WHERE id = ? AND is_reversed = 0",
+        (stocktake_id,),
+    )
+    if upd_st.rowcount != 1:
+        raise HTTPException(status_code=409, detail="Stocktake is already reversed")
+
     now = utc_now_iso()
     movements = conn.execute(
         """
@@ -302,15 +376,17 @@ def reverse_stocktake(conn: sqlite3.Connection, stocktake_id: int) -> StocktakeR
     ).fetchall()
 
     for m in movements:
-        conn.execute("UPDATE stock_movements SET is_reversed = 1 WHERE id = ?", (m["id"],))
+        mv_upd = conn.execute(
+            "UPDATE stock_movements SET is_reversed = 1 WHERE id = ? AND is_reversed = 0",
+            (m["id"],),
+        )
+        if mv_upd.rowcount != 1:
+            continue
         restore_delta = -float(m["quantity_delta"])
-        cur = conn.execute("SELECT current_stock FROM items WHERE id = ?", (m["item_id"],)).fetchone()
-        if cur:
-            new_stock = round(float(cur["current_stock"]) + restore_delta, 4)
-            conn.execute(
-                "UPDATE items SET current_stock = ?, updated_at = ? WHERE id = ?",
-                (new_stock, now, m["item_id"]),
-            )
+        conn.execute(
+            "UPDATE items SET current_stock = ROUND(current_stock + ?, 4), updated_at = ? WHERE id = ?",
+            (restore_delta, now, m["item_id"]),
+        )
         conn.execute(
             """
             INSERT INTO stock_movements (
@@ -332,7 +408,6 @@ def reverse_stocktake(conn: sqlite3.Connection, stocktake_id: int) -> StocktakeR
             ),
         )
 
-    conn.execute("UPDATE stocktakes SET is_reversed = 1 WHERE id = ?", (stocktake_id,))
     updated = conn.execute("SELECT * FROM stocktakes WHERE id = ?", (stocktake_id,)).fetchone()
     return _build_stocktake_response(conn, updated)
 
@@ -354,6 +429,7 @@ def get_period_inventory_report(
         raise HTTPException(status_code=400, detail="date_from must not be after date_to")
     d_from = parsed_from.isoformat()
     d_to = parsed_to.isoformat()
+    utc_start, utc_end_excl = local_date_range_to_utc_bounds(parsed_from, parsed_to)
 
     sales_row = conn.execute(
         """
@@ -361,10 +437,10 @@ def get_period_inventory_report(
                COALESCE(SUM(total_cogs), 0) AS cogs
         FROM sales_batches
         WHERE is_reversed = 0
-          AND substr(occurred_at, 1, 10) >= ?
-          AND substr(occurred_at, 1, 10) <= ?
+          AND occurred_at >= ?
+          AND occurred_at < ?
         """,
-        (d_from, d_to),
+        (utc_start, utc_end_excl),
     ).fetchone()
 
     daily_rev_row = conn.execute(
@@ -382,10 +458,10 @@ def get_period_inventory_report(
         FROM stock_movements
         WHERE movement_type = 'writeoff'
           AND is_reversed = 0
-          AND substr(occurred_at, 1, 10) >= ?
-          AND substr(occurred_at, 1, 10) <= ?
+          AND occurred_at >= ?
+          AND occurred_at < ?
         """,
-        (d_from, d_to),
+        (utc_start, utc_end_excl),
     ).fetchone()
 
     st_row = conn.execute(
@@ -394,10 +470,10 @@ def get_period_inventory_report(
                COALESCE(SUM(surplus_value), 0) AS surplus
         FROM stocktakes
         WHERE is_reversed = 0
-          AND substr(counted_at, 1, 10) >= ?
-          AND substr(counted_at, 1, 10) <= ?
+          AND counted_at >= ?
+          AND counted_at < ?
         """,
-        (d_from, d_to),
+        (utc_start, utc_end_excl),
     ).fetchone()
 
     sales_rev = round(float(sales_row["rev"] or 0.0), 2)

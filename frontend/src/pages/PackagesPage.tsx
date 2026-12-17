@@ -51,17 +51,28 @@ export function PackagesPage() {
   const [sortBy, setSortBy] = useState("item_name");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
 
+  const effectiveItemFilter =
+    itemFilter && stockItems.some((i) => String(i.id) === itemFilter)
+      ? itemFilter
+      : "";
+
   const { data: paged, isLoading, isFetching } = usePackagesPaged({
     page,
     page_size: pageSize,
     sort_by: sortBy,
     sort_dir: sortDir,
-    item_id: itemFilter ? Number(itemFilter) : undefined,
+    item_id: effectiveItemFilter ? Number(effectiveItemFilter) : undefined,
     search: search || undefined,
   });
 
   const rows = paged?.items ?? [];
   const selectedItem = itemId ? itemById.get(Number(itemId)) : undefined;
+  const selectableItems = useMemo(() => {
+    if (!selectedItem || stockItems.some((i) => i.id === selectedItem.id)) {
+      return stockItems;
+    }
+    return [...stockItems, selectedItem];
+  }, [stockItems, selectedItem]);
 
   const handleSort = (field: string) => {
     const next = toggleSort(sortBy, sortDir, field, "asc");
@@ -172,7 +183,7 @@ export function PackagesPage() {
               {t("pkg.item")}
             </label>
             <SearchableItemSelect
-              items={stockItems}
+              items={selectableItems}
               value={itemId}
               onChange={setItemId}
               placeholder={t("pkg.selectItem")}
@@ -249,7 +260,7 @@ export function PackagesPage() {
           </div>
 
           <select
-            value={itemFilter}
+            value={effectiveItemFilter}
             onChange={(e) => {
               setItemFilter(e.target.value);
               setPage(1);

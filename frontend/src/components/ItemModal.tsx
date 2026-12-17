@@ -65,6 +65,7 @@ function ItemModalForm({
   const deletePackage = useDeletePackage();
   const { data: existingPackages = [] } = usePackages(
     item ? { item_id: item.id } : {},
+    { enabled: Boolean(item) },
   );
 
   const initType = item ? item.item_type : (initialValues?.item_type ?? "ingredient");
@@ -133,7 +134,7 @@ function ItemModalForm({
       }
     } else {
       if (stagedPackages.some((p) => p.name.toLowerCase() === cleaned.toLowerCase())) {
-        pushToast(t("val.requiredFields"), "error");
+        pushToast(t("val.duplicatePackName"), "error");
         return;
       }
       setStagedPackages((prev) => [
@@ -156,9 +157,10 @@ function ItemModalForm({
   };
 
   const handleApplyPack = () => {
+    if (packQty.trim() === "" || packTotal.trim() === "") return;
     const pq = Number(packQty);
     const pt = Number(packTotal);
-    if (pq > 0 && pt >= 0) {
+    if (Number.isFinite(pq) && pq > 0 && Number.isFinite(pt) && pt >= 0) {
       setPurchasePrice(String(Number((pt / pq).toFixed(6))));
     }
   };
@@ -181,7 +183,7 @@ function ItemModalForm({
 
     if (
       !Number.isFinite(stockNum) ||
-      (!isEdit && stockNum < 0) ||
+      stockNum < 0 ||
       !Number.isFinite(minStockNum) ||
       minStockNum < 0 ||
       !Number.isFinite(purchaseNum) ||
@@ -195,6 +197,7 @@ function ItemModalForm({
     const parsedCatId = categoryId ? Number(categoryId) : null;
     try {
       let saved: Item;
+      let pkgFailed = false;
       if (isEdit && item) {
         saved = await updateItem.mutateAsync({
           id: item.id,
@@ -226,15 +229,25 @@ function ItemModalForm({
         });
         if (!isUtility && stagedPackages.length > 0) {
           for (const sp of stagedPackages) {
-            await createPackage.mutateAsync({
-              item_id: saved.id,
-              name: sp.name,
-              quantity_in_base: sp.quantity_in_base,
-            });
+            try {
+              await createPackage.mutateAsync({
+                item_id: saved.id,
+                name: sp.name,
+                quantity_in_base: sp.quantity_in_base,
+              });
+            } catch (pkgErr) {
+              pkgFailed = true;
+              pushToast(
+                pkgErr instanceof Error ? pkgErr.message : String(pkgErr),
+                "error",
+              );
+            }
           }
         }
       }
-      pushToast(t("toast.saved"), "success");
+      if (!pkgFailed) {
+        pushToast(t("toast.saved"), "success");
+      }
       onSaved?.(saved);
       onClose();
     } catch (err) {
@@ -253,7 +266,12 @@ function ItemModalForm({
     }
   };
 
-  const isPending = createItem.isPending || updateItem.isPending || deleteItem.isPending;
+  const isPending =
+    createItem.isPending ||
+    updateItem.isPending ||
+    deleteItem.isPending ||
+    createPackage.isPending ||
+    deletePackage.isPending;
 
   return (
     <Modal
@@ -334,11 +352,21 @@ function ItemModalForm({
                 />
               )}
             </div>
+            {isEdit && item && itemPackages.length > 0 && currentUnit && currentUnit !== item.unit && (
+              <p className="mt-1.5 text-[11px] font-medium text-amber-700">
+                {t("itemModal.unitChangeWarn")}
+              </p>
+            )}
           </div>
 
           {isUtility ? (
-            <div className="rounded-lg border border-purple-200 bg-purple-50 px-3 py-2 text-xs text-purple-900 sm:col-span-2">
-              {t("itemModal.utilityHint")}
+            <div className="space-y-1.5 rounded-lg border border-purple-200 bg-purple-50 px-3 py-2 text-xs text-purple-900 sm:col-span-2">
+              <div>{t("itemModal.utilityHint")}</div>
+              {isEdit && itemPackages.length > 0 && (
+                <div className="font-medium text-amber-800">
+                  {t("itemModal.utilityDropPkgs")}
+                </div>
+              )}
             </div>
           ) : (
             <>
@@ -349,7 +377,7 @@ function ItemModalForm({
                 <input
                   type="number"
                   step="any"
-                  min={isEdit ? undefined : "0"}
+                  min="0"
                   value={currentStock}
                   onChange={(e) => setCurrentStock(e.target.value)}
                   className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
@@ -415,7 +443,7 @@ function ItemModalForm({
               {/* Existing or staged package chips */}
               {(isEdit ? itemPackages : stagedPackages).length > 0 && (
                 <div className="mb-2.5 flex flex-wrap gap-1.5">
-                  {isEdit
+                  {isEdit && item
                     ? itemPackages.map((pkg) => (
                         <span
                           key={pkg.id}
@@ -424,7 +452,7 @@ function ItemModalForm({
                           <span>{pkg.name}</span>
                           <span className="text-stone-400">
                             = {formatNumber(pkg.quantity_in_base, lang)}{" "}
-                            {currentUnit ? unitLabel(currentUnit) : ""}
+                            {unitLabel(item.unit)}
                           </span>
                           <button
                             type="button"

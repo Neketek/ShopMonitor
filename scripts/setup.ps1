@@ -49,6 +49,8 @@ $WINGET_UV_ID          = "astral-sh.uv"
 $WINGET_PYTHON_ID      = "Python.Python.3.12"
 # ==============================================================================
 
+$explicitInstallDir = $PSBoundParameters.ContainsKey("InstallDir") -and (-not [string]::IsNullOrWhiteSpace($InstallDir))
+
 if ([string]::IsNullOrWhiteSpace($RepoUrl)) {
     if ($env:SHOPMONITOR_REPO_URL) {
         $RepoUrl = $env:SHOPMONITOR_REPO_URL.Trim()
@@ -81,15 +83,59 @@ function Write-Warn([string]$Message) {
     Write-Host "    [WARN] $Message" -ForegroundColor Yellow
 }
 
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+    # Prevent PowerShell 5.1 ISE / 2>&1 redirection from turning normal native stderr progress into terminating errors
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $FilePath @Arguments
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Refresh-SessionPath {
     $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $combined = @($machinePath, $userPath) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-    $env:Path = ($combined -join ";")
+    $currentPath = $env:Path
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $merged = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($source in @($machinePath, $userPath, $currentPath)) {
+        if ([string]::IsNullOrWhiteSpace($source)) { continue }
+        foreach ($entry in ($source -split ";")) {
+            $trimmed = $entry.Trim()
+            if ($trimmed -and $seen.Add($trimmed)) {
+                $merged.Add($trimmed)
+            }
+        }
+    }
+    $env:Path = ($merged -join ";")
 }
 
 function Test-CommandExists([string]$Name) {
     return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
+function Get-NpmCommand {
+    # Always prefer npm.cmd over npm.ps1 to avoid PS 5.1 StrictMode crashes inside Node's npm.ps1 wrapper
+    $cmd = Get-Command "npm.cmd" -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) {
+        return $cmd.Source
+    }
+    $fallback = "C:\Program Files\nodejs\npm.cmd"
+    if (Test-Path -LiteralPath $fallback) {
+        return $fallback
+    }
+    $anyNpm = Get-Command "npm" -ErrorAction SilentlyContinue
+    if ($anyNpm -and $anyNpm.Source) {
+        return $anyNpm.Source
+    }
+    return $null
 }
 
 function Install-WingetPackage([string]$PackageId, [string]$DisplayName) {
@@ -97,9 +143,13 @@ function Install-WingetPackage([string]$PackageId, [string]$DisplayName) {
         throw "winget is not available on this system. Please install $DisplayName manually and re-run setup.ps1."
     }
     Write-Info "Installing $DisplayName via winget ($PackageId)..."
-    & winget install --id $PackageId -e --source winget --accept-package-agreements --accept-source-agreements
-    if ($LASTEXITCODE -ne 0) {
-        throw "winget failed to install $DisplayName ($PackageId) with exit code $LASTEXITCODE."
+    $code = Invoke-Native -FilePath "winget" -Arguments @(
+        "install", "--id", $PackageId, "-e", "--source", "winget",
+        "--accept-package-agreements", "--accept-source-agreements"
+    )
+    # 0 = installed; -1978335189 (0x8A15002B) = already installed / no upgrade; -1978335135 (0x8A150061) = already installed
+    if ($code -ne 0 -and $code -ne -1978335189 -and $code -ne -1978335135) {
+        throw "winget failed to install $DisplayName ($PackageId) with exit code $code."
     }
     Refresh-SessionPath
 }
@@ -109,10 +159,10 @@ function Test-IsShopMonitorRoot([string]$DirPath) {
         return $false
     }
     $pyproject = Join-Path $DirPath "pyproject.toml"
-    if (-not (Test-Path $pyproject)) {
+    if (-not (Test-Path -LiteralPath $pyproject)) {
         return $false
     }
-    $content = Get-Content -Path $pyproject -Raw -ErrorAction SilentlyContinue
+    $content = Get-Content -LiteralPath $pyproject -Raw -ErrorAction SilentlyContinue
     return ($content -match 'name\s*=\s*"shopmonitor"')
 }
 
@@ -126,7 +176,7 @@ function Get-UvDownloadUrl {
 
 function Download-LocalUv([string]$LocalUvDir) {
     $uvExe = Join-Path $LocalUvDir "uv.exe"
-    if (Test-Path $uvExe) {
+    if (Test-Path -LiteralPath $uvExe) {
         Write-Info "Using existing local uv: $uvExe"
         return $uvExe
     }
@@ -135,44 +185,87 @@ function Download-LocalUv([string]$LocalUvDir) {
     $url = Get-UvDownloadUrl
     $zipPath = Join-Path $LocalUvDir "uv-download.zip"
     Write-Info "Downloading uv from $url ..."
-    Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+    $prevProgress = $ProgressPreference
+    $ProgressPreference = "SilentlyContinue"
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+    } finally {
+        $ProgressPreference = $prevProgress
+    }
 
     $extractDir = Join-Path $LocalUvDir "_extract"
-    if (Test-Path $extractDir) {
-        Remove-Item -Path $extractDir -Recurse -Force
+    if (Test-Path -LiteralPath $extractDir) {
+        Remove-Item -LiteralPath $extractDir -Recurse -Force
     }
-    Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
 
-    $foundUv = Get-ChildItem -Path $extractDir -Filter "uv.exe" -Recurse | Select-Object -First 1
+    $foundUv = Get-ChildItem -LiteralPath $extractDir -Filter "uv.exe" -Recurse | Select-Object -First 1
     if ($null -eq $foundUv) {
         throw "Downloaded uv archive did not contain uv.exe."
     }
-    Copy-Item -Path $foundUv.FullName -Destination $uvExe -Force
+    $uvTmp = "$uvExe.tmp"
+    Copy-Item -LiteralPath $foundUv.FullName -Destination $uvTmp -Force
+    Move-Item -LiteralPath $uvTmp -Destination $uvExe -Force
 
-    $foundUvx = Get-ChildItem -Path $extractDir -Filter "uvx.exe" -Recurse | Select-Object -First 1
+    $foundUvx = Get-ChildItem -LiteralPath $extractDir -Filter "uvx.exe" -Recurse | Select-Object -First 1
     if ($null -ne $foundUvx) {
-        Copy-Item -Path $foundUvx.FullName -Destination (Join-Path $LocalUvDir "uvx.exe") -Force
+        $uvxDest = Join-Path $LocalUvDir "uvx.exe"
+        $uvxTmp = "$uvxDest.tmp"
+        Copy-Item -LiteralPath $foundUvx.FullName -Destination $uvxTmp -Force
+        Move-Item -LiteralPath $uvxTmp -Destination $uvxDest -Force
     }
 
-    Remove-Item -Path $extractDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
     Write-Info "Installed local uv to $uvExe"
     return $uvExe
+}
+
+function Test-ValidPython312([string]$ExePath) {
+    if ([string]::IsNullOrWhiteSpace($ExePath)) { return $false }
+    if ($ExePath -like "*\Microsoft\WindowsApps\*") { return $false }
+    if (-not (Test-Path -LiteralPath $ExePath)) { return $false }
+    try {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $ver = & $ExePath -c "import sys; print(1 if sys.version_info >= (3, 12) else 0)" 2>$null
+            $ok = ($LASTEXITCODE -eq 0) -and ((@($ver) -join "").Trim() -eq "1")
+            return $ok
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+    } catch {
+        return $false
+    }
 }
 
 function Find-Python312Executable {
     $candidates = @()
     if (Test-CommandExists "py") {
         try {
-            $pyPath = & py -3.12 -c "import sys; print(sys.executable)" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $pyPath) {
-                $candidates += $pyPath.Trim()
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $pyOut = & py -3.12 -c "import sys; print(sys.executable)" 2>$null
+                if ($LASTEXITCODE -eq 0 -and $pyOut) {
+                    $firstLine = (@($pyOut) | Select-Object -First 1)
+                    if ($firstLine) {
+                        $candidates += $firstLine.ToString().Trim()
+                    }
+                }
+            } finally {
+                $ErrorActionPreference = $prevEap
             }
         } catch {}
     }
-    $localPrograms = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
-    if (Test-Path $localPrograms) {
-        $candidates += $localPrograms
+    foreach ($known in @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"),
+        "C:\Program Files\Python312\python.exe"
+    )) {
+        if (Test-Path -LiteralPath $known) {
+            $candidates += $known
+        }
     }
     if (Test-CommandExists "python") {
         $cmd = Get-Command "python" -ErrorAction SilentlyContinue
@@ -181,7 +274,7 @@ function Find-Python312Executable {
         }
     }
     foreach ($cand in $candidates) {
-        if (Test-Path $cand) {
+        if (Test-ValidPython312 $cand) {
             return $cand
         }
     }
@@ -193,10 +286,16 @@ function Find-Python312Executable {
 # ==============================================================================
 Write-Step "Checking Git..."
 if (-not (Test-CommandExists "git")) {
+    $gitBin = "C:\Program Files\Git\cmd"
+    if (Test-Path -LiteralPath (Join-Path $gitBin "git.exe")) {
+        $env:Path = "$gitBin;$env:Path"
+    }
+}
+if (-not (Test-CommandExists "git")) {
     Install-WingetPackage -PackageId $WINGET_GIT_ID -DisplayName "Git"
     if (-not (Test-CommandExists "git")) {
         $gitBin = "C:\Program Files\Git\cmd"
-        if (Test-Path (Join-Path $gitBin "git.exe")) {
+        if (Test-Path -LiteralPath (Join-Path $gitBin "git.exe")) {
             $env:Path = "$gitBin;$env:Path"
         }
     }
@@ -215,10 +314,10 @@ $projectRoot = $null
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $parentOfScript = Split-Path -Parent $scriptDir
 
-if (Test-IsShopMonitorRoot $parentOfScript) {
+if (-not $explicitInstallDir -and (Test-IsShopMonitorRoot $parentOfScript)) {
     $projectRoot = $parentOfScript
     Write-Info "Detected existing checkout at $projectRoot"
-} elseif (Test-IsShopMonitorRoot (Get-Location).Path) {
+} elseif (-not $explicitInstallDir -and (Test-IsShopMonitorRoot (Get-Location).Path)) {
     $projectRoot = (Get-Location).Path
     Write-Info "Detected existing checkout at $projectRoot"
 } else {
@@ -229,36 +328,46 @@ if (Test-IsShopMonitorRoot $parentOfScript) {
         $InstallDir = Join-Path (Get-Location).Path "ShopMonitor"
     }
     if (Test-IsShopMonitorRoot $InstallDir) {
-        $projectRoot = (Resolve-Path $InstallDir).Path
+        $projectRoot = (Resolve-Path -LiteralPath $InstallDir).Path
         Write-Info "Using existing checkout at $projectRoot"
     } else {
         Write-Info "Cloning $RepoUrl (branch: $Branch) into $InstallDir ..."
-        & git clone --branch $Branch $RepoUrl $InstallDir
-        if ($LASTEXITCODE -ne 0) {
-            throw "git clone failed with exit code $LASTEXITCODE."
+        $cloneCode = Invoke-Native -FilePath "git" -Arguments @("clone", "--branch", $Branch, $RepoUrl, $InstallDir)
+        if ($cloneCode -ne 0) {
+            throw "git clone failed with exit code $cloneCode."
         }
-        $projectRoot = (Resolve-Path $InstallDir).Path
+        $projectRoot = (Resolve-Path -LiteralPath $InstallDir).Path
     }
 }
 
-Set-Location $projectRoot
+Set-Location -LiteralPath $projectRoot
 
 # ==============================================================================
 # Step 3: Ensure Node.js & npm are installed
 # ==============================================================================
+$npmCmd = $null
 if (-not $SkipFrontendBuild) {
     Write-Step "Checking Node.js and npm..."
-    if (-not (Test-CommandExists "node") -or -not (Test-CommandExists "npm")) {
-        Install-WingetPackage -PackageId $WINGET_NODE_ID -DisplayName "Node.js LTS"
+    if (-not (Test-CommandExists "node") -or $null -eq (Get-NpmCommand)) {
         $nodeBin = "C:\Program Files\nodejs"
-        if (Test-Path (Join-Path $nodeBin "node.exe")) {
+        if (Test-Path -LiteralPath (Join-Path $nodeBin "node.exe")) {
             $env:Path = "$nodeBin;$env:Path"
         }
     }
-    if (-not (Test-CommandExists "node") -or -not (Test-CommandExists "npm")) {
+    if (-not (Test-CommandExists "node") -or $null -eq (Get-NpmCommand)) {
+        Install-WingetPackage -PackageId $WINGET_NODE_ID -DisplayName "Node.js LTS"
+        $nodeBin = "C:\Program Files\nodejs"
+        if (Test-Path -LiteralPath (Join-Path $nodeBin "node.exe")) {
+            $env:Path = "$nodeBin;$env:Path"
+        }
+    }
+    $npmCmd = Get-NpmCommand
+    if (-not (Test-CommandExists "node") -or $null -eq $npmCmd) {
         throw "Node.js / npm is still not available in PATH. Restart your terminal and re-run setup.ps1."
     }
-    Write-Info "Node.js $(& node --version), npm $(& npm --version)"
+    $nodeVer = & node --version
+    $npmVer = & $npmCmd --version
+    Write-Info "Node.js $nodeVer, npm $npmVer"
 }
 
 # ==============================================================================
@@ -283,6 +392,7 @@ $env:UV_PYTHON_DOWNLOADS   = "automatic"
 $env:UV_CACHE_DIR          = $localCacheDir
 
 $uvCmd = $null
+$fallbackPythonExe = $null
 
 # 4a. Try direct download of local uv.exe
 try {
@@ -311,12 +421,14 @@ if (-not $uvCmd) {
 $localPythonReady = $false
 if ($uvCmd) {
     Write-Info "Installing local uv-managed Python $PYTHON_VERSION into $localPythonDir ..."
-    & $uvCmd python install $PYTHON_VERSION --install-dir $localPythonDir --no-bin --no-registry
-    if ($LASTEXITCODE -eq 0) {
+    $pyCode = Invoke-Native -FilePath $uvCmd -Arguments @(
+        "python", "install", $PYTHON_VERSION, "--install-dir", $localPythonDir, "--no-bin", "--no-registry"
+    )
+    if ($pyCode -eq 0) {
         $localPythonReady = $true
         Write-Info "Local Python $PYTHON_VERSION is ready under $localPythonDir"
     } else {
-        Write-Warn "uv could not download managed Python $PYTHON_VERSION directly (exit $LASTEXITCODE)."
+        Write-Warn "uv could not download managed Python $PYTHON_VERSION directly (exit $pyCode)."
     }
 }
 
@@ -334,28 +446,39 @@ if (-not $uvCmd -or -not $localPythonReady) {
 
     if (-not $uvCmd) {
         Write-Info "Installing uv with $pyExe -m pip install --upgrade uv ..."
-        & $pyExe -m pip install --upgrade uv
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to install uv via pip."
+        $pipCode = Invoke-Native -FilePath $pyExe -Arguments @("-m", "pip", "install", "--upgrade", "uv")
+        if ($pipCode -ne 0) {
+            throw "Failed to install uv via pip (exit $pipCode)."
         }
-        $uvInScripts = Join-Path (Split-Path -Parent $pyExe) "Scripts\uv.exe"
-        if (Test-Path $uvInScripts) {
-            $uvCmd = $uvInScripts
-        } elseif (Test-CommandExists "uv") {
+        $uvCandidates = @(
+            (Join-Path (Split-Path -Parent $pyExe) "Scripts\uv.exe"),
+            (Join-Path $env:APPDATA "Python\Python312\Scripts\uv.exe")
+        )
+        foreach ($cand in $uvCandidates) {
+            if (Test-Path -LiteralPath $cand) {
+                $uvCmd = $cand
+                break
+            }
+        }
+        if (-not $uvCmd -and (Test-CommandExists "uv")) {
             $uvCmd = (Get-Command "uv").Source
-        } else {
+        }
+        if (-not $uvCmd) {
             throw "uv installed via pip but uv.exe could not be found."
         }
     }
 
     # Retry local managed Python once uv is installed; if still unavailable, allow fallback Python
-    & $uvCmd python install $PYTHON_VERSION --install-dir $localPythonDir --no-bin --no-registry
-    if ($LASTEXITCODE -eq 0) {
+    $retryCode = Invoke-Native -FilePath $uvCmd -Arguments @(
+        "python", "install", $PYTHON_VERSION, "--install-dir", $localPythonDir, "--no-bin", "--no-registry"
+    )
+    if ($retryCode -eq 0) {
         $localPythonReady = $true
         $env:UV_PYTHON_PREFERENCE = "only-managed"
     } else {
         Write-Warn "Proceeding with installed Python $pyExe for .venv creation."
         $env:UV_PYTHON_PREFERENCE = "managed"
+        $fallbackPythonExe = $pyExe
     }
 }
 
@@ -363,13 +486,17 @@ if (-not $uvCmd -or -not $localPythonReady) {
 # Step 5: Create .venv & sync Python dependencies
 # ==============================================================================
 Write-Step "Creating virtual environment (.venv) and syncing Python dependencies..."
-& $uvCmd sync
-if ($LASTEXITCODE -ne 0) {
-    throw "uv sync failed with exit code $LASTEXITCODE."
+$syncArgs = @("sync")
+if ($fallbackPythonExe) {
+    $syncArgs += @("--python", $fallbackPythonExe)
+}
+$syncCode = Invoke-Native -FilePath $uvCmd -Arguments $syncArgs
+if ($syncCode -ne 0) {
+    throw "uv sync failed with exit code $syncCode."
 }
 
 $venvPython = Join-Path $projectRoot ".venv\Scripts\python.exe"
-if (-not (Test-Path $venvPython)) {
+if (-not (Test-Path -LiteralPath $venvPython)) {
     throw "Expected virtual environment Python at $venvPython was not created."
 }
 Write-Info "Virtual environment ready: $venvPython"
@@ -380,15 +507,15 @@ Write-Info "Virtual environment ready: $venvPython"
 if (-not $SkipFrontendBuild) {
     Write-Step "Building frontend bundle..."
     $frontendDir = Join-Path $projectRoot "frontend"
-    Push-Location $frontendDir
+    Push-Location -LiteralPath $frontendDir
     try {
-        & npm install
-        if ($LASTEXITCODE -ne 0) {
-            throw "npm install failed with exit code $LASTEXITCODE."
+        $niCode = Invoke-Native -FilePath $npmCmd -Arguments @("install")
+        if ($niCode -ne 0) {
+            throw "npm install failed with exit code $niCode."
         }
-        & npm run build
-        if ($LASTEXITCODE -ne 0) {
-            throw "npm run build failed with exit code $LASTEXITCODE."
+        $nbCode = Invoke-Native -FilePath $npmCmd -Arguments @("run", "build")
+        if ($nbCode -ne 0) {
+            throw "npm run build failed with exit code $nbCode."
         }
     } finally {
         Pop-Location
@@ -399,9 +526,9 @@ if (-not $SkipFrontendBuild) {
 # Step 7: Initialize database & run Alembic migrations
 # ==============================================================================
 Write-Step "Applying database migrations..."
-& $venvPython -c "from app.db import init_db; init_db()"
-if ($LASTEXITCODE -ne 0) {
-    throw "Database initialization / migration failed with exit code $LASTEXITCODE."
+$migCode = Invoke-Native -FilePath $venvPython -Arguments @("-c", "from app.db import init_db; init_db()")
+if ($migCode -ne 0) {
+    throw "Database initialization / migration failed with exit code $migCode."
 }
 
 # ==============================================================================
@@ -415,9 +542,9 @@ if ($CreateDesktopShortcut) {
 if ($CreateStartMenuShortcut) {
     $shortcutArgs += "--start-menu"
 }
-& $venvPython @shortcutArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "Shortcut creation failed with exit code $LASTEXITCODE."
+$scCode = Invoke-Native -FilePath $venvPython -Arguments $shortcutArgs
+if ($scCode -ne 0) {
+    throw "Shortcut creation failed with exit code $scCode."
 }
 
 Write-Host ""

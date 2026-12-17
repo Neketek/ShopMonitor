@@ -134,10 +134,14 @@ export function useDeleteCategory() {
   });
 }
 
-export function usePackages(params: { item_id?: number; search?: string } = {}) {
+export function usePackages(
+  params: { item_id?: number; search?: string } = {},
+  options: { enabled?: boolean } = {},
+) {
   return useQuery({
     queryKey: [...queryKeys.packages, params],
     queryFn: () => api.listPackages(params),
+    enabled: options.enabled ?? true,
   });
 }
 
@@ -314,6 +318,9 @@ export function useUpdateItem() {
       api.updateItem(id, body),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: queryKeys.items });
+      qc.invalidateQueries({ queryKey: queryKeys.packages });
+      qc.invalidateQueries({ queryKey: queryKeys.mappings });
+      qc.invalidateQueries({ queryKey: queryKeys.movements });
       qc.invalidateQueries({ queryKey: queryKeys.categories });
       qc.invalidateQueries({ queryKey: queryKeys.recipes });
       qc.invalidateQueries({ queryKey: queryKeys.dashboard });
@@ -327,6 +334,8 @@ export function useDeleteItem() {
     mutationFn: (id: number) => api.deleteItem(id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: queryKeys.items });
+      qc.invalidateQueries({ queryKey: queryKeys.packages });
+      qc.invalidateQueries({ queryKey: queryKeys.mappings });
       qc.invalidateQueries({ queryKey: queryKeys.categories });
       qc.invalidateQueries({ queryKey: queryKeys.dashboard });
     },
@@ -353,6 +362,7 @@ export function useUpdateRecipe() {
       api.updateRecipe(id, body),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: queryKeys.recipes });
+      qc.invalidateQueries({ queryKey: queryKeys.mappings });
       qc.invalidateQueries({ queryKey: queryKeys.categories });
       qc.invalidateQueries({ queryKey: queryKeys.items });
       qc.invalidateQueries({ queryKey: queryKeys.dashboard });
@@ -366,6 +376,7 @@ export function useDeleteRecipe() {
     mutationFn: (id: number) => api.deleteRecipe(id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: queryKeys.recipes });
+      qc.invalidateQueries({ queryKey: queryKeys.mappings });
       qc.invalidateQueries({ queryKey: queryKeys.categories });
       qc.invalidateQueries({ queryKey: queryKeys.items });
       qc.invalidateQueries({ queryKey: queryKeys.dashboard });
@@ -393,6 +404,7 @@ export function useCreateWriteoffs() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: queryKeys.items });
       qc.invalidateQueries({ queryKey: queryKeys.movements });
+      qc.invalidateQueries({ queryKey: queryKeys.inventoryReport });
       qc.invalidateQueries({ queryKey: queryKeys.dashboard });
     },
   });
@@ -406,6 +418,7 @@ export function useReverseMovement() {
       qc.invalidateQueries({ queryKey: queryKeys.items });
       qc.invalidateQueries({ queryKey: queryKeys.recipes });
       qc.invalidateQueries({ queryKey: queryKeys.movements });
+      qc.invalidateQueries({ queryKey: queryKeys.inventoryReport });
       qc.invalidateQueries({ queryKey: queryKeys.dashboard });
     },
   });
@@ -448,6 +461,8 @@ export function useCreateSale() {
       qc.invalidateQueries({ queryKey: queryKeys.mappings });
       qc.invalidateQueries({ queryKey: queryKeys.items });
       qc.invalidateQueries({ queryKey: queryKeys.movements });
+      qc.invalidateQueries({ queryKey: queryKeys.inventoryReport });
+      qc.invalidateQueries({ queryKey: queryKeys.financeSummary });
       qc.invalidateQueries({ queryKey: queryKeys.dashboard });
     },
   });
@@ -461,6 +476,8 @@ export function useReverseSale() {
       qc.invalidateQueries({ queryKey: queryKeys.sales });
       qc.invalidateQueries({ queryKey: queryKeys.items });
       qc.invalidateQueries({ queryKey: queryKeys.movements });
+      qc.invalidateQueries({ queryKey: queryKeys.inventoryReport });
+      qc.invalidateQueries({ queryKey: queryKeys.financeSummary });
       qc.invalidateQueries({ queryKey: queryKeys.dashboard });
     },
   });

@@ -28,7 +28,9 @@ import {
   formatDateTime,
   formatMoney,
   formatNumber,
+  localDateTimeInputToIso,
 } from "../lib/format";
+import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
 import { PaginationBar, SortableTh } from "../components/TableControls";
@@ -44,7 +46,8 @@ interface ItemCountDraft {
 
 function decomposeQtyToDraft(item: Item, targetQty: number): ItemCountDraft {
   const safeTarget = Math.max(0, Number(targetQty.toFixed(4)));
-  if (item.packages.length === 0) {
+  if (item.packages.length === 0 || safeTarget <= 0) {
+    // Always produce an explicit "0" loose count for 0/negative target so the item counts as entered
     return { loose: String(safeTarget), packs: {} };
   }
   const sortedPkgs = [...item.packages].sort(
@@ -72,6 +75,7 @@ function evaluateDraft(item: Item, draft: ItemCountDraft | undefined) {
     return {
       hasAnyInput: false,
       isInvalid: false,
+      isLooseInvalid: false,
       actual: null as number | null,
       usedPacks: false,
       packCounts: [] as { package_id: number; quantity: number }[],
@@ -81,6 +85,7 @@ function evaluateDraft(item: Item, draft: ItemCountDraft | undefined) {
 
   let hasAnyInput = false;
   let isInvalid = false;
+  let isLooseInvalid = false;
   let total = 0;
   let usedPacks = false;
   const packCounts: { package_id: number; quantity: number }[] = [];
@@ -106,6 +111,7 @@ function evaluateDraft(item: Item, draft: ItemCountDraft | undefined) {
     const n = Number(rawLoose);
     if (!Number.isFinite(n) || n < 0) {
       isInvalid = true;
+      isLooseInvalid = true;
     } else {
       looseVal = n;
       total += n;
@@ -115,6 +121,7 @@ function evaluateDraft(item: Item, draft: ItemCountDraft | undefined) {
   return {
     hasAnyInput,
     isInvalid,
+    isLooseInvalid,
     actual: hasAnyInput && !isInvalid ? Number(total.toFixed(4)) : null,
     usedPacks,
     packCounts,
@@ -187,7 +194,10 @@ export function StocktakePage() {
   const initBounds = useMemo(() => monthBounds(currentMonthStr()), []);
   const [reportFrom, setReportFrom] = useState(initBounds.from);
   const [reportTo, setReportTo] = useState(initBounds.to);
-  const { data: periodReport } = usePeriodInventoryReport(reportFrom, reportTo);
+  const { data: periodReport, error: reportError } = usePeriodInventoryReport(
+    reportFrom,
+    reportTo,
+  );
 
   const stockItems = useMemo(() => {
     const locale = lang === "uk" ? "uk" : "en";
@@ -211,13 +221,19 @@ export function StocktakePage() {
           return (a.current_stock - b.current_stock) * mult;
         }
         if (sheetSortBy === "diff_qty" || sheetSortBy === "diff_value") {
-          const getDiff = (it: typeof a) => {
-            const ev = evaluateDraft(it, drafts[it.id]);
-            if (ev.actual === null) return -1e18;
-            const dq = ev.actual - it.current_stock;
-            return sheetSortBy === "diff_qty" ? dq : dq * it.purchase_price;
-          };
-          return (getDiff(a) - getDiff(b)) * mult;
+          const evA = evaluateDraft(a, drafts[a.id]);
+          const evB = evaluateDraft(b, drafts[b.id]);
+          // Always keep uncounted items below counted items regardless of sort direction
+          if (evA.actual === null && evB.actual === null) {
+            return a.name.localeCompare(b.name, locale, { sensitivity: "base" });
+          }
+          if (evA.actual === null) return 1;
+          if (evB.actual === null) return -1;
+          const dqA = evA.actual - a.current_stock;
+          const dqB = evB.actual - b.current_stock;
+          const valA = sheetSortBy === "diff_qty" ? dqA : dqA * a.purchase_price;
+          const valB = sheetSortBy === "diff_qty" ? dqB : dqB * b.purchase_price;
+          return (valA - valB) * mult;
         }
         return a.name.localeCompare(b.name, locale, { sensitivity: "base" }) * mult;
       });
@@ -298,7 +314,7 @@ export function StocktakePage() {
     setDrafts((prev) => {
       const cur = prev[item.id];
       const ev = evaluateDraft(item, cur);
-      if (!ev.hasAnyInput && delta < 0) {
+      if (!ev.hasAnyInput) {
         const target = Math.max(0, Number((item.current_stock + delta * pkgSize).toFixed(4)));
         return { ...prev, [item.id]: decomposeQtyToDraft(item, target) };
       }
@@ -359,8 +375,9 @@ export function StocktakePage() {
     if (lines.length === 0) return;
 
     try {
+      const isoCountedAt = localDateTimeInputToIso(countedAt);
       await createStocktake.mutateAsync({
-        counted_at: countedAt ? new Date(countedAt).toISOString() : null,
+        counted_at: isoCountedAt,
         note: note.trim(),
         lines,
       });
@@ -372,7 +389,10 @@ export function StocktakePage() {
       pushToast(t("toast.stocktakeDone"), "success");
       setActiveTab("history");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -475,7 +495,10 @@ export function StocktakePage() {
                   <input
                     type="search"
                     value={search}
-                    onChange={(e) => setSearch(e.target.value)}
+                    onChange={(e) => {
+                      setSearch(e.target.value);
+                      setSheetPage(1);
+                    }}
                     placeholder={t("wh.searchPlaceholder")}
                     className="h-8 w-52 rounded-lg border border-stone-300 bg-white pr-2.5 pl-8 text-xs"
                   />
@@ -487,7 +510,10 @@ export function StocktakePage() {
                       <button
                         key={tp || "all"}
                         type="button"
-                        onClick={() => setTypeFilter(tp)}
+                        onClick={() => {
+                          setTypeFilter(tp);
+                          setSheetPage(1);
+                        }}
                         className={`rounded-md px-2.5 py-1 font-medium ${
                           typeFilter === tp
                             ? "bg-white text-stone-900 shadow-xs"
@@ -502,7 +528,7 @@ export function StocktakePage() {
               </div>
 
               <div className="flex flex-wrap gap-2">
-                {Object.values(openItemIds).some(Boolean) ? (
+                {pagedSheetItems.some((it) => openItemIds[it.id]) ? (
                   <button
                     type="button"
                     onClick={collapseAllVisible}
@@ -951,14 +977,16 @@ export function StocktakePage() {
                                         step="any"
                                         min="0"
                                         placeholder={
-                                          hasPackages ? "0" : String(item.current_stock)
+                                          hasPackages
+                                            ? "0"
+                                            : String(Math.max(0, item.current_stock))
                                         }
                                         value={draft?.loose ?? ""}
                                         onChange={(e) =>
                                           setLooseCount(item.id, e.target.value)
                                         }
                                         className={`h-9 min-w-0 flex-1 rounded-lg border bg-white px-3 text-right text-sm font-semibold focus:outline-none ${
-                                          ev.isInvalid
+                                          ev.isLooseInvalid
                                             ? "border-red-500 ring-2 ring-red-500/15"
                                             : "border-stone-300 focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15"
                                         }`}
@@ -1079,13 +1107,15 @@ export function StocktakePage() {
               <div>
                 <span className="text-stone-500">{t("st.shortages")}: </span>
                 <strong className="text-red-700">
-                  -{formatMoney(liveSummary.shortages, settings, lang)}
+                  {liveSummary.shortages > 0 ? "-" : ""}
+                  {formatMoney(liveSummary.shortages, settings, lang)}
                 </strong>
               </div>
               <div>
                 <span className="text-stone-500">{t("st.surpluses")}: </span>
                 <strong className="text-emerald-700">
-                  +{formatMoney(liveSummary.surpluses, settings, lang)}
+                  {liveSummary.surpluses > 0 ? "+" : ""}
+                  {formatMoney(liveSummary.surpluses, settings, lang)}
                 </strong>
               </div>
               <div>
@@ -1182,7 +1212,8 @@ export function StocktakePage() {
                             )}
                           </div>
                           <div className="mt-0.5 text-xs text-stone-500">
-                            {st.items_counted} items · {st.discrepancies_count} diff
+                            {st.items_counted} {t("st.itemsLabel")} ·{" "}
+                            {st.discrepancies_count} {t("st.diffLabel")}
                             {st.note ? ` · ${st.note}` : ""}
                           </div>
                         </div>
@@ -1192,13 +1223,15 @@ export function StocktakePage() {
                         <div className="text-right text-xs">
                           <div className="text-stone-500">{t("st.shortages")}</div>
                           <div className="text-sm font-bold text-red-700">
-                            -{formatMoney(st.shortage_value, settings, lang)}
+                            {st.shortage_value > 0 ? "-" : ""}
+                            {formatMoney(st.shortage_value, settings, lang)}
                           </div>
                         </div>
                         <div className="text-right text-xs">
                           <div className="text-stone-500">{t("st.surpluses")}</div>
                           <div className="text-sm font-bold text-emerald-700">
-                            +{formatMoney(st.surplus_value, settings, lang)}
+                            {st.surplus_value > 0 ? "+" : ""}
+                            {formatMoney(st.surplus_value, settings, lang)}
                           </div>
                         </div>
                         <div className="text-right text-xs">
@@ -1362,7 +1395,16 @@ export function StocktakePage() {
             </div>
           </div>
 
-          {periodReport && (
+          {reportError && (
+            <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-800">
+              {localizeErrorMessage(
+                reportError instanceof Error ? reportError.message : String(reportError),
+                lang,
+              )}
+            </div>
+          )}
+
+          {periodReport && !reportError && (
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               <div className="rounded-xl border border-stone-200 bg-white p-5 shadow-xs space-y-3">
                 <div className="flex items-center justify-between border-b border-stone-100 pb-2.5">
@@ -1425,20 +1467,6 @@ export function StocktakePage() {
                 </div>
               </div>
             </div>
-          )}
-          {pagedStocktakes && (
-            <PaginationBar
-              page={pagedStocktakes.page}
-              pageSize={pagedStocktakes.page_size}
-              total={pagedStocktakes.total}
-              totalPages={pagedStocktakes.total_pages}
-              isFetching={histFetching}
-              onPageChange={setHistPage}
-              onPageSizeChange={(sz) => {
-                setHistPageSize(sz);
-                setHistPage(1);
-              }}
-            />
           )}
         </div>
       )}

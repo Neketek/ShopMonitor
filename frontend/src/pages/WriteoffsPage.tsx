@@ -12,7 +12,9 @@ import {
   formatDateTime,
   formatMoney,
   formatNumber,
+  localDateTimeInputToIso,
 } from "../lib/format";
+import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
 import { PaginationBar, SortableTh } from "../components/TableControls";
@@ -155,17 +157,23 @@ export function WriteoffsPage() {
         pushToast(t("val.positiveQty"), "error");
         return;
       }
+      const itemObj = stockItems.find((i) => i.id === itemId);
+      const validPkgId =
+        l.package_id && itemObj?.packages.some((p) => p.id === Number(l.package_id))
+          ? Number(l.package_id)
+          : undefined;
       validatedLines.push({
         item_id: itemId,
         quantity: qty,
-        package_id: l.package_id ? Number(l.package_id) : undefined,
+        package_id: validPkgId,
         reason: l.reason.trim(),
       });
     }
 
     try {
+      const isoOccurredAt = localDateTimeInputToIso(occurredAt);
       await createWriteoffs.mutateAsync({
-        occurred_at: occurredAt ? new Date(occurredAt).toISOString() : null,
+        occurred_at: isoOccurredAt,
         reason: defaultReason.trim(),
         lines: validatedLines,
       });
@@ -182,7 +190,10 @@ export function WriteoffsPage() {
       ]);
       pushToast(t("toast.writeoffDone"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 

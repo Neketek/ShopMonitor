@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
-import socket
+import os
+import sys
 import threading
 import time
+import urllib.request
 import webbrowser
 
 import uvicorn
@@ -11,18 +13,37 @@ import uvicorn
 from app.config import settings
 
 
-def _wait_and_open_browser(host: str, port: int, url: str, timeout: float = 15.0) -> None:
+def _format_browser_url(host: str, port: int) -> str:
+    browser_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    if ":" in browser_host and not browser_host.startswith("["):
+        return f"http://[{browser_host}]:{port}"
+    return f"http://{browser_host}:{port}"
+
+
+def _wait_and_open_browser(url: str, timeout: float = 15.0) -> None:
+    health_url = f"{url}/api/health"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            with socket.create_connection((host, port), timeout=0.25):
-                webbrowser.open(url)
-                return
-        except OSError:
-            time.sleep(0.15)
+            with urllib.request.urlopen(health_url, timeout=0.4) as resp:
+                if resp.status == 200:
+                    webbrowser.open(url)
+                    return
+        except Exception:
+            time.sleep(0.2)
+
+
+def _ensure_stdio_for_pythonw() -> None:
+    """Prevent uvicorn logging formatter crashes when launched via pythonw.exe (stdout/stderr is None)."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
 
 
 def main(argv: list[str] | None = None) -> None:
+    _ensure_stdio_for_pythonw()
+
     parser = argparse.ArgumentParser(description="Start the ShopMonitor server.")
     parser.add_argument("--host", default=settings.host, help="Bind host")
     parser.add_argument("--port", type=int, default=settings.port, help="Bind port")
@@ -41,11 +62,10 @@ def main(argv: list[str] | None = None) -> None:
 
     should_open = settings.open_browser and not args.no_browser
     if should_open:
-        browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
-        url = f"http://{browser_host}:{args.port}"
+        url = _format_browser_url(args.host, args.port)
         threading.Thread(
             target=_wait_and_open_browser,
-            args=(browser_host, args.port, url),
+            args=(url,),
             daemon=True,
         ).start()
 

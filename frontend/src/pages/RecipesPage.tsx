@@ -37,13 +37,23 @@ export function RecipesPage() {
     );
   }, [categories, lang]);
 
+  const effectiveCategoryFilter =
+    categoryFilter &&
+    (categories.length === 0 ||
+      categories.some((c) => String(c.id) === categoryFilter))
+      ? categoryFilter
+      : "";
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const locale = lang === "uk" ? "uk" : "en";
     const mult = sortDir === "asc" ? 1 : -1;
     return activeRecipes
       .filter((r) => {
-        if (categoryFilter && String(r.category_id ?? "") !== categoryFilter) {
+        if (
+          effectiveCategoryFilter &&
+          String(r.category_id ?? "") !== effectiveCategoryFilter
+        ) {
           return false;
         }
         if (
@@ -63,7 +73,7 @@ export function RecipesPage() {
         }
         return a.name.localeCompare(b.name, locale, { sensitivity: "base" }) * mult;
       });
-  }, [activeRecipes, categoryFilter, search, lang, sortBy, sortDir]);
+  }, [activeRecipes, effectiveCategoryFilter, search, lang, sortBy, sortDir]);
 
   return (
     <div className="space-y-4">
@@ -81,7 +91,7 @@ export function RecipesPage() {
           </div>
 
           <select
-            value={categoryFilter}
+            value={effectiveCategoryFilter}
             onChange={(e) => setCategoryFilter(e.target.value)}
             className="h-9 rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:outline-none"
           >

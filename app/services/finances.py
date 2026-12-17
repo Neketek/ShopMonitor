@@ -6,7 +6,7 @@ from datetime import date
 
 from fastapi import HTTPException
 
-from app.db import utc_now_iso
+from app.db import local_date_range_to_utc_bounds, utc_now_iso
 from app.schemas import (
     DailyRevenueResponse,
     DailyRevenueUpsertInput,
@@ -29,9 +29,38 @@ REVENUE_SORT_COLUMNS: dict[str, str] = {
 EXPENSE_SORT_COLUMNS: dict[str, str] = {
     "expense_date": "expense_date",
     "category": "category",
-    "title": "LOWER(title)",
+    "title": "PY_LOWER(title)",
     "amount": "amount",
 }
+
+VALID_EXPENSE_CATEGORIES = {"recurring", "purchases", "one_off"}
+
+
+def _validate_optional_date_range(date_from: str | None, date_to: str | None) -> tuple[str | None, str | None]:
+    d_from: str | None = None
+    d_to: str | None = None
+    if date_from and date_from.strip():
+        try:
+            d_from = date.fromisoformat(date_from.strip()).isoformat()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid date format (expected YYYY-MM-DD)") from exc
+    if date_to and date_to.strip():
+        try:
+            d_to = date.fromisoformat(date_to.strip()).isoformat()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid date format (expected YYYY-MM-DD)") from exc
+    if d_from and d_to and d_from > d_to:
+        raise HTTPException(status_code=400, detail="date_from must not be after date_to")
+    return d_from, d_to
+
+
+def _validate_optional_expense_category(category: str | None) -> str | None:
+    if not category or not category.strip():
+        return None
+    cleaned = category.strip()
+    if cleaned not in VALID_EXPENSE_CATEGORIES:
+        raise HTTPException(status_code=400, detail=f"Invalid expense category '{cleaned}'")
+    return cleaned
 
 
 def _row_to_daily_revenue(row: sqlite3.Row) -> DailyRevenueResponse:
@@ -57,14 +86,15 @@ def list_daily_revenues(
     date_from: str | None = None,
     date_to: str | None = None,
 ) -> list[DailyRevenueResponse]:
+    d_from, d_to = _validate_optional_date_range(date_from, date_to)
     clauses: list[str] = []
     params: list[object] = []
-    if date_from and date_from.strip():
+    if d_from:
         clauses.append("revenue_date >= ?")
-        params.append(date_from.strip())
-    if date_to and date_to.strip():
+        params.append(d_from)
+    if d_to:
         clauses.append("revenue_date <= ?")
-        params.append(date_to.strip())
+        params.append(d_to)
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = conn.execute(
@@ -83,14 +113,15 @@ def list_daily_revenues_paged(
     date_from: str | None = None,
     date_to: str | None = None,
 ) -> PaginatedResponse[DailyRevenueResponse]:
+    d_from, d_to = _validate_optional_date_range(date_from, date_to)
     clauses: list[str] = []
     params: list[object] = []
-    if date_from and date_from.strip():
+    if d_from:
         clauses.append("revenue_date >= ?")
-        params.append(date_from.strip())
-    if date_to and date_to.strip():
+        params.append(d_from)
+    if d_to:
         clauses.append("revenue_date <= ?")
-        params.append(date_to.strip())
+        params.append(d_to)
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     total = int(conn.execute(f"SELECT COUNT(*) AS cnt FROM daily_revenues {where_sql}", params).fetchone()["cnt"])
@@ -127,6 +158,8 @@ def upsert_daily_revenue(conn: sqlite3.Connection, payload: DailyRevenueUpsertIn
     cash = round(float(payload.cash_amount), 2)
     card = round(float(payload.card_amount), 2)
     total = round(cash + card, 2)
+    if not math.isfinite(total):
+        raise HTTPException(status_code=400, detail="Revenue total is out of valid finite range")
 
     conn.execute(
         """
@@ -188,17 +221,19 @@ def list_expenses(
     date_to: str | None = None,
     category: str | None = None,
 ) -> list[OperatingExpenseResponse]:
+    d_from, d_to = _validate_optional_date_range(date_from, date_to)
+    cat = _validate_optional_expense_category(category)
     clauses: list[str] = []
     params: list[object] = []
-    if date_from and date_from.strip():
+    if d_from:
         clauses.append("expense_date >= ?")
-        params.append(date_from.strip())
-    if date_to and date_to.strip():
+        params.append(d_from)
+    if d_to:
         clauses.append("expense_date <= ?")
-        params.append(date_to.strip())
-    if category and category.strip():
+        params.append(d_to)
+    if cat:
         clauses.append("category = ?")
-        params.append(category.strip())
+        params.append(cat)
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = conn.execute(
@@ -218,17 +253,19 @@ def list_expenses_paged(
     date_to: str | None = None,
     category: str | None = None,
 ) -> PaginatedResponse[OperatingExpenseResponse]:
+    d_from, d_to = _validate_optional_date_range(date_from, date_to)
+    cat = _validate_optional_expense_category(category)
     clauses: list[str] = []
     params: list[object] = []
-    if date_from and date_from.strip():
+    if d_from:
         clauses.append("expense_date >= ?")
-        params.append(date_from.strip())
-    if date_to and date_to.strip():
+        params.append(d_from)
+    if d_to:
         clauses.append("expense_date <= ?")
-        params.append(date_to.strip())
-    if category and category.strip():
+        params.append(d_to)
+    if cat:
         clauses.append("category = ?")
-        params.append(category.strip())
+        params.append(cat)
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     total = int(conn.execute(f"SELECT COUNT(*) AS cnt FROM operating_expenses {where_sql}", params).fetchone()["cnt"])
@@ -261,6 +298,9 @@ def list_expenses_paged(
 
 
 def create_expense(conn: sqlite3.Connection, payload: OperatingExpenseCreateInput) -> OperatingExpenseResponse:
+    amount = round(float(payload.amount), 2)
+    if not math.isfinite(amount) or amount <= 0:
+        raise HTTPException(status_code=400, detail="Expense amount must be at least 0.01")
     now = utc_now_iso()
     cursor = conn.execute(
         """
@@ -273,7 +313,7 @@ def create_expense(conn: sqlite3.Connection, payload: OperatingExpenseCreateInpu
             payload.expense_date,
             payload.category,
             payload.title,
-            round(float(payload.amount), 2),
+            amount,
             payload.note.strip(),
             now,
             now,
@@ -290,6 +330,10 @@ def update_expense(
     if not existing:
         raise HTTPException(status_code=404, detail="Expense not found")
 
+    new_amount = round(float(payload.amount), 2) if payload.amount is not None else float(existing["amount"])
+    if not math.isfinite(new_amount) or new_amount <= 0:
+        raise HTTPException(status_code=400, detail="Expense amount must be at least 0.01")
+
     now = utc_now_iso()
     conn.execute(
         """
@@ -301,7 +345,7 @@ def update_expense(
             payload.expense_date or existing["expense_date"],
             payload.category or existing["category"],
             payload.title if payload.title is not None else existing["title"],
-            round(float(payload.amount), 2) if payload.amount is not None else float(existing["amount"]),
+            new_amount,
             payload.note.strip() if payload.note is not None else existing["note"],
             now,
             exp_id,
@@ -335,6 +379,7 @@ def get_finance_summary(
         raise HTTPException(status_code=400, detail="date_from must not be after date_to")
     d_from = parsed_from.isoformat()
     d_to = parsed_to.isoformat()
+    utc_start, utc_end_excl = local_date_range_to_utc_bounds(parsed_from, parsed_to)
 
     rev_row = conn.execute(
         """
@@ -354,10 +399,10 @@ def get_finance_summary(
                COALESCE(SUM(total_cogs), 0) AS cogs
         FROM sales_batches
         WHERE is_reversed = 0
-          AND substr(occurred_at, 1, 10) >= ?
-          AND substr(occurred_at, 1, 10) <= ?
+          AND occurred_at >= ?
+          AND occurred_at < ?
         """,
-        (d_from, d_to),
+        (utc_start, utc_end_excl),
     ).fetchone()
 
     exp_rows = conn.execute(

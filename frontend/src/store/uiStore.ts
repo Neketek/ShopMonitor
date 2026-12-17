@@ -1,6 +1,5 @@
 import { create } from "zustand";
 import type { ExcelImportPreview, ItemType, LanguageCode } from "../types/api";
-import { currentLocalDateTimeInput } from "../lib/format";
 
 export interface DraftSaleRow {
   key: number;
@@ -9,6 +8,8 @@ export interface DraftSaleRow {
   unit_price: string;
   line_total: string;
   target: string; // "" | "recipe:<id>" | "item:<id>"
+  isManual?: boolean;
+  autoName?: string;
 }
 
 export interface StagedSalesDraft {
@@ -16,6 +17,8 @@ export interface StagedSalesDraft {
   previewMeta: ExcelImportPreview | null;
   dateFrom: string;
   dateTo: string;
+  appliedDateFrom: string;
+  appliedDateTo: string;
   occurredAt: string;
   note: string;
   rows: DraftSaleRow[];
@@ -81,7 +84,9 @@ const emptyStagedSales = (): StagedSalesDraft => ({
   previewMeta: null,
   dateFrom: "",
   dateTo: "",
-  occurredAt: currentLocalDateTimeInput(),
+  appliedDateFrom: "",
+  appliedDateTo: "",
+  occurredAt: "",
   note: "",
   rows: [],
   onlyUnmapped: false,

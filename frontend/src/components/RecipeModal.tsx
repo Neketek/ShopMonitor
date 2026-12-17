@@ -89,7 +89,12 @@ function RecipeModalForm({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState(false);
 
-  const activeItems = useMemo(() => items.filter((i) => i.is_active), [items]);
+  const selectableItems = useMemo(() => {
+    const existingIds = new Set(
+      recipe ? recipe.ingredients.map((ing) => ing.item_id) : [],
+    );
+    return items.filter((i) => i.is_active || existingIds.has(i.id));
+  }, [items, recipe]);
   const itemById = useMemo(
     () => new Map(items.map((i) => [i.id, i])),
     [items],
@@ -110,10 +115,13 @@ function RecipeModalForm({
     return { cost, margin, pct };
   }, [rows, itemById, salePrice]);
 
-  const selectedIds = useMemo(
-    () => new Set(rows.map((r) => Number(r.item_id)).filter((id) => id > 0)),
-    [rows],
-  );
+  const disabledIds = useMemo(() => {
+    const ids = new Set(rows.map((r) => Number(r.item_id)).filter((id) => id > 0));
+    for (const it of selectableItems) {
+      if (!it.is_active) ids.add(it.id);
+    }
+    return ids;
+  }, [rows, selectableItems]);
 
   const isEdit = Boolean(recipe);
   const sym = settings?.currency_symbol || "$";
@@ -301,9 +309,9 @@ function RecipeModalForm({
                   className="grid grid-cols-[1fr_95px_34px] items-center gap-2 sm:grid-cols-[1fr_105px_85px_34px]"
                 >
                   <SearchableItemSelect
-                    items={activeItems}
+                    items={selectableItems}
                     value={row.item_id}
-                    disabledIds={selectedIds}
+                    disabledIds={disabledIds}
                     settings={settings}
                     placeholder={t("recModal.selectItem")}
                     onChange={(val) => updateRow(row.key, "item_id", val)}

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Path, Query, Response, UploadFile
 
 from app.db import db_session
 from app.schemas import (
+    MAX_SQLITE_INT,
     ExcelImportPreviewResponse,
     PaginatedResponse,
     PosNameMappingResponse,
@@ -22,12 +23,12 @@ MAX_EXCEL_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
 
 
 @router.post("/import/preview", response_model=ExcelImportPreviewResponse)
-async def preview_excel(
+def preview_excel(
     file: UploadFile = File(...),
     date_from: str | None = Form(default=None),
     date_to: str | None = Form(default=None),
 ) -> ExcelImportPreviewResponse:
-    content = await file.read(MAX_EXCEL_UPLOAD_BYTES + 1)
+    content = file.file.read(MAX_EXCEL_UPLOAD_BYTES + 1)
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
     if len(content) > MAX_EXCEL_UPLOAD_BYTES:
@@ -57,7 +58,7 @@ def list_mappings() -> list[PosNameMappingResponse]:
 
 @router.get("/mappings/paged", response_model=PaginatedResponse[PosNameMappingResponse])
 def list_mappings_paged(
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=MAX_SQLITE_INT),
     page_size: int = Query(default=20, ge=1, le=200),
     sort_by: str = Query(default="pos_name"),
     sort_dir: SortDir = Query(default="asc"),
@@ -76,13 +77,13 @@ def list_mappings_paged(
 
 @router.post("/mappings", response_model=PosNameMappingResponse)
 def upsert_mapping(payload: PosNameMappingUpsert) -> PosNameMappingResponse:
-    with db_session() as conn:
+    with db_session(write=True) as conn:
         return sales_service.upsert_mapping(conn, payload)
 
 
 @router.delete("/mappings/{mapping_id}", status_code=204, response_class=Response)
-def delete_mapping(mapping_id: int) -> Response:
-    with db_session() as conn:
+def delete_mapping(mapping_id: int = Path(..., ge=1, le=MAX_SQLITE_INT)) -> Response:
+    with db_session(write=True) as conn:
         sales_service.delete_mapping(conn, mapping_id)
     return Response(status_code=204)
 
@@ -95,7 +96,7 @@ def list_sales(limit: int = Query(default=50, ge=1, le=200)) -> list[SaleBatchRe
 
 @router.get("/paged", response_model=PaginatedResponse[SaleBatchResponse])
 def list_sales_paged(
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=MAX_SQLITE_INT),
     page_size: int = Query(default=20, ge=1, le=200),
     sort_by: str = Query(default="occurred_at"),
     sort_dir: SortDir = Query(default="desc"),
@@ -111,18 +112,18 @@ def list_sales_paged(
 
 
 @router.get("/{batch_id}", response_model=SaleBatchResponse)
-def get_sale(batch_id: int) -> SaleBatchResponse:
+def get_sale(batch_id: int = Path(..., ge=1, le=MAX_SQLITE_INT)) -> SaleBatchResponse:
     with db_session() as conn:
         return sales_service.get_sales_batch(conn, batch_id)
 
 
 @router.post("", response_model=SaleBatchResponse, status_code=201)
 def create_sale(payload: SaleBatchCreateInput) -> SaleBatchResponse:
-    with db_session() as conn:
+    with db_session(write=True) as conn:
         return sales_service.create_sales_batch(conn, payload)
 
 
 @router.post("/{batch_id}/reverse", response_model=SaleBatchResponse)
-def reverse_sale(batch_id: int) -> SaleBatchResponse:
-    with db_session() as conn:
+def reverse_sale(batch_id: int = Path(..., ge=1, le=MAX_SQLITE_INT)) -> SaleBatchResponse:
+    with db_session(write=True) as conn:
         return sales_service.reverse_sales_batch(conn, batch_id)

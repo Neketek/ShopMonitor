@@ -13,7 +13,9 @@ import {
   formatDateTime,
   formatMoney,
   formatNumber,
+  localDateTimeInputToIso,
 } from "../lib/format";
+import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
 import { PaginationBar, SortableTh } from "../components/TableControls";
@@ -153,12 +155,18 @@ export function ReceivingPage() {
     field: K,
     value: ReceiptDraftLine[K],
   ) => {
+    if (field === "item_id" && quickPkgLineKey === key) {
+      setQuickPkgLineKey(null);
+      setQuickPkgName("");
+      setQuickPkgSize("");
+    }
     setRawLines((prev) =>
       prev.map((l) => {
         if (l.key !== key) return l;
         const base = { ...l, item_id: l.item_id || defaultItemId, [field]: value };
         if (field === "item_id") {
           base.package_id = "";
+          base.sale_price = "";
         }
         return base;
       }),
@@ -182,17 +190,33 @@ export function ReceivingPage() {
         name: cleaned,
         quantity_in_base: sizeNum,
       });
-      updateLine(lineKey, "package_id", String(created.id));
+      // Guard against item switch while mutation was in flight
+      setRawLines((prev) =>
+        prev.map((l) => {
+          if (l.key !== lineKey) return l;
+          const curItemId = l.item_id || defaultItemId;
+          if (Number(curItemId) !== itemIdNum) return l;
+          return { ...l, item_id: curItemId, package_id: String(created.id) };
+        }),
+      );
       setQuickPkgLineKey(null);
       setQuickPkgName("");
       setQuickPkgSize("");
       pushToast(t("toast.saved"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
   const removeLine = (key: number) => {
+    if (quickPkgLineKey === key) {
+      setQuickPkgLineKey(null);
+      setQuickPkgName("");
+      setQuickPkgSize("");
+    }
     setRawLines((prev) => (prev.length > 1 ? prev.filter((l) => l.key !== key) : prev));
   };
 
@@ -206,10 +230,15 @@ export function ReceivingPage() {
         pushToast(t("val.positiveQty"), "error");
         return;
       }
+      const itemObj = stockItems.find((i) => i.id === itemId);
+      const validPkgId =
+        l.package_id && itemObj?.packages.some((p) => p.id === Number(l.package_id))
+          ? Number(l.package_id)
+          : undefined;
       const entry: StockReceiptLineInput = {
         item_id: itemId,
         quantity: qty,
-        package_id: l.package_id ? Number(l.package_id) : undefined,
+        package_id: validPkgId,
       };
       if (l.amount.trim() !== "") {
         const amt = Number(l.amount);
@@ -232,8 +261,9 @@ export function ReceivingPage() {
     }
 
     try {
+      const isoOccurredAt = localDateTimeInputToIso(occurredAt);
       await createReceipts.mutateAsync({
-        occurred_at: occurredAt ? new Date(occurredAt).toISOString() : null,
+        occurred_at: isoOccurredAt,
         note: note.trim(),
         lines: payloadLines,
       });
@@ -252,7 +282,10 @@ export function ReceivingPage() {
       ]);
       pushToast(t("toast.receiptDone"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 

@@ -8,10 +8,25 @@ const EXACT_UK: Record<string, string> = {
   "Unsupported logo format (PNG, JPEG, WebP, or GIF expected)":
     "Непідтримуваний формат логотипу (очікується PNG, JPEG, WebP або GIF).",
   "Shop logo not found": "Логотип закладу не знайдено.",
+  "Stored logo data is corrupted": "Збережені дані логотипу пошкоджено.",
   "Excel file exceeds 15 MB limit": "Розмір Excel-файлу перевищує ліміт 15 МБ.",
   "Excel file is empty": "Excel-файл порожній.",
+  "Excel file contains no worksheets": "Excel-файл не містить жодного аркуша.",
   "Category not found": "Категорію не знайдено.",
   "Package not found": "Упаковку не знайдено.",
+  "Package quantity in base units must be greater than zero":
+    "Кількість базових одиниць в упаковці має бути більшою за 0.",
+  "Cannot reassign package to another item after it has been used in stock movements":
+    "Не можна перепризначити упаковку іншому товару після використання в операціях.",
+  "Quantity in base units must be greater than zero": "Кількість у базових одиницях має бути більшою за 0.",
+  "Quantity must be greater than zero": "Кількість має бути більшою за 0.",
+  "Contradictory unit_cost and total_cost provided on receipt line":
+    "Ціна за одиницю та загальна сума в рядку приходу суперечать одна одній.",
+  "Expense amount must be at least 0.01": "Сума витрати має бути не менше 0.01.",
+  "Recipe has sales history. Archive it instead of deleting.":
+    "Ця техкарта має історію продажів. Замість видалення перемістіть її в архів.",
+  "target_type and target_id must both be set or both omitted":
+    "Тип і об’єкт зіставлення мають бути або обидва обрані, або обидва порожні.",
   "Duplicate package in stocktake line": "У рядку переобліку вказано дублікат упаковки.",
   "Provide actual_qty or package_counts / loose_qty":
     "Вкажіть фактичну кількість або кількість упаковок / залишок.",
@@ -129,6 +144,52 @@ const PATTERN_UK: PatternRule[] = [
     /String should have at least 1 character/,
     () => "Обов’язкове текстове поле не може бути порожнім.",
   ],
+  [
+    /String should have at most (\d+) characters?/,
+    (_, max) => `Текстове поле занадто довге (максимум ${max} символів).`,
+  ],
+  [
+    /List should have at least (\d+) items?/,
+    (_, min) => `Потрібно додати щонайменше ${min} позицію.`,
+  ],
+  [
+    /List should have at most (\d+) items?/,
+    (_, max) => `Перевищено максимальну кількість позицій (${max}).`,
+  ],
+  [
+    /Input should be less than or equal to/,
+    () => "Введене число перевищує допустимий ліміт.",
+  ],
+  [
+    /^Cannot record backdated stocktake for '(.+)':/,
+    (_, name) => `Не можна провести переоблік заднім числом для «${name}»: після цієї дати вже є новіші операції.`,
+  ],
+  [
+    /^Cannot reverse stocktake #(\d+) because a newer stocktake \(#(\d+)\)/,
+    (_, id, newer) =>
+      `Не можна скасувати переоблік #${id}, оскільки для цих товарів уже є новіший переоблік (#${newer}). Спочатку скасуйте #${newer}.`,
+  ],
+  [
+    /^Item '(.+)' is archived\. Restore it before recording sales\.$/,
+    (_, name) => `Товар «${name}» в архіві. Відновіть його перед проведенням продажу.`,
+  ],
+  [
+    /^Recipe '(.+)' is archived\. Restore it before recording sales\.$/,
+    (_, name) => `Техкарта «${name}» в архіві. Відновіть її перед проведенням продажу.`,
+  ],
+  [
+    /^Ingredient '(.+)' is archived\./,
+    (_, name) => `Інгредієнт «${name}» в архіві. Відновіть його перед додаванням до рецепта.`,
+  ],
+  [
+    /^Target '(.+)' is archived\./,
+    (_, name) => `Обрана позиція «${name}» в архіві. Спочатку відновіть її.`,
+  ],
+  [
+    /^Item '(.+)' is archived\. Restore it before managing packages\.$/,
+    (_, name) => `Товар «${name}» в архіві. Відновіть його перед роботою з упаковками.`,
+  ],
+  [/^Invalid time value$/i, () => "Вкажіть коректну дату та час."],
   [/Value error,\s*(.+)$/, (_, inner) => localizeErrorMessage(inner, "uk")],
   [/Failed to fetch|NetworkError|Load failed/i, () => "Не вдалося з’єднатися із сервером."],
   [/^Request failed \((\d+)\)$/, (_, code) => `Помилка запиту (код ${code}).`],

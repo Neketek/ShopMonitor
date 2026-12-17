@@ -156,6 +156,7 @@ class StockMovementModel(Base):
     quantity_delta: Mapped[float] = mapped_column(Float, nullable=False)
     unit_cost: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
     total_cost: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
+    previous_unit_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
     sale_price_snapshot: Mapped[float | None] = mapped_column(Float, nullable=True)
     package_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("item_packages.id", ondelete="SET NULL"), nullable=True
@@ -232,9 +233,10 @@ class SalesLineModel(Base):
 
 class ImportedFiscalReceiptModel(Base):
     __tablename__ = "imported_fiscal_receipts"
+    __table_args__ = (Index("idx_imported_fiscal_num", "num_fiscal"),)
 
     num_fiscal: Mapped[str] = mapped_column(Text, primary_key=True)
-    batch_id: Mapped[int] = mapped_column(Integer, ForeignKey("sales_batches.id", ondelete="CASCADE"), nullable=False)
+    batch_id: Mapped[int] = mapped_column(Integer, ForeignKey("sales_batches.id", ondelete="CASCADE"), primary_key=True)
     created_at: Mapped[str] = mapped_column(Text, nullable=False)
 
 

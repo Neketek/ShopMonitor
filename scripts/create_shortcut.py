@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import os
 import struct
 import subprocess
@@ -18,6 +19,7 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = ROOT_DIR / "assets"
 ICON_PATH = ASSETS_DIR / "shopmonitor.ico"
+APP_USER_MODEL_ID = "ShopMonitor.Launcher.1"
 
 
 def _encode_png(width: int, height: int, rgba: bytes) -> bytes:
@@ -113,8 +115,32 @@ def generate_icon(path: Path = ICON_PATH) -> Path:
     return path
 
 
-def _ps_escape(val: str) -> str:
-    return val.replace("'", "''")
+def _get_windows_desktop_dir() -> Path:
+    """Resolve the real Windows Desktop folder (handles OneDrive Known Folder Move)."""
+    if os.name == "nt":
+        try:
+            import uuid
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", ctypes.c_uint32),
+                    ("Data2", ctypes.c_uint16),
+                    ("Data3", ctypes.c_uint16),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            # FOLDERID_Desktop = {B4BFCC3A-DB2C-424C-B029-7FE99A87C641}
+            guid_bytes = uuid.UUID("{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}").bytes_le
+            guid = _GUID.from_buffer_copy(guid_bytes)
+            path_ptr = ctypes.c_wchar_p()
+            hr = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(path_ptr))
+            if hr == 0 and path_ptr.value:
+                result = Path(path_ptr.value)
+                ctypes.windll.ole32.CoTaskMemFree(path_ptr)
+                return result
+        except Exception:
+            pass
+    return Path.home() / "Desktop"
 
 
 def _resolve_launcher_pythonw(root_dir: Path = ROOT_DIR) -> Path:
@@ -161,23 +187,86 @@ def create_windows_shortcut(shortcut_path: Path, icon_path: Path = ICON_PATH) ->
     launcher_script = ROOT_DIR / "scripts" / "launcher.py"
     shortcut_path.parent.mkdir(parents=True, exist_ok=True)
 
+    # Pass all paths via environment variables to avoid PowerShell string-quoting bugs
+    # (ASCII quotes, Unicode Ukrainian apostrophes U+2019, $, backticks, spaces).
+    ps_env = os.environ.copy()
+    ps_env["SM_SC_PATH"] = str(shortcut_path)
+    ps_env["SM_SC_TARGET"] = str(pythonw)
+    ps_env["SM_SC_ARGS"] = f'"{launcher_script}"'
+    ps_env["SM_SC_WORKDIR"] = str(ROOT_DIR)
+    ps_env["SM_SC_ICON"] = f"{icon_path},0"
+    ps_env["SM_SC_AUMID"] = APP_USER_MODEL_ID
+
+    cs_aumid_helper = (
+        "using System;\n"
+        "using System.Runtime.InteropServices;\n"
+        "public static class SmAumid {\n"
+        "  [StructLayout(LayoutKind.Sequential, Pack = 4)]\n"
+        "  public struct PROPERTYKEY { public Guid fmtid; public uint pid; }\n"
+        "  [StructLayout(LayoutKind.Sequential)]\n"
+        "  public struct PROPVARIANT {\n"
+        "    public ushort vt, r1, r2, r3;\n"
+        "    public IntPtr ptr, ptr2;\n"
+        "  }\n"
+        '  [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"),\n'
+        "   InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n"
+        "  interface IPropertyStore {\n"
+        "    int GetCount(out uint cProps);\n"
+        "    int GetAt(uint iProp, out PROPERTYKEY pkey);\n"
+        "    int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);\n"
+        "    int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);\n"
+        "    int Commit();\n"
+        "  }\n"
+        '  [DllImport("shell32.dll", CharSet = CharSet.Unicode)]\n'
+        "  static extern int SHGetPropertyStoreFromParsingName(\n"
+        "    string pszPath, IntPtr pbc, uint flags, ref Guid riid, out IPropertyStore ppv);\n"
+        '  [DllImport("ole32.dll")]\n'
+        "  static extern int PropVariantClear(ref PROPVARIANT pvar);\n"
+        "  public static void Set(string lnkPath, string aumid) {\n"
+        '    Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");\n'
+        "    IPropertyStore store;\n"
+        "    if (SHGetPropertyStoreFromParsingName(lnkPath, IntPtr.Zero, 2, ref iid, out store) != 0) return;\n"
+        "    PROPERTYKEY key = new PROPERTYKEY {\n"
+        '      fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5\n'
+        "    };\n"
+        "    PROPVARIANT pv = new PROPVARIANT {\n"
+        "      vt = 31, ptr = Marshal.StringToCoTaskMemUni(aumid)\n"
+        "    };\n"
+        "    try { store.SetValue(ref key, ref pv); store.Commit(); }\n"
+        "    finally { PropVariantClear(ref pv); Marshal.ReleaseComObject(store); }\n"
+        "  }\n"
+        "}\n"
+    )
     ps_script = (
         "$ws = New-Object -ComObject WScript.Shell; "
-        f"$sc = $ws.CreateShortcut('{_ps_escape(str(shortcut_path))}'); "
-        f"$sc.TargetPath = '{_ps_escape(str(pythonw))}'; "
-        f"$sc.Arguments = '\"{_ps_escape(str(launcher_script))}\"'; "
-        f"$sc.WorkingDirectory = '{_ps_escape(str(ROOT_DIR))}'; "
-        f"$sc.IconLocation = '{_ps_escape(str(icon_path))},0'; "
-        "$sc.Description = 'ShopMonitor — Launcher & Updater'; "
-        "$sc.Save()"
+        "$sc = $ws.CreateShortcut($env:SM_SC_PATH); "
+        "$sc.TargetPath = $env:SM_SC_TARGET; "
+        "$sc.Arguments = $env:SM_SC_ARGS; "
+        "$sc.WorkingDirectory = $env:SM_SC_WORKDIR; "
+        "$sc.IconLocation = $env:SM_SC_ICON; "
+        "$sc.Description = 'ShopMonitor - Launcher & Updater'; "
+        "$sc.Save(); "
+        "try { "
+        f"Add-Type -TypeDefinition @'\n{cs_aumid_helper}'@ -ErrorAction Stop; "
+        "[SmAumid]::Set($env:SM_SC_PATH, $env:SM_SC_AUMID) "
+        "} catch { }"
     )
+    run_kwargs: dict = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": ps_env,
+    }
+    if os.name == "nt":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     res = subprocess.run(
         ["powershell", "-NoProfile", "-Command", ps_script],
-        capture_output=True,
-        text=True,
+        **run_kwargs,
     )
     if res.returncode != 0:
-        raise RuntimeError(f"Failed to create shortcut: {res.stderr.strip()}")
+        err = (res.stderr or res.stdout or "").strip()
+        raise RuntimeError(f"Failed to create shortcut: {err}")
     return shortcut_path
 
 
@@ -214,14 +303,14 @@ def main() -> None:
     targets: list[Path] = []
     if args.output:
         targets.append(args.output)
+    else:
+        # Always maintain the project-root shortcut unless a custom --output path was explicitly requested
+        targets.append(ROOT_DIR / "ShopMonitor.lnk")
     if args.desktop:
-        targets.append(Path.home() / "Desktop" / "ShopMonitor.lnk")
+        targets.append(_get_windows_desktop_dir() / "ShopMonitor.lnk")
     if args.start_menu:
         appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
         targets.append(appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "ShopMonitor.lnk")
-    if not targets:
-        # Default: create in project root for easy pinning/copying
-        targets.append(ROOT_DIR / "ShopMonitor.lnk")
 
     for target in targets:
         created = create_windows_shortcut(target, icon)

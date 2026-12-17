@@ -121,8 +121,26 @@ export function SearchableItemSelect({
     };
   }, [open]);
 
+  const isItemDisabled = (item: Item) =>
+    Boolean(disabledIds?.has(item.id) && String(item.id) !== value);
+
+  const firstEnabledIdx = useMemo(
+    () =>
+      filteredItems.findIndex(
+        (i) => !(disabledIds?.has(i.id) && String(i.id) !== value),
+      ),
+    [filteredItems, disabledIds, value],
+  );
+
+  const effectiveHighlightIdx =
+    highlightIdx >= 0 &&
+    highlightIdx < filteredItems.length &&
+    !isItemDisabled(filteredItems[highlightIdx])
+      ? highlightIdx
+      : firstEnabledIdx;
+
   const handleSelect = (item: Item) => {
-    if (disabledIds?.has(item.id) && String(item.id) !== value) return;
+    if (isItemDisabled(item)) return;
     onChange(String(item.id));
     setOpen(false);
     setQuery("");
@@ -130,20 +148,34 @@ export function SearchableItemSelect({
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Escape") {
+      e.preventDefault();
       e.stopPropagation();
+      e.nativeEvent.stopPropagation();
+      e.nativeEvent.stopImmediatePropagation();
       setOpen(false);
-    } else if (e.key === "ArrowDown") {
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      setHighlightIdx((i) => Math.min(i + 1, Math.max(0, filteredItems.length - 1)));
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setHighlightIdx((i) => Math.max(0, i - 1));
+      if (filteredItems.length === 0) return;
+      const dir = e.key === "ArrowDown" ? 1 : -1;
+      const start = effectiveHighlightIdx >= 0 ? effectiveHighlightIdx : dir > 0 ? -1 : filteredItems.length;
+      for (let idx = start + dir; idx >= 0 && idx < filteredItems.length; idx += dir) {
+        if (!isItemDisabled(filteredItems[idx])) {
+          setHighlightIdx(idx);
+          break;
+        }
+      }
     } else if (e.key === "Enter") {
       e.preventDefault();
-      const chosen = filteredItems[highlightIdx];
+      const chosen = effectiveHighlightIdx >= 0 ? filteredItems[effectiveHighlightIdx] : undefined;
       if (chosen) handleSelect(chosen);
     }
   };
+
+  const clampedWidth = Math.min(coords.width, window.innerWidth - 24);
+  const clampedLeft = Math.max(
+    12,
+    Math.min(coords.left, window.innerWidth - clampedWidth - 12),
+  );
 
   return (
     <>
@@ -175,9 +207,9 @@ export function SearchableItemSelect({
             ref={popoverRef}
             style={{
               position: "fixed",
-              left: `${Math.min(coords.left, window.innerWidth - coords.width - 12)}px`,
+              left: `${clampedLeft}px`,
               top: `${coords.top}px`,
-              width: `${Math.min(coords.width, window.innerWidth - 24)}px`,
+              width: `${clampedWidth}px`,
               transform: coords.openUp ? "translateY(-100%)" : undefined,
             }}
             className="z-[70] flex flex-col overflow-hidden rounded-xl border border-stone-200 bg-white shadow-xl"
@@ -231,8 +263,8 @@ export function SearchableItemSelect({
               ) : (
                 filteredItems.map((item, idx) => {
                   const isSelected = String(item.id) === value;
-                  const isDisabled = Boolean(disabledIds?.has(item.id) && !isSelected);
-                  const isHighlighted = idx === highlightIdx;
+                  const isDisabled = isItemDisabled(item);
+                  const isHighlighted = idx === effectiveHighlightIdx;
 
                   return (
                     <button

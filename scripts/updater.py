@@ -71,12 +71,26 @@ class UpdateResult:
 
 
 def _subprocess_kwargs(env: dict[str, str] | None = None) -> dict:
-    kwargs: dict = {"cwd": str(ROOT_DIR), "text": True, "capture_output": True}
+    kwargs: dict = {
+        "cwd": str(ROOT_DIR),
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "capture_output": True,
+    }
     if env is not None:
         kwargs["env"] = env
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     return kwargs
+
+
+def _cmd_error_text(res: subprocess.CompletedProcess[str]) -> str:
+    err = (res.stderr or "").strip()
+    out = (res.stdout or "").strip()
+    if err and out:
+        return f"{err}\n{out}"
+    return err or out or f"exit code {res.returncode}"
 
 
 def _run(
@@ -98,6 +112,39 @@ def get_venv_python(root_dir: Path = ROOT_DIR) -> Path:
 
 def has_venv(root_dir: Path = ROOT_DIR) -> bool:
     return get_venv_python(root_dir).exists()
+
+
+def is_environment_ready(root_dir: Path = ROOT_DIR) -> bool:
+    """Return True only when .venv exists and frontend/dist is built (if frontend exists)."""
+    if not has_venv(root_dir):
+        return False
+    frontend_dir = root_dir / "frontend"
+    return not ((frontend_dir / "package.json").exists() and not (frontend_dir / "dist" / "index.html").exists())
+
+
+def _read_dotenv_values(root_dir: Path = ROOT_DIR) -> dict[str, str]:
+    values: dict[str, str] = {}
+    env_file = root_dir / ".env"
+    if not env_file.exists():
+        return values
+    try:
+        for raw_line in env_file.read_text(encoding="utf-8-sig").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            val = v.strip()
+            if val and val[0] in ('"', "'") and val[-1:] == val[0] and len(val) >= 2:
+                val = val[1:-1]
+            else:
+                if " #" in val:
+                    val = val.split(" #", 1)[0].strip()
+                elif "\t#" in val:
+                    val = val.split("\t#", 1)[0].strip()
+            values[k.strip().upper()] = val
+    except OSError:
+        pass
+    return values
 
 
 def get_local_uv_path(root_dir: Path = ROOT_DIR) -> Path:
@@ -152,8 +199,13 @@ def ensure_local_uv(log: LogFn = print, root_dir: Path = ROOT_DIR) -> Path:
                         base = Path(member).name.lower()
                         if base in ("uv.exe", "uvx.exe"):
                             target = local_uv.parent / Path(member).name
-                            with zf.open(member) as src, target.open("wb") as dst:
-                                shutil.copyfileobj(src, dst)
+                            tmp_target = local_uv.parent / f".{Path(member).name}.tmp"
+                            try:
+                                with zf.open(member) as src, tmp_target.open("wb") as dst:
+                                    shutil.copyfileobj(src, dst)
+                                os.replace(tmp_target, target)
+                            finally:
+                                tmp_target.unlink(missing_ok=True)
                             if base == "uv.exe":
                                 extracted_uv = True
                     if not extracted_uv:
@@ -200,14 +252,12 @@ def ensure_local_python(
         env=uv_env,
     )
     if res.returncode != 0:
-        raise RuntimeError(
-            f"uv could not install local Python {PYTHON_VERSION}: {res.stderr.strip() or res.stdout.strip()}"
-        )
+        raise RuntimeError(f"uv could not install local Python {PYTHON_VERSION}: {_cmd_error_text(res)}")
     return local_python_dir
 
 
-def get_app_version() -> str:
-    pyproject = ROOT_DIR / "pyproject.toml"
+def get_app_version(root_dir: Path = ROOT_DIR) -> str:
+    pyproject = root_dir / "pyproject.toml"
     if pyproject.exists():
         match = re.search(
             r'^version\s*=\s*"([^"]+)"',
@@ -219,21 +269,24 @@ def get_app_version() -> str:
     return "unknown"
 
 
-def get_git_short_commit() -> str:
+def get_git_short_commit(root_dir: Path = ROOT_DIR) -> str:
     if not shutil.which("git"):
         return "unknown"
-    res = _run(["git", "rev-parse", "--short", "HEAD"])
-    return res.stdout.strip() if res.returncode == 0 else "unknown"
+    res = _run(["git", "rev-parse", "--short", "HEAD"], cwd=root_dir)
+    return (res.stdout or "").strip() if res.returncode == 0 else "unknown"
 
 
-def get_configured_repo_url() -> str:
+def get_configured_repo_url(root_dir: Path = ROOT_DIR) -> str:
     env_url = os.environ.get("SHOPMONITOR_REPO_URL", "").strip()
     if env_url:
         return env_url
+    dotenv_url = _read_dotenv_values(root_dir).get("SHOPMONITOR_REPO_URL", "").strip()
+    if dotenv_url:
+        return dotenv_url
     if shutil.which("git"):
-        res = _run(["git", "remote", "get-url", "origin"])
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
+        res = _run(["git", "remote", "get-url", "origin"], cwd=root_dir)
+        if res.returncode == 0 and (res.stdout or "").strip():
+            return (res.stdout or "").strip()
     return DEFAULT_REPO_URL
 
 
@@ -254,54 +307,80 @@ def is_ssh_remote_url(url: str) -> bool:
     return bool(re.match(r"^[^/\s]+@[^/\s:]+:.+", cleaned))
 
 
-def _resolve_db_path() -> Path:
-    # Respect app.config.settings if available (including test monkeypatches)
-    try:
-        from app.config import settings
+def _resolve_db_path(root_dir: Path = ROOT_DIR) -> Path:
+    if root_dir == ROOT_DIR:
+        # Respect app.config.settings if available (including test monkeypatches)
+        try:
+            from app.config import settings
 
-        return Path(settings.db_path)
-    except Exception:
-        pass
+            return Path(settings.db_path)
+        except Exception:
+            pass
 
     env_path = os.environ.get("SHOPMONITOR_DB_PATH", "").strip()
+    if not env_path:
+        env_path = _read_dotenv_values(root_dir).get("SHOPMONITOR_DB_PATH", "").strip()
     if env_path:
-        return Path(env_path)
-    return ROOT_DIR / "data" / "shopmonitor.db"
+        p = Path(env_path)
+        return p if p.is_absolute() else (root_dir / p).resolve()
+    return root_dir / "data" / "shopmonitor.db"
 
 
-def backup_database(log: LogFn = print) -> Path | None:
-    db_path = _resolve_db_path()
+def backup_database(log: LogFn = print, root_dir: Path = ROOT_DIR) -> Path | None:
+    db_path = _resolve_db_path(root_dir)
     if not db_path.exists():
         return None
 
     backups_dir = db_path.parent / "backups"
     backups_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
     backup_file = backups_dir / f"shopmonitor-pre-update-{stamp}.db"
+    tmp_file = backups_dir / f".shopmonitor-pre-update-{stamp}.tmp"
 
-    src = sqlite3.connect(str(db_path))
-    dst = sqlite3.connect(str(backup_file))
+    src = sqlite3.connect(str(db_path), timeout=5.0)
+    dst = sqlite3.connect(str(tmp_file))
     try:
         src.backup(dst)
-    finally:
+    except Exception:
         dst.close()
         src.close()
+        tmp_file.unlink(missing_ok=True)
+        raise
+    else:
+        dst.close()
+        src.close()
+        os.replace(tmp_file, backup_file)
 
     try:
-        display_path = str(backup_file.relative_to(ROOT_DIR))
+        display_path = str(backup_file.relative_to(root_dir))
     except ValueError:
         display_path = str(backup_file)
     log(f"Database backed up to {display_path}")
     return backup_file
 
 
-def _ensure_origin_remote(repo_url: str, log: LogFn) -> None:
-    res = _run(["git", "remote", "get-url", "origin"])
+def _ensure_origin_remote(repo_url: str, log: LogFn, root_dir: Path = ROOT_DIR) -> str:
+    """Return the git remote/URL target to fetch & pull from without silently ignoring repo_url."""
+    res = _run(["git", "remote", "get-url", "origin"], cwd=root_dir)
     if res.returncode != 0:
         log(f"Configuring git remote 'origin' -> {repo_url}")
-        add = _run(["git", "remote", "add", "origin", repo_url])
+        add = _run(["git", "remote", "add", "origin", repo_url], cwd=root_dir)
         if add.returncode != 0:
-            raise RuntimeError(add.stderr.strip() or "Failed to configure git remote")
+            raise RuntimeError(_cmd_error_text(add))
+        return "origin"
+    origin_url = (res.stdout or "").strip()
+    if origin_url == repo_url:
+        return "origin"
+    return repo_url
+
+
+def _is_running_from_venv(root_dir: Path = ROOT_DIR) -> bool:
+    try:
+        venv_dir = (root_dir / ".venv").resolve()
+        exe = Path(sys.executable).resolve()
+        return venv_dir in exe.parents
+    except OSError:
+        return False
 
 
 def _run_migrations(log: LogFn, root_dir: Path = ROOT_DIR) -> None:
@@ -314,7 +393,63 @@ def _run_migrations(log: LogFn, root_dir: Path = ROOT_DIR) -> None:
         cwd=root_dir,
     )
     if mig.returncode != 0:
-        raise RuntimeError(f"Database migration failed: {mig.stderr.strip() or mig.stdout.strip()}")
+        raise RuntimeError(f"Database migration failed: {_cmd_error_text(mig)}")
+
+
+def _sync_python_env(
+    log: LogFn,
+    root_dir: Path = ROOT_DIR,
+    *,
+    force_managed: bool = False,
+) -> None:
+    uv_exe = ensure_local_uv(log=log, root_dir=root_dir)
+    local_python_dir = root_dir / ".tools" / "python"
+    local_python_present = local_python_dir.exists() and any(local_python_dir.iterdir())
+    if force_managed or not has_venv(root_dir) or local_python_present:
+        ensure_local_python(uv_exe, log=log, root_dir=root_dir)
+        uv_env = get_uv_env(root_dir, only_managed=True)
+    else:
+        uv_env = get_uv_env(root_dir, only_managed=False)
+
+    log("Syncing Python dependencies with uv...")
+    sync = _run([str(uv_exe), "sync"], cwd=root_dir, env=uv_env)
+    if sync.returncode != 0:
+        detail = _cmd_error_text(sync)
+        if os.name == "nt" and _is_running_from_venv(root_dir):
+            detail += (
+                "\nHint: Launcher is running from .venv\\Scripts\\pythonw.exe which can lock files on Windows. "
+                "Re-run scripts/create_shortcut.py so ShopMonitor.lnk uses .tools\\python\\...\\pythonw.exe."
+            )
+        raise RuntimeError(f"uv sync failed: {detail}")
+
+
+def _build_frontend_bundle(
+    log: LogFn,
+    root_dir: Path = ROOT_DIR,
+    *,
+    install_deps: bool = False,
+) -> None:
+    frontend_dir = root_dir / "frontend"
+    if not (frontend_dir / "package.json").exists():
+        return
+    npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
+    if not shutil.which(npm_cmd):
+        raise RuntimeError(
+            "Node.js / npm is required to build the frontend bundle. "
+            "Run scripts/setup.ps1 to install Node.js automatically."
+        )
+
+    need_install = install_deps or not (frontend_dir / "node_modules").exists()
+    if need_install:
+        log("Installing frontend packages...")
+        ni = _run([npm_cmd, "install"], cwd=frontend_dir)
+        if ni.returncode != 0:
+            raise RuntimeError(f"npm install failed: {_cmd_error_text(ni)}")
+
+    log("Building frontend bundle...")
+    nb = _run([npm_cmd, "run", "build"], cwd=frontend_dir)
+    if nb.returncode != 0:
+        raise RuntimeError(f"npm run build failed: {_cmd_error_text(nb)}")
 
 
 def install_environment(
@@ -324,17 +459,10 @@ def install_environment(
     build_frontend: bool = True,
 ) -> UpdateResult:
     """Install local uv, local managed Python, .venv, frontend bundle, and DB schema."""
-    version = get_app_version()
-    commit = get_git_short_commit()
+    version = get_app_version(root_dir)
+    commit = get_git_short_commit(root_dir)
 
-    uv_exe = ensure_local_uv(log=log, root_dir=root_dir)
-    ensure_local_python(uv_exe, log=log, root_dir=root_dir)
-
-    uv_env = get_uv_env(root_dir, only_managed=True)
-    log("Creating virtual environment (.venv) with local Python via uv sync...")
-    sync = _run([str(uv_exe), "sync"], cwd=root_dir, env=uv_env)
-    if sync.returncode != 0:
-        raise RuntimeError(f"uv sync failed: {sync.stderr.strip() or sync.stdout.strip()}")
+    _sync_python_env(log=log, root_dir=root_dir, force_managed=True)
 
     if not has_venv(root_dir):
         raise RuntimeError("uv sync finished but .venv Python was not found.")
@@ -342,20 +470,7 @@ def install_environment(
     frontend_dir = root_dir / "frontend"
     dist_missing = not (frontend_dir / "dist" / "index.html").exists()
     if build_frontend and dist_missing and (frontend_dir / "package.json").exists():
-        npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
-        if not shutil.which(npm_cmd):
-            raise RuntimeError(
-                "Node.js / npm is required to build the frontend bundle. "
-                "Run scripts/setup.ps1 to install Node.js automatically."
-            )
-        log("Installing frontend packages...")
-        ni = _run([npm_cmd, "install"], cwd=frontend_dir)
-        if ni.returncode != 0:
-            raise RuntimeError(f"npm install failed: {ni.stderr.strip()}")
-        log("Building frontend bundle...")
-        nb = _run([npm_cmd, "run", "build"], cwd=frontend_dir)
-        if nb.returncode != 0:
-            raise RuntimeError(f"npm run build failed: {nb.stderr.strip()}")
+        _build_frontend_bundle(log=log, root_dir=root_dir, install_deps=True)
 
     _run_migrations(log=log, root_dir=root_dir)
 
@@ -397,28 +512,50 @@ def check_or_update(
             f"({resolved_url}). Switch remote to HTTPS to enable automatic updates."
         )
 
-    _ensure_origin_remote(resolved_url, log)
+    remote_target = _ensure_origin_remote(resolved_url, log)
 
     log(f"Fetching updates from {resolved_url} ({branch})...")
-    fetch = _run(["git", "fetch", "--tags", "origin", branch])
+    fetch = _run(["git", "fetch", "--tags", remote_target, branch])
     if fetch.returncode != 0:
-        raise RuntimeError(f"git fetch failed: {fetch.stderr.strip() or fetch.stdout.strip()}")
+        raise RuntimeError(f"git fetch failed: {_cmd_error_text(fetch)}")
 
+    remote_ref = f"origin/{branch}" if remote_target == "origin" else "FETCH_HEAD"
     local_hash_res = _run(["git", "rev-parse", "HEAD"])
-    remote_hash_res = _run(["git", "rev-parse", f"origin/{branch}"])
+    remote_hash_res = _run(["git", "rev-parse", remote_ref])
     if local_hash_res.returncode != 0 or remote_hash_res.returncode != 0:
         err = (
-            local_hash_res.stderr.strip()
-            or remote_hash_res.stderr.strip()
-            or f"Could not resolve HEAD or origin/{branch}"
+            (local_hash_res.stderr or "").strip()
+            or (remote_hash_res.stderr or "").strip()
+            or f"Could not resolve HEAD or {remote_ref}"
         )
         raise RuntimeError(err)
 
-    local_hash = local_hash_res.stdout.strip()
-    remote_hash = remote_hash_res.stdout.strip()
+    local_hash = (local_hash_res.stdout or "").strip()
+    remote_hash = (remote_hash_res.stdout or "").strip()
     remote_short = remote_hash[:7]
 
     if local_hash == remote_hash:
+        # If a previous install/update left .venv or frontend/dist incomplete, finish repair when apply_update=True
+        if apply_update and not is_environment_ready():
+            log("Repository is at latest commit, repairing incomplete local environment...")
+            if not has_venv():
+                _sync_python_env(log=log)
+            frontend_dir = ROOT_DIR / "frontend"
+            if (frontend_dir / "package.json").exists() and not (frontend_dir / "dist" / "index.html").exists():
+                _build_frontend_bundle(log=log)
+            _run_migrations(log=log)
+            return UpdateResult(
+                updated=True,
+                update_available=False,
+                message=f"Repaired environment on v{old_version} ({old_commit}).",
+                old_version=old_version,
+                new_version=old_version,
+                old_commit=old_commit,
+                new_commit=old_commit,
+                remote_commit=remote_short,
+                commits_behind=0,
+            )
+
         log(f"You are already up to date (v{old_version} @ {old_commit}).")
         return UpdateResult(
             updated=False,
@@ -432,13 +569,13 @@ def check_or_update(
             commits_behind=0,
         )
 
-    behind_res = _run(["git", "rev-list", "--count", f"HEAD..origin/{branch}"])
+    behind_res = _run(["git", "rev-list", "--count", f"HEAD..{remote_ref}"])
     if behind_res.returncode != 0:
-        raise RuntimeError(f"Could not compare against origin/{branch}: {behind_res.stderr.strip()}")
+        raise RuntimeError(f"Could not compare against {remote_ref}: {_cmd_error_text(behind_res)}")
 
-    commits_behind = int(behind_res.stdout.strip() or "0")
+    commits_behind = int((behind_res.stdout or "").strip() or "0")
     if commits_behind == 0:
-        log(f"Already up to date (local {old_commit} is ahead of origin/{branch} @ {remote_short}).")
+        log(f"Already up to date (local {old_commit} is ahead of {remote_ref} @ {remote_short}).")
         return UpdateResult(
             updated=False,
             update_available=False,
@@ -451,7 +588,7 @@ def check_or_update(
             commits_behind=0,
         )
 
-    log(f"Update available: {commits_behind} new commit(s) on origin/{branch} ({old_commit} -> {remote_short}).")
+    log(f"Update available: {commits_behind} new commit(s) on {remote_ref} ({old_commit} -> {remote_short}).")
     if not apply_update:
         return UpdateResult(
             updated=False,
@@ -465,59 +602,46 @@ def check_or_update(
             commits_behind=commits_behind,
         )
 
-    # Ensure working tree has no uncommitted edits before pulling
-    dirty = _run(["git", "status", "--porcelain"])
-    if dirty.stdout.strip():
+    # Ensure working tree has no uncommitted edits to tracked files (ignore untracked user exports/files)
+    dirty = _run(["git", "status", "--porcelain", "--untracked-files=no"])
+    if dirty.returncode != 0:
+        raise RuntimeError(f"git status failed: {_cmd_error_text(dirty)}")
+    if (dirty.stdout or "").strip():
         raise RuntimeError("Working directory has local uncommitted changes. Commit or stash them before updating.")
 
-    # Inspect changed files before pull so we know which build steps are needed
-    diff_res = _run(["git", "diff", "--name-only", f"HEAD..origin/{branch}"])
-    changed_files = {line.strip() for line in diff_res.stdout.splitlines() if line.strip()}
+    # Inspect changed files before pull (core.quotepath=false ensures non-ASCII paths aren't quoted on Windows)
+    diff_res = _run(["git", "-c", "core.quotepath=false", "diff", "--name-only", f"HEAD..{remote_ref}"])
+    if diff_res.returncode != 0:
+        raise RuntimeError(f"git diff failed: {_cmd_error_text(diff_res)}")
+    changed_files = {line.strip() for line in (diff_res.stdout or "").splitlines() if line.strip()}
 
     backup_path = backup_database(log)
 
-    log(f"Pulling latest changes (fast-forward from origin/{branch})...")
-    pull = _run(["git", "pull", "--ff-only", "origin", branch])
+    log(f"Pulling latest changes (fast-forward from {remote_target}/{branch})...")
+    pull = _run(["git", "pull", "--ff-only", remote_target, branch])
     if pull.returncode != 0:
-        raise RuntimeError(f"git pull failed: {pull.stderr.strip() or pull.stdout.strip()}")
+        raise RuntimeError(f"git pull failed: {_cmd_error_text(pull)}")
 
-    # Re-sync Python dependencies if manifests changed or .venv is missing
-    if not has_venv() or (changed_files & {"pyproject.toml", "uv.lock", "requirements.txt", ".python-version"}):
-        uv_exe = ensure_local_uv(log=log)
-        local_python_present = LOCAL_PYTHON_DIR.exists() and any(LOCAL_PYTHON_DIR.iterdir())
-        if not has_venv() or local_python_present:
-            ensure_local_python(uv_exe, log=log)
-            uv_env = get_uv_env(only_managed=True)
-        else:
-            uv_env = get_uv_env(only_managed=False)
+    # Execute post-pull build & migration steps; roll back git HEAD on any failure so updates never stall
+    try:
+        if not has_venv() or (changed_files & {"pyproject.toml", "uv.lock", "requirements.txt", ".python-version"}):
+            _sync_python_env(log=log)
 
-        log("Syncing Python dependencies with uv...")
-        sync = _run([str(uv_exe), "sync"], env=uv_env)
-        if sync.returncode != 0:
-            raise RuntimeError(f"uv sync failed: {sync.stderr.strip() or sync.stdout.strip()}")
+        frontend_dir = ROOT_DIR / "frontend"
+        frontend_changed = any(f.startswith("frontend/") for f in changed_files)
+        dist_missing = not (frontend_dir / "dist" / "index.html").exists()
 
-    # Rebuild frontend if frontend sources changed or dist is missing
-    frontend_dir = ROOT_DIR / "frontend"
-    frontend_changed = any(f.startswith("frontend/") for f in changed_files)
-    dist_missing = not (frontend_dir / "dist" / "index.html").exists()
+        if frontend_changed or dist_missing:
+            pkg_changed = bool(changed_files & {"frontend/package.json", "frontend/package-lock.json"})
+            _build_frontend_bundle(log=log, install_deps=pkg_changed)
 
-    if frontend_changed or dist_missing:
-        npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
-        if not shutil.which(npm_cmd):
-            raise RuntimeError("npm is required to rebuild the updated frontend.")
-
-        if changed_files & {"frontend/package.json", "frontend/package-lock.json"}:
-            log("Installing updated frontend packages...")
-            ni = _run([npm_cmd, "install"], cwd=frontend_dir)
-            if ni.returncode != 0:
-                raise RuntimeError(f"npm install failed: {ni.stderr.strip()}")
-
-        log("Building updated frontend bundle...")
-        nb = _run([npm_cmd, "run", "build"], cwd=frontend_dir)
-        if nb.returncode != 0:
-            raise RuntimeError(f"npm run build failed: {nb.stderr.strip()}")
-
-    _run_migrations(log=log)
+        _run_migrations(log=log)
+    except Exception as exc:
+        log(f"Post-pull step failed ({exc}); rolling back repository to {old_commit}...")
+        rb = _run(["git", "reset", "--hard", local_hash])
+        if rb.returncode != 0:
+            log(f"WARNING: git rollback failed: {_cmd_error_text(rb)}")
+        raise
 
     new_version = get_app_version()
     new_commit = get_git_short_commit()

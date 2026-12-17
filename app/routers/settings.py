@@ -27,7 +27,7 @@ def get_settings() -> AppSettingsResponse:
 
 @router.patch("/settings", response_model=AppSettingsResponse)
 def update_settings(payload: AppSettingsUpdate) -> AppSettingsResponse:
-    with db_session() as conn:
+    with db_session(write=True) as conn:
         return settings_service.update_app_settings(conn, payload)
 
 
@@ -43,15 +43,15 @@ def get_logo() -> Response:
 
 
 @router.post("/settings/logo", response_model=AppSettingsResponse)
-async def upload_logo(file: UploadFile = File(...)) -> AppSettingsResponse:
-    content = await file.read()
-    with db_session() as conn:
+def upload_logo(file: UploadFile = File(...)) -> AppSettingsResponse:
+    content = file.file.read(settings_service.MAX_LOGO_BYTES + 1)
+    with db_session(write=True) as conn:
         return settings_service.save_shop_logo(conn, content)
 
 
 @router.delete("/settings/logo", response_model=AppSettingsResponse)
 def delete_logo() -> AppSettingsResponse:
-    with db_session() as conn:
+    with db_session(write=True) as conn:
         return settings_service.delete_shop_logo(conn)
 
 

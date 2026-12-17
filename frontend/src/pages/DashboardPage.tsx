@@ -16,13 +16,12 @@ export function DashboardPage() {
   const { data: settings } = useAppSettings();
   const { data: dashboard } = useDashboard();
   const { data: items = [] } = useItems();
-  const { data: movements = [] } = useMovements(20);
+  const { data: recentReceipts = [] } = useMovements(6, "receipt");
 
   const [itemModalOpen, setItemModalOpen] = useState(false);
   const [recipeModalOpen, setRecipeModalOpen] = useState(false);
 
   const lowStock = items.filter((i) => i.is_active && i.is_low_stock);
-  const recentReceipts = movements.filter((m) => m.movement_type === "receipt").slice(0, 6);
 
   const handleQuickReceive = (itemId: number) => {
     setPendingReceiveItemId(itemId);
@@ -175,7 +174,8 @@ export function DashboardPage() {
                         {item.name}
                       </div>
                       <div className="text-xs text-stone-500">
-                        min {formatNumber(item.min_stock, lang)} {unitLabel(item.unit)}
+                        {t("dash.minPrefix")} {formatNumber(item.min_stock, lang)}{" "}
+                        {unitLabel(item.unit)}
                       </div>
                     </div>
                     <div className="flex items-center gap-2.5">

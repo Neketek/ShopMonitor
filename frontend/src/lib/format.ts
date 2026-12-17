@@ -20,23 +20,27 @@ export function formatMoney(
   options: { unitCost?: boolean } = {},
 ): string {
   if (value == null || !Number.isFinite(Number(value))) return "—";
-  const num = Number(value);
+  const raw = Number(value);
+  const num = Math.abs(raw) < 1e-9 ? 0 : raw;
+  const isNeg = num < 0;
+  const absNum = Math.abs(num);
   let decimals = 2;
-  if (options.unitCost && Math.abs(num) > 0 && Math.abs(num) < 0.1) {
+  if (options.unitCost && absNum > 0 && absNum < 0.1) {
     decimals = 4;
-  } else if (options.unitCost && Math.abs(num) > 0 && Math.abs(num) < 1) {
+  } else if (options.unitCost && absNum > 0 && absNum < 1) {
     decimals = 3;
   }
 
-  const formatted = num.toLocaleString(lang === "uk" ? "uk-UA" : "en-US", {
+  const formatted = absNum.toLocaleString(lang === "uk" ? "uk-UA" : "en-US", {
     minimumFractionDigits: Math.min(2, decimals),
     maximumFractionDigits: decimals,
   });
   const sym = settings?.currency_symbol || "$";
+  const sign = isNeg ? "-" : "";
   if (settings?.currency_position === "suffix") {
-    return `${formatted} ${sym}`;
+    return `${sign}${formatted} ${sym}`;
   }
-  return `${sym}${formatted}`;
+  return `${sign}${sym}${formatted}`;
 }
 
 export function formatDateTime(iso: string | null | undefined, lang: LanguageCode): string {
@@ -56,4 +60,30 @@ export function currentLocalDateTimeInput(): string {
   const d = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function todayLocalDateStr(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/**
+ * Convert a `<input type="datetime-local">` value into an ISO 8601 string with explicit local timezone offset.
+ * Returns null if blank, or throws an Error("Must be a valid ISO date/time") if invalid.
+ */
+export function localDateTimeInputToIso(value: string | null | undefined): string | null {
+  const trimmed = (value ?? "").trim();
+  if (!trimmed) return null;
+  const d = new Date(trimmed);
+  if (Number.isNaN(d.getTime())) {
+    throw new Error("Must be a valid ISO date/time");
+  }
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const offsetMin = -d.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const absOffset = Math.abs(offsetMin);
+  const offH = pad(Math.floor(absOffset / 60));
+  const offM = pad(absOffset % 60);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${sign}${offH}:${offM}`;
 }

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from alembic import command
 
-from app.db import INITIAL_REVISION, init_db, make_alembic_config
+from app.db import HEAD_REVISION, init_db, make_alembic_config
 from app.models import Base
 
 
@@ -82,7 +82,7 @@ def test_legacy_pre_alembic_database_adoption_preserves_data(tmp_path: Path) -> 
     conn = sqlite3.connect(str(db_file))
     try:
         ver = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert ver == INITIAL_REVISION
+        assert ver == HEAD_REVISION
 
         row = conn.execute("SELECT name, current_stock FROM items").fetchone()
         assert row == ("Legacy Beans", 500.0)

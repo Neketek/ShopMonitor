@@ -3,7 +3,8 @@ from __future__ import annotations
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import create_engine, pool
+from sqlalchemy.engine import URL
 
 from app.config import settings
 from app.models import Base
@@ -16,13 +17,16 @@ if config.config_file_name is not None and not config.attributes.get("skip_loggi
 target_metadata = Base.metadata
 
 
-def get_database_url() -> str:
+def get_database_url() -> URL | str:
+    url_obj = config.attributes.get("sqlalchemy_url_obj")
+    if url_obj is not None:
+        return url_obj
     override = config.get_main_option("sqlalchemy.url")
     if override:
         return override
     db_path = settings.db_path.resolve()
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    return f"sqlite:///{db_path.as_posix()}"
+    return URL.create("sqlite", database=str(db_path))
 
 
 def run_migrations_offline() -> None:
@@ -40,12 +44,8 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    section = config.get_section(config.config_ini_section, {})
-    section["sqlalchemy.url"] = get_database_url()
-
-    connectable = engine_from_config(
-        section,
-        prefix="sqlalchemy.",
+    connectable = create_engine(
+        get_database_url(),
         poolclass=pool.NullPool,
     )
 

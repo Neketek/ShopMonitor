@@ -27,7 +27,15 @@ import {
   useReverseSale,
   useSalesPaged,
 } from "../lib/queries";
-import { formatDateTime, formatMoney, formatNumber } from "../lib/format";
+import {
+  currentLocalDateTimeInput,
+  formatDateTime,
+  formatMoney,
+  formatNumber,
+  localDateTimeInputToIso,
+  todayLocalDateStr,
+} from "../lib/format";
+import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore, type DraftSaleRow } from "../store/uiStore";
 import { RecipeModal } from "../components/RecipeModal";
@@ -117,11 +125,14 @@ export function SalesPage() {
     previewMeta,
     dateFrom,
     dateTo,
+    appliedDateFrom,
+    appliedDateTo,
     occurredAt,
     note,
     rows,
     onlyUnmapped,
   } = staged;
+  const effectiveOccurredAt = occurredAt || currentLocalDateTimeInput();
 
   const [activeTab, setActiveTab] = useState<SalesTab>("new");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -147,21 +158,53 @@ export function SalesPage() {
     () => items.filter((i) => i.is_active && i.track_stock),
     [items],
   );
-  const recipeById = useMemo(
-    () => new Map(recipes.map((r) => [r.id, r])),
-    [recipes],
+  const activeRecipeById = useMemo(
+    () => new Map(activeRecipes.map((r) => [r.id, r])),
+    [activeRecipes],
   );
-  const itemById = useMemo(
-    () => new Map(items.map((i) => [i.id, i])),
-    [items],
+  const activeStockItemById = useMemo(
+    () => new Map(activeStockItems.map((i) => [i.id, i])),
+    [activeStockItems],
   );
 
-  const applyPreviewResult = (res: ExcelImportPreview, keepDates = false) => {
+  // Resolve target only if it still exists and is active (prevents stale Zustand targets after delete/archive)
+  const resolveValidTarget = useCallback(
+    (encoded: string): string => {
+      if (!encoded) return "";
+      const { target_type, target_id } = decodeTarget(encoded);
+      if (target_type === "recipe" && target_id && activeRecipeById.has(target_id)) {
+        return encoded;
+      }
+      if (target_type === "item" && target_id && activeStockItemById.has(target_id)) {
+        return encoded;
+      }
+      return "";
+    },
+    [activeRecipeById, activeStockItemById],
+  );
+
+  const applyPreviewResult = (
+    res: ExcelImportPreview,
+    file: File,
+    keepDates = false,
+  ) => {
+    const nextDateFrom = keepDates ? dateFrom : res.date_min || "";
+    const nextDateTo = keepDates ? dateTo : res.date_max || "";
+    const today = todayLocalDateStr();
+    const defaultOccurred =
+      nextDateTo && nextDateTo < today
+        ? `${nextDateTo}T12:00`
+        : currentLocalDateTimeInput();
     setStagedSales((prev) => ({
       ...prev,
+      uploadedFile: file,
       previewMeta: res,
-      dateFrom: keepDates ? prev.dateFrom : res.date_min || "",
-      dateTo: keepDates ? prev.dateTo : res.date_max || "",
+      dateFrom: nextDateFrom,
+      dateTo: nextDateTo,
+      appliedDateFrom: nextDateFrom,
+      appliedDateTo: nextDateTo,
+      occurredAt: keepDates ? prev.occurredAt || defaultOccurred : defaultOccurred,
+      onlyUnmapped: false,
       rows: res.rows.map((r) => ({
         key: draftSeq++,
         pos_name: r.pos_name,
@@ -169,19 +212,23 @@ export function SalesPage() {
         unit_price: String(r.unit_price),
         line_total: String(r.line_total),
         target: encodeTarget(r.target_type, r.target_id),
+        isManual: false,
       })),
     }));
+    setStagedPage(1);
   };
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setStagedSales({ uploadedFile: file });
     try {
       const res = await previewExcel.mutateAsync({ file });
-      applyPreviewResult(res, false);
+      applyPreviewResult(res, file, false);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     } finally {
       e.target.value = "";
     }
@@ -189,15 +236,23 @@ export function SalesPage() {
 
   const handleRefilterByDate = async () => {
     if (!uploadedFile) return;
+    if (dateFrom && dateTo && dateFrom > dateTo) {
+      pushToast(t("val.invalidDateRange"), "error");
+      return;
+    }
+    if (rows.length > 0 && !window.confirm(t("sales.confirmRefilter"))) return;
     try {
       const res = await previewExcel.mutateAsync({
         file: uploadedFile,
         dateFrom: dateFrom || undefined,
         dateTo: dateTo || undefined,
       });
-      applyPreviewResult(res, true);
+      applyPreviewResult(res, uploadedFile, true);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -206,7 +261,7 @@ export function SalesPage() {
     const unmappedNames = Array.from(
       new Set(
         rows
-          .filter((r) => !r.target && r.pos_name.trim())
+          .filter((r) => !resolveValidTarget(r.target) && r.pos_name.trim())
           .map((r) => r.pos_name.trim()),
       ),
     );
@@ -226,14 +281,15 @@ export function SalesPage() {
       setStagedSales((prev) => ({
         ...prev,
         rows: prev.rows.map((r) => {
-          if (r.target) return r;
+          const valid = resolveValidTarget(r.target);
+          if (valid) return r;
           const found = matchMap.get(r.pos_name.trim().toLowerCase());
           if (found) {
             newlyMatched++;
             return { ...r, target: found };
           }
           stillUnmapped++;
-          return r;
+          return { ...r, target: "" };
         }),
       }));
 
@@ -244,7 +300,10 @@ export function SalesPage() {
         newlyMatched > 0 ? "success" : "default",
       );
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -289,6 +348,7 @@ export function SalesPage() {
   const addManualRow = () => {
     setStagedSales((prev) => ({
       ...prev,
+      occurredAt: prev.occurredAt || currentLocalDateTimeInput(),
       rows: [
         ...prev.rows,
         {
@@ -298,6 +358,8 @@ export function SalesPage() {
           unit_price: "0",
           line_total: "0",
           target: "",
+          isManual: true,
+          autoName: "",
         },
       ],
     }));
@@ -305,7 +367,7 @@ export function SalesPage() {
 
   const updateRowField = (
     key: number,
-    field: keyof Omit<DraftSaleRow, "key">,
+    field: keyof Omit<DraftSaleRow, "key" | "isManual" | "autoName">,
     value: string,
   ) => {
     setStagedSales((prev) => {
@@ -314,7 +376,10 @@ export function SalesPage() {
         ...prev,
         rows: prev.rows.map((r) => {
           if (r.key === key) {
-            const next = { ...r, [field]: value };
+            const next: DraftSaleRow = { ...r, [field]: value };
+            if (field === "pos_name") {
+              next.autoName = undefined;
+            }
             if (field === "quantity" || field === "unit_price") {
               const q = Number(field === "quantity" ? value : r.quantity);
               const p = Number(field === "unit_price" ? value : r.unit_price);
@@ -324,11 +389,17 @@ export function SalesPage() {
             }
             if (field === "target") {
               const { target_type, target_id } = decodeTarget(value);
+              const canOverwriteAuto =
+                !r.pos_name.trim() ||
+                (Boolean(r.isManual) && Boolean(r.autoName) && r.pos_name === r.autoName);
               if (target_type === "recipe" && target_id) {
-                const rec = recipeById.get(target_id);
+                const rec = activeRecipeById.get(target_id);
                 if (rec) {
-                  if (!r.pos_name.trim()) next.pos_name = rec.name;
-                  if (Number(r.unit_price) === 0 && rec.sale_price > 0) {
+                  if (canOverwriteAuto) {
+                    next.pos_name = rec.name;
+                    next.autoName = rec.name;
+                  }
+                  if ((canOverwriteAuto || Number(r.unit_price) === 0) && rec.sale_price > 0) {
                     next.unit_price = String(rec.sale_price);
                     const q = Number(r.quantity || 1);
                     next.line_total = String(
@@ -337,10 +408,13 @@ export function SalesPage() {
                   }
                 }
               } else if (target_type === "item" && target_id) {
-                const it = itemById.get(target_id);
+                const it = activeStockItemById.get(target_id);
                 if (it) {
-                  if (!r.pos_name.trim()) next.pos_name = it.name;
-                  if (Number(r.unit_price) === 0 && it.sale_price != null) {
+                  if (canOverwriteAuto) {
+                    next.pos_name = it.name;
+                    next.autoName = it.name;
+                  }
+                  if ((canOverwriteAuto || Number(r.unit_price) === 0) && it.sale_price != null) {
                     next.unit_price = String(it.sale_price);
                     const q = Number(r.quantity || 1);
                     next.line_total = String(
@@ -352,10 +426,11 @@ export function SalesPage() {
             }
             return next;
           }
-          // Propagate chosen mapping to other rows with the exact same POS name (e.g. price tiers)
+          // Propagate chosen mapping to other Excel rows with the exact same POS name (e.g. price tiers)
           if (
             field === "target" &&
             current &&
+            !current.isManual &&
             current.pos_name.trim() &&
             r.pos_name.trim().toLowerCase() ===
               current.pos_name.trim().toLowerCase()
@@ -369,27 +444,41 @@ export function SalesPage() {
   };
 
   const removeRow = (key: number) =>
-    setStagedSales((prev) => ({
-      ...prev,
-      rows: prev.rows.filter((r) => r.key !== key),
-    }));
+    setStagedSales((prev) => {
+      const nextRows = prev.rows.filter((r) => r.key !== key);
+      if (nextRows.length === 0) {
+        return {
+          ...prev,
+          uploadedFile: null,
+          previewMeta: null,
+          dateFrom: "",
+          dateTo: "",
+          appliedDateFrom: "",
+          appliedDateTo: "",
+          onlyUnmapped: false,
+          rows: [],
+        };
+      }
+      return { ...prev, rows: nextRows };
+    });
 
   const getRowEstCogs = useCallback(
     (row: DraftSaleRow): number => {
       const qty = Number(row.quantity);
       if (!(qty > 0)) return 0;
-      const { target_type, target_id } = decodeTarget(row.target);
+      const valid = resolveValidTarget(row.target);
+      const { target_type, target_id } = decodeTarget(valid);
       if (target_type === "recipe" && target_id) {
-        const rec = recipeById.get(target_id);
+        const rec = activeRecipeById.get(target_id);
         return rec ? qty * rec.cost_price : 0;
       }
       if (target_type === "item" && target_id) {
-        const it = itemById.get(target_id);
+        const it = activeStockItemById.get(target_id);
         return it ? qty * it.purchase_price : 0;
       }
       return 0;
     },
-    [recipeById, itemById],
+    [resolveValidTarget, activeRecipeById, activeStockItemById],
   );
 
   const summary = useMemo(() => {
@@ -399,13 +488,15 @@ export function SalesPage() {
     for (const r of rows) {
       revenue += Number(r.line_total || 0);
       cogs += getRowEstCogs(r);
-      if (!r.target) unmapped++;
+      if (!resolveValidTarget(r.target)) unmapped++;
     }
     return { revenue, cogs, profit: revenue - cogs, unmapped };
-  }, [rows, getRowEstCogs]);
+  }, [rows, getRowEstCogs, resolveValidTarget]);
 
   const visibleRows = useMemo(() => {
-    const filtered = onlyUnmapped ? rows.filter((r) => !r.target) : [...rows];
+    const filtered = onlyUnmapped
+      ? rows.filter((r) => !resolveValidTarget(r.target))
+      : [...rows];
     const locale = lang === "uk" ? "uk" : "en";
     const mult = stagedSortDir === "asc" ? 1 : -1;
     filtered.sort((a, b) => {
@@ -424,7 +515,7 @@ export function SalesPage() {
       return (Number(a.line_total || 0) - Number(b.line_total || 0)) * mult;
     });
     return filtered;
-  }, [rows, onlyUnmapped, stagedSortBy, stagedSortDir, lang, getRowEstCogs]);
+  }, [rows, onlyUnmapped, stagedSortBy, stagedSortDir, lang, getRowEstCogs, resolveValidTarget]);
 
   const stagedTotalPages = Math.max(1, Math.ceil(visibleRows.length / stagedPageSize));
   const safeStagedPage = Math.min(stagedPage, stagedTotalPages);
@@ -456,17 +547,24 @@ export function SalesPage() {
     e.preventDefault();
     if (rows.length === 0) return;
 
-    if (dateFrom && dateTo && dateFrom > dateTo) {
+    if (appliedDateFrom && appliedDateTo && appliedDateFrom > appliedDateTo) {
       pushToast(t("val.invalidDateRange"), "error");
       return;
+    }
+
+    if (previewMeta && previewMeta.duplicate_receipt_count > 0) {
+      const msg = t("sales.confirmDuplicatePost")
+        .replace("{dup}", String(previewMeta.duplicate_receipt_count))
+        .replace("{total}", String(previewMeta.receipt_count));
+      if (!window.confirm(msg)) return;
     }
 
     const lines = [];
     for (const r of rows) {
       const cleanedName = r.pos_name.trim();
-      const qty = Number(r.quantity);
-      const price = Number(r.unit_price);
-      const total = Number(r.line_total);
+      const qty = r.quantity.trim() === "" ? Number.NaN : Number(r.quantity);
+      const price = r.unit_price.trim() === "" ? Number.NaN : Number(r.unit_price);
+      const total = r.line_total.trim() === "" ? Number.NaN : Number(r.line_total);
       if (!cleanedName) {
         pushToast(t("val.nonEmptyName"), "error");
         return;
@@ -479,7 +577,21 @@ export function SalesPage() {
         pushToast(t("val.nonNegativeAmount"), "error");
         return;
       }
-      const { target_type, target_id } = decodeTarget(r.target);
+      const validTarget = resolveValidTarget(r.target);
+      const { target_type, target_id } = decodeTarget(validTarget);
+      const targetName =
+        target_type === "recipe" && target_id
+          ? activeRecipeById.get(target_id)?.name || ""
+          : target_type === "item" && target_id
+            ? activeStockItemById.get(target_id)?.name || ""
+            : "";
+      // Save POS alias only for imported Excel rows whose POS name differs from the catalog target name
+      const shouldSaveMapping =
+        Boolean(previewMeta) &&
+        !r.isManual &&
+        Boolean(target_type && target_id) &&
+        cleanedName.toLowerCase() !== targetName.trim().toLowerCase();
+
       lines.push({
         pos_name: cleanedName,
         quantity: qty,
@@ -487,17 +599,18 @@ export function SalesPage() {
         line_total: total,
         target_type,
         target_id,
-        save_mapping: true,
+        save_mapping: shouldSaveMapping,
       });
     }
 
     try {
+      const isoOccurredAt = localDateTimeInputToIso(effectiveOccurredAt);
       await createSale.mutateAsync({
         source: previewMeta ? "excel" : "manual",
         source_filename: previewMeta?.filename || "",
-        occurred_at: occurredAt ? new Date(occurredAt).toISOString() : null,
-        date_from: dateFrom || null,
-        date_to: dateTo || null,
+        occurred_at: isoOccurredAt,
+        date_from: previewMeta ? appliedDateFrom || null : null,
+        date_to: previewMeta ? appliedDateTo || null : null,
         receipt_count: previewMeta?.receipt_count || 0,
         fiscal_receipt_ids: previewMeta?.fiscal_receipt_ids || [],
         note: note.trim(),
@@ -507,7 +620,10 @@ export function SalesPage() {
       pushToast(t("toast.saleDone"), "success");
       setActiveTab("history");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -517,16 +633,23 @@ export function SalesPage() {
       await reverseSale.mutateAsync(id);
       pushToast(t("toast.reversed"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
   const handleDeleteMapping = async (id: number) => {
+    if (!window.confirm(t("common.confirmDelete"))) return;
     try {
       await deleteMapping.mutateAsync(id);
       pushToast(t("toast.deleted"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -696,7 +819,7 @@ export function SalesPage() {
                   </label>
                   <input
                     type="datetime-local"
-                    value={occurredAt}
+                    value={effectiveOccurredAt}
                     onChange={(e) =>
                       setStagedSales({ occurredAt: e.target.value })
                     }
@@ -722,7 +845,10 @@ export function SalesPage() {
                     <div className="inline-flex rounded-lg border border-stone-200 bg-stone-50 p-0.5 text-xs">
                       <button
                         type="button"
-                        onClick={() => setStagedSales({ onlyUnmapped: false })}
+                        onClick={() => {
+                          setStagedSales({ onlyUnmapped: false });
+                          setStagedPage(1);
+                        }}
                         className={`rounded-md px-2.5 py-1 font-medium ${
                           !onlyUnmapped
                             ? "bg-white text-stone-900 shadow-xs"
@@ -733,7 +859,10 @@ export function SalesPage() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setStagedSales({ onlyUnmapped: true })}
+                        onClick={() => {
+                          setStagedSales({ onlyUnmapped: true });
+                          setStagedPage(1);
+                        }}
                         className={`rounded-md px-2.5 py-1 font-medium ${
                           onlyUnmapped
                             ? "bg-white text-amber-800 shadow-xs"
@@ -833,7 +962,8 @@ export function SalesPage() {
                   <tbody className="divide-y divide-stone-100">
                     {pagedStagedRows.map((row) => {
                       const estCogs = getRowEstCogs(row);
-                      const isMapped = Boolean(row.target);
+                      const effectiveTarget = resolveValidTarget(row.target);
+                      const isMapped = Boolean(effectiveTarget);
                       return (
                         <tr
                           key={row.key}
@@ -859,7 +989,7 @@ export function SalesPage() {
                                 <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                               )}
                               <select
-                                value={row.target}
+                                value={effectiveTarget}
                                 onChange={(e) =>
                                   updateRowField(row.key, "target", e.target.value)
                                 }
@@ -1149,7 +1279,7 @@ export function SalesPage() {
                             {batch.date_from && batch.date_to
                               ? `${batch.date_from} — ${batch.date_to} · `
                               : ""}
-                            {batch.lines_count} pos
+                            {batch.lines_count} {t("sales.linesLabel")}
                             {batch.receipt_count > 0
                               ? ` · ${batch.receipt_count} ${t("sales.receiptsCount").toLowerCase()}`
                               : ""}
@@ -1326,7 +1456,8 @@ export function SalesPage() {
                         <button
                           type="button"
                           onClick={() => handleDeleteMapping(m.id)}
-                          className="rounded-md border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-600 hover:bg-red-50 hover:text-red-700"
+                          disabled={deleteMapping.isPending}
+                          className="rounded-md border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-600 hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
                         >
                           {t("wh.deleteBtn")}
                         </button>

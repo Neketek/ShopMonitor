@@ -39,15 +39,16 @@ import type {
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const lang = useUiStore.getState().lang;
+  const { headers: extraHeaders, ...restOptions } = options;
   let res: Response;
   try {
     res = await fetch(path, {
+      ...restOptions,
       headers: {
         "Content-Type": "application/json",
         "Accept-Language": lang,
-        ...(options.headers || {}),
+        ...(extraHeaders || {}),
       },
-      ...options,
     });
   } catch (err) {
     const raw = err instanceof Error ? err.message : "Failed to fetch";
@@ -60,9 +61,11 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
   const text = await res.text();
   let data: unknown = null;
+  let parsedJson = false;
   if (text) {
     try {
       data = JSON.parse(text);
+      parsedJson = true;
     } catch {
       data = text;
     }
@@ -80,6 +83,10 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
           ? JSON.stringify(detail)
           : `Request failed (${res.status})`;
     throw new Error(localizeErrorMessage(rawMessage, lang));
+  }
+
+  if (text && !parsedJson) {
+    throw new Error(localizeErrorMessage(`Request failed (${res.status})`, lang));
   }
 
   return data as T;

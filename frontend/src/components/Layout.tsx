@@ -20,6 +20,12 @@ import { useAppSettings } from "../lib/queries";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
 
+const DEFAULT_FAVICON =
+  "data:image/svg+xml," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#5c3317"/><path d="M9 11h10v7a4 4 0 0 1-4 4h-2a4 4 0 0 1-4-4v-7zm10 1h2a2 2 0 0 1 0 4h-2" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  );
+
 const NAV_ITEMS = [
   { to: "/", labelKey: "nav.dashboard", icon: LayoutDashboard, end: true },
   { to: "/warehouse", labelKey: "nav.warehouse", icon: Package },
@@ -62,7 +68,7 @@ export function Layout({ children }: { children: ReactNode }) {
       }
       link.href = settings.logo_url;
     } else if (link && link.href.includes("/api/settings/logo")) {
-      link.remove();
+      link.href = DEFAULT_FAVICON;
     }
   }, [settings?.logo_url]);
 

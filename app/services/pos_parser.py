@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -48,20 +49,42 @@ def _to_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
-        return float(val)
+        num = float(val)
+        return num if math.isfinite(num) else None
     text = str(val).strip().replace("\u00a0", "").replace(" ", "").replace(",", ".")
     if not text:
         return None
     try:
-        return float(text)
+        num = float(text)
     except ValueError:
         return None
+    return num if math.isfinite(num) else None
 
 
 def _to_str(val: Any) -> str:
     if val is None:
         return ""
     return str(val).strip()
+
+
+def _parse_excel_serial(serial: float) -> str | None:
+    if not math.isfinite(serial):
+        return None
+    # Handle 8-digit integer dates like 20260501 before treating as Excel serial days
+    if float(serial).is_integer():
+        int_val = int(serial)
+        if 19000101 <= int_val <= 29991231:
+            try:
+                return datetime.strptime(str(int_val), "%Y%m%d").date().isoformat()
+            except ValueError:
+                pass
+    # Valid Excel serial dates (1954-10 to 2173-10)
+    if 20000 < serial < 100000:
+        try:
+            return (EXCEL_EPOCH + timedelta(days=serial)).date().isoformat()
+        except (ValueError, OverflowError):
+            return None
+    return None
 
 
 def _parse_excel_date(val: Any) -> str | None:
@@ -71,20 +94,39 @@ def _parse_excel_date(val: Any) -> str | None:
         return val.date().isoformat()
     if isinstance(val, date):
         return val.isoformat()
-    if isinstance(val, (int, float)) and val > 20000:
-        dt = EXCEL_EPOCH + timedelta(days=float(val))
-        return dt.date().isoformat()
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return _parse_excel_serial(float(val))
     text = str(val).strip()
     if not text:
         return None
     # Try float encoded as string (common in XML/PRRO exports)
     try:
         serial = float(text)
-        if serial > 20000:
-            return (EXCEL_EPOCH + timedelta(days=serial)).date().isoformat()
+        parsed_serial = _parse_excel_serial(serial)
+        if parsed_serial:
+            return parsed_serial
     except ValueError:
         pass
-    for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%Y-%m-%d %H:%M:%S", "%d.%m.%Y %H:%M:%S", "%d/%m/%Y"):
+    # Try standard ISO datetime / date (supports 'T' separator, fractional seconds, Z/offsets)
+    iso_candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    if len(iso_candidate) >= 10 and iso_candidate[4] == "-" and iso_candidate[7] == "-":
+        try:
+            return datetime.fromisoformat(iso_candidate).date().isoformat()
+        except ValueError:
+            pass
+    for fmt in (
+        "%Y-%m-%d",
+        "%d.%m.%Y",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
+        "%d.%m.%Y %H:%M:%S",
+        "%d.%m.%Y %H:%M",
+        "%d/%m/%Y",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+    ):
         try:
             return datetime.strptime(text[:19], fmt).date().isoformat()
         except ValueError:
@@ -165,6 +207,10 @@ def _parse_ua_prro(
             if date_to and row_date > date_to:
                 skipped += 1
                 continue
+        elif date_from or date_to:
+            # Do not let rows with missing/unparseable dates bypass an active date range filter
+            skipped += 1
+            continue
 
         if idx_fiscal is not None and idx_fiscal < len(row):
             nf = _to_str(row[idx_fiscal])
@@ -180,10 +226,13 @@ def _parse_ua_prro(
     available_dates = sorted(available_dates_set)
     rows_out: list[RawAggregatedSale] = []
     for key in sorted(agg_qty.keys(), key=lambda k: (-agg_qty[k], k[0], k[1])):
+        rounded_qty = round(agg_qty[key], 4)
+        if rounded_qty <= 0:
+            continue
         rows_out.append(
             RawAggregatedSale(
                 pos_name=canonical_name[key],
-                quantity=round(agg_qty[key], 4),
+                quantity=rounded_qty,
                 unit_price=key[1],
                 line_total=round(agg_total[key], 2),
             )
@@ -209,18 +258,19 @@ def _find_generic_columns(header_row: tuple[Any, ...]) -> dict[str, int] | None:
     for i, text in enumerate(normalized):
         if not text:
             continue
-        if name_idx is None and any(
-            k in text for k in ("найменування", "назва", "товар", "позиція", "name", "product", "item", "ware")
-        ):
-            name_idx = i
+        # Check specific numeric columns before generic "item"/"product" substrings (e.g. "Item Price")
+        if price_idx is None and any(k in text for k in ("ціна", "цена", "price")):
+            price_idx = i
+        elif total_idx is None and any(k in text for k in ("сума", "сумма", "total", "cost", "виторг")):
+            total_idx = i
         elif qty_idx is None and any(
             k in text for k in ("кількість", "к-сть", "кол-во", "qty", "quantity", "amount", "count")
         ):
             qty_idx = i
-        elif price_idx is None and any(k in text for k in ("ціна", "цена", "price")):
-            price_idx = i
-        elif total_idx is None and any(k in text for k in ("сума", "сумма", "total", "cost", "виторг")):
-            total_idx = i
+        elif name_idx is None and any(
+            k in text for k in ("найменування", "назва", "товар", "позиція", "name", "product", "item", "ware")
+        ):
+            name_idx = i
 
     if name_idx is not None and qty_idx is not None:
         return {
@@ -266,7 +316,11 @@ def _parse_generic(all_rows: list[tuple[Any, ...]]) -> ParsedExcelResult:
         price = _to_float(row[col_map["price"]]) if 0 <= col_map["price"] < len(row) else None
         total = _to_float(row[col_map["total"]]) if 0 <= col_map["total"] < len(row) else None
 
-        if qty is None or qty <= 0:
+        if qty is None or qty <= 0 or round(qty, 4) <= 0:
+            skipped += 1
+            continue
+        # Skip negative price/total refund rows instead of clamping them into $0 sales
+        if (price is not None and price < 0) or (total is not None and total < 0):
             skipped += 1
             continue
 
@@ -278,12 +332,16 @@ def _parse_generic(all_rows: list[tuple[Any, ...]]) -> ParsedExcelResult:
         if total is None:
             total = round(qty * price, 2)
 
+        if not math.isfinite(price) or not math.isfinite(total):
+            skipped += 1
+            continue
+
         rows_out.append(
             RawAggregatedSale(
                 pos_name=name,
                 quantity=round(qty, 4),
-                unit_price=round(max(0.0, price), 4),
-                line_total=round(max(0.0, total), 2),
+                unit_price=round(price, 4),
+                line_total=round(total, 2),
             )
         )
 
@@ -307,17 +365,20 @@ def parse_sales_excel(
 ) -> ParsedExcelResult:
     try:
         wb = load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+        try:
+            ws = wb["Transactions"] if "Transactions" in wb.sheetnames else wb.active
+            if ws is None:
+                raise HTTPException(status_code=400, detail="Excel file contains no worksheets")
+            all_rows = list(ws.iter_rows(values_only=True))
+        finally:
+            wb.close()
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(
             status_code=400,
             detail=f"Could not read Excel file (.xlsx expected): {exc}",
         ) from exc
-
-    try:
-        ws = wb["Transactions"] if "Transactions" in wb.sheetnames else wb.active
-        all_rows = list(ws.iter_rows(values_only=True))
-    finally:
-        wb.close()
 
     if not all_rows:
         raise HTTPException(status_code=400, detail="Excel file is empty")

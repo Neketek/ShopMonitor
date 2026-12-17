@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Path, Query
 
 from app.db import db_session
 from app.schemas import (
+    MAX_SQLITE_INT,
     PaginatedResponse,
     PeriodInventoryReportResponse,
     SortDir,
@@ -23,7 +24,7 @@ def list_stocktakes(limit: int = Query(default=50, ge=1, le=200)) -> list[Stockt
 
 @router.get("/stocktakes/paged", response_model=PaginatedResponse[StocktakeResponse])
 def list_stocktakes_paged(
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=MAX_SQLITE_INT),
     page_size: int = Query(default=20, ge=1, le=200),
     sort_by: str = Query(default="counted_at"),
     sort_dir: SortDir = Query(default="desc"),
@@ -40,13 +41,13 @@ def list_stocktakes_paged(
 
 @router.post("/stocktakes", response_model=StocktakeResponse, status_code=201)
 def create_stocktake(payload: StocktakeCreateInput) -> StocktakeResponse:
-    with db_session() as conn:
+    with db_session(write=True) as conn:
         return inventory_service.create_stocktake(conn, payload)
 
 
 @router.post("/stocktakes/{stocktake_id}/reverse", response_model=StocktakeResponse)
-def reverse_stocktake(stocktake_id: int) -> StocktakeResponse:
-    with db_session() as conn:
+def reverse_stocktake(stocktake_id: int = Path(..., ge=1, le=MAX_SQLITE_INT)) -> StocktakeResponse:
+    with db_session(write=True) as conn:
         return inventory_service.reverse_stocktake(conn, stocktake_id)
 
 

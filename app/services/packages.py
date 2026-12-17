@@ -5,7 +5,7 @@ import sqlite3
 
 from fastapi import HTTPException
 
-from app.db import utc_now_iso
+from app.db import escape_like, utc_now_iso
 from app.schemas import (
     ItemPackageCreate,
     ItemPackageResponse,
@@ -15,8 +15,8 @@ from app.schemas import (
 )
 
 PACKAGE_SORT_COLUMNS: dict[str, str] = {
-    "name": "LOWER(p.name)",
-    "item_name": "LOWER(i.name)",
+    "name": "PY_LOWER(p.name)",
+    "item_name": "PY_LOWER(i.name)",
     "quantity_in_base": "p.quantity_in_base",
     "created_at": "p.created_at",
 }
@@ -46,7 +46,7 @@ def get_packages_map_for_items(conn: sqlite3.Connection, item_ids: list[int]) ->
         SELECT id, item_id, name, quantity_in_base, notes
         FROM item_packages
         WHERE item_id IN ({placeholders})
-        ORDER BY LOWER(name) ASC, quantity_in_base ASC
+        ORDER BY PY_LOWER(name) ASC, quantity_in_base ASC
         """,
         item_ids,
     ).fetchall()
@@ -88,8 +88,11 @@ def list_packages(
         clauses.append("p.item_id = ?")
         params.append(item_id)
     if search and search.strip():
-        like = f"%{search.strip().lower()}%"
-        clauses.append("(LOWER(p.name) LIKE ? OR LOWER(i.name) LIKE ? OR LOWER(p.notes) LIKE ?)")
+        like = f"%{escape_like(search.strip())}%"
+        clauses.append(
+            "(PY_LOWER(p.name) LIKE ? ESCAPE '\\' OR PY_LOWER(i.name) LIKE ? ESCAPE '\\' "
+            "OR PY_LOWER(p.notes) LIKE ? ESCAPE '\\')"
+        )
         params.extend([like, like, like])
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -99,7 +102,7 @@ def list_packages(
         FROM item_packages p
         JOIN items i ON i.id = p.item_id
         {where_sql}
-        ORDER BY LOWER(i.name) ASC, LOWER(p.name) ASC
+        ORDER BY PY_LOWER(i.name) ASC, PY_LOWER(p.name) ASC
         """,
         params,
     ).fetchall()
@@ -122,8 +125,11 @@ def list_packages_paged(
         clauses.append("p.item_id = ?")
         params.append(item_id)
     if search and search.strip():
-        like = f"%{search.strip().lower()}%"
-        clauses.append("(LOWER(p.name) LIKE ? OR LOWER(i.name) LIKE ? OR LOWER(p.notes) LIKE ?)")
+        like = f"%{escape_like(search.strip())}%"
+        clauses.append(
+            "(PY_LOWER(p.name) LIKE ? ESCAPE '\\' OR PY_LOWER(i.name) LIKE ? ESCAPE '\\' "
+            "OR PY_LOWER(p.notes) LIKE ? ESCAPE '\\')"
+        )
         params.extend([like, like, like])
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -145,7 +151,7 @@ def list_packages_paged(
     page = min(page, total_pages)
     offset = (page - 1) * page_size
 
-    sort_expr = PACKAGE_SORT_COLUMNS.get(sort_by, "LOWER(i.name)")
+    sort_expr = PACKAGE_SORT_COLUMNS.get(sort_by, "PY_LOWER(i.name)")
     direction = "DESC" if sort_dir.lower() == "desc" else "ASC"
 
     rows = conn.execute(
@@ -154,7 +160,7 @@ def list_packages_paged(
         FROM item_packages p
         JOIN items i ON i.id = p.item_id
         {where_sql}
-        ORDER BY {sort_expr} {direction}, LOWER(p.name) ASC, p.id ASC
+        ORDER BY {sort_expr} {direction}, PY_LOWER(p.name) ASC, p.id ASC
         LIMIT ? OFFSET ?
         """,
         [*params, page_size, offset],
@@ -184,10 +190,15 @@ def get_package(conn: sqlite3.Connection, package_id: int) -> ItemPackageRespons
     return _row_to_package(row)
 
 
-def _validate_target_item(conn: sqlite3.Connection, item_id: int) -> sqlite3.Row:
+def _validate_target_item(conn: sqlite3.Connection, item_id: int, *, require_active: bool = True) -> sqlite3.Row:
     item = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
     if not item:
         raise HTTPException(status_code=404, detail=f"Item {item_id} not found")
+    if require_active and not int(item["is_active"]):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Item '{item['name']}' is archived. Restore it before managing packages.",
+        )
     if not int(item["track_stock"]):
         raise HTTPException(
             status_code=400,
@@ -197,7 +208,21 @@ def _validate_target_item(conn: sqlite3.Connection, item_id: int) -> sqlite3.Row
 
 
 def create_package(conn: sqlite3.Connection, payload: ItemPackageCreate) -> ItemPackageResponse:
-    _validate_target_item(conn, payload.item_id)
+    _validate_target_item(conn, payload.item_id, require_active=True)
+    qty_in_base = round(float(payload.quantity_in_base), 4)
+    if qty_in_base <= 0:
+        raise HTTPException(status_code=400, detail="Package quantity in base units must be greater than zero")
+
+    dup = conn.execute(
+        "SELECT id FROM item_packages WHERE item_id = ? AND PY_LOWER(name) = ?",
+        (payload.item_id, payload.name.lower()),
+    ).fetchone()
+    if dup:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Package '{payload.name}' already exists for this item",
+        )
+
     now = utc_now_iso()
     try:
         cursor = conn.execute(
@@ -208,7 +233,7 @@ def create_package(conn: sqlite3.Connection, payload: ItemPackageCreate) -> Item
             (
                 payload.item_id,
                 payload.name,
-                round(float(payload.quantity_in_base), 4),
+                qty_in_base,
                 payload.notes.strip(),
                 now,
                 now,
@@ -227,8 +252,19 @@ def update_package(conn: sqlite3.Connection, package_id: int, payload: ItemPacka
     if not existing:
         raise HTTPException(status_code=404, detail="Package not found")
 
-    new_item_id = payload.item_id if payload.item_id is not None else int(existing["item_id"])
-    _validate_target_item(conn, new_item_id)
+    old_item_id = int(existing["item_id"])
+    new_item_id = payload.item_id if payload.item_id is not None else old_item_id
+    if new_item_id != old_item_id:
+        in_movements = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM stock_movements WHERE package_id = ?",
+            (package_id,),
+        ).fetchone()["cnt"]
+        if in_movements > 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot reassign package to another item after it has been used in stock movements",
+            )
+    _validate_target_item(conn, new_item_id, require_active=(new_item_id != old_item_id))
 
     new_name = payload.name if payload.name is not None else existing["name"]
     new_qty = (
@@ -236,6 +272,19 @@ def update_package(conn: sqlite3.Connection, package_id: int, payload: ItemPacka
         if payload.quantity_in_base is not None
         else float(existing["quantity_in_base"])
     )
+    if new_qty <= 0:
+        raise HTTPException(status_code=400, detail="Package quantity in base units must be greater than zero")
+
+    dup = conn.execute(
+        "SELECT id FROM item_packages WHERE item_id = ? AND PY_LOWER(name) = ? AND id != ?",
+        (new_item_id, new_name.lower(), package_id),
+    ).fetchone()
+    if dup:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Package '{new_name}' already exists for this item",
+        )
+
     new_notes = payload.notes.strip() if payload.notes is not None else existing["notes"]
     now = utc_now_iso()
 

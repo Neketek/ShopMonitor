@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -21,11 +21,15 @@ class PaginatedResponse[T](BaseModel):
     total_pages: int
 
 
-# Finite numeric type aliases — reject NaN / Infinity everywhere
-FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
-NonNegFloat = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
-PosFloat = Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
-PosInt = Annotated[int, Field(gt=0)]
+# Safe finite numeric bounds — prevent float overflow to Infinity and SQLite >64-bit int OverflowError
+MAX_SAFE_FLOAT = 1e12
+MAX_SQLITE_INT = (1 << 63) - 1
+
+FiniteFloat = Annotated[float, Field(ge=-MAX_SAFE_FLOAT, le=MAX_SAFE_FLOAT, allow_inf_nan=False)]
+NonNegFloat = Annotated[float, Field(ge=0.0, le=MAX_SAFE_FLOAT, allow_inf_nan=False)]
+PosFloat = Annotated[float, Field(gt=0.0, le=MAX_SAFE_FLOAT, allow_inf_nan=False)]
+PosInt = Annotated[int, Field(gt=0, le=MAX_SQLITE_INT)]
+NonNegInt = Annotated[int, Field(ge=0, le=MAX_SQLITE_INT)]
 
 
 def _strip_non_empty(value: str) -> str:
@@ -60,12 +64,17 @@ def _validate_optional_iso_datetime(value: str | None) -> str | None:
     if value is None or not value.strip():
         return None
     cleaned = value.strip()
-    normalized = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+    # Reject compact non-hyphenated inputs like "20200101" that break lexicographical queries
+    if len(cleaned) < 10 or cleaned[4] != "-" or cleaned[7] != "-":
+        raise ValueError("Must be a valid ISO date/time")
+    normalized = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
     try:
-        datetime.fromisoformat(normalized)
+        parsed = datetime.fromisoformat(normalized)
     except ValueError as exc:
         raise ValueError("Must be a valid ISO date/time") from exc
-    return cleaned
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return parsed.astimezone(UTC).replace(microsecond=0).isoformat()
 
 
 class AppSettingsResponse(BaseModel):
@@ -144,7 +153,7 @@ class ItemUpdate(BaseModel):
     category_id: PosInt | None = None
     clear_category: bool = False
     unit: str | None = Field(default=None, min_length=1, max_length=24)
-    current_stock: FiniteFloat | None = None
+    current_stock: NonNegFloat | None = None
     purchase_price: NonNegFloat | None = None
     sale_price: NonNegFloat | None = None
     clear_sale_price: bool = False
@@ -450,7 +459,7 @@ class SaleBatchCreateInput(BaseModel):
     occurred_at: str | None = None
     date_from: str | None = None
     date_to: str | None = None
-    receipt_count: int = Field(default=0, ge=0)
+    receipt_count: NonNegInt = 0
     fiscal_receipt_ids: list[str] = Field(default_factory=list)
     note: str = Field(default="", max_length=400)
     lines: list[SaleLineInput] = Field(..., min_length=1, max_length=2000)
@@ -590,7 +599,7 @@ class DailyRevenueUpsertInput(BaseModel):
     revenue_date: str
     cash_amount: NonNegFloat = 0.0
     card_amount: NonNegFloat = 0.0
-    receipts_count: int = Field(default=0, ge=0)
+    receipts_count: NonNegInt = 0
     note: str = Field(default="", max_length=300)
 
     @field_validator("revenue_date")

@@ -50,6 +50,8 @@ export function CategorySelectWithCreate({
     } else if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
+      e.nativeEvent.stopPropagation();
+      e.nativeEvent.stopImmediatePropagation();
       setAdding(false);
       setNewName("");
     }

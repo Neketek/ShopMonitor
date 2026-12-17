@@ -5,15 +5,15 @@ import sqlite3
 
 from fastapi import HTTPException
 
-from app.db import utc_now_iso
+from app.db import escape_like, utc_now_iso
 from app.schemas import ItemCreate, ItemPackageSummary, ItemResponse, ItemUpdate, PaginatedResponse
 from app.services.categories import ensure_category_exists
 from app.services.packages import get_packages_map_for_items
 
 ITEM_SORT_COLUMNS: dict[str, str] = {
-    "name": "LOWER(i.name)",
+    "name": "PY_LOWER(i.name)",
     "item_type": "i.item_type",
-    "category_name": "LOWER(COALESCE(c.name, ''))",
+    "category_name": "PY_LOWER(COALESCE(c.name, ''))",
     "current_stock": "CASE WHEN i.track_stock = 1 THEN i.current_stock ELSE -1e18 END",
     "purchase_price": "i.purchase_price",
     "sale_price": "COALESCE(i.sale_price, -1)",
@@ -85,8 +85,8 @@ def list_items(
         clauses.append("i.category_id = ?")
         params.append(category_id)
     if search and search.strip():
-        clauses.append("(LOWER(i.name) LIKE ? OR LOWER(i.notes) LIKE ?)")
-        like = f"%{search.strip().lower()}%"
+        clauses.append("(PY_LOWER(i.name) LIKE ? ESCAPE '\\' OR PY_LOWER(i.notes) LIKE ? ESCAPE '\\')")
+        like = f"%{escape_like(search.strip())}%"
         params.extend([like, like])
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -105,7 +105,7 @@ def list_items(
                 WHEN 'resale' THEN 3
                 WHEN 'utility' THEN 4
             END,
-            LOWER(i.name) ASC
+            PY_LOWER(i.name) ASC
         """,
         params,
     ).fetchall()
@@ -137,8 +137,11 @@ def list_items_paged(
         clauses.append("i.category_id = ?")
         params.append(category_id)
     if search and search.strip():
-        clauses.append("(LOWER(i.name) LIKE ? OR LOWER(i.notes) LIKE ? OR LOWER(COALESCE(c.name, '')) LIKE ?)")
-        like = f"%{search.strip().lower()}%"
+        clauses.append(
+            "(PY_LOWER(i.name) LIKE ? ESCAPE '\\' OR PY_LOWER(i.notes) LIKE ? ESCAPE '\\' "
+            "OR PY_LOWER(COALESCE(c.name, '')) LIKE ? ESCAPE '\\')"
+        )
+        like = f"%{escape_like(search.strip())}%"
         params.extend([like, like, like])
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -160,7 +163,7 @@ def list_items_paged(
     page = min(page, total_pages)
     offset = (page - 1) * page_size
 
-    sort_expr = ITEM_SORT_COLUMNS.get(sort_by, "LOWER(i.name)")
+    sort_expr = ITEM_SORT_COLUMNS.get(sort_by, "PY_LOWER(i.name)")
     direction = "DESC" if sort_dir.lower() == "desc" else "ASC"
 
     rows = conn.execute(
@@ -171,7 +174,7 @@ def list_items_paged(
         FROM items i
         LEFT JOIN categories c ON c.id = i.category_id
         {where_sql}
-        ORDER BY {sort_expr} {direction}, LOWER(i.name) ASC
+        ORDER BY {sort_expr} {direction}, PY_LOWER(i.name) ASC
         LIMIT ? OFFSET ?
         """,
         [*params, page_size, offset],
@@ -207,6 +210,12 @@ def get_item(conn: sqlite3.Connection, item_id: int) -> ItemResponse:
 
 def create_item(conn: sqlite3.Connection, payload: ItemCreate) -> ItemResponse:
     ensure_category_exists(conn, payload.category_id)
+    dup = conn.execute("SELECT id FROM items WHERE PY_LOWER(name) = ?", (payload.name.lower(),)).fetchone()
+    if dup:
+        raise HTTPException(
+            status_code=409,
+            detail=f"An item named '{payload.name}' already exists",
+        )
     now = utc_now_iso()
     track_stock = 0 if payload.item_type == "utility" else 1
     initial_stock = float(payload.current_stock) if track_stock else 0.0
@@ -281,12 +290,15 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
     new_type = payload.item_type if payload.item_type is not None else existing["item_type"]
     track_stock = 0 if new_type == "utility" else 1
 
-    # Prevent flipping between stock-tracked and utility once stock movements exist
+    # Prevent flipping between stock-tracked and utility once stock movements or stocktakes exist
     if track_stock != int(existing["track_stock"]):
         has_movements = conn.execute(
             "SELECT COUNT(*) AS cnt FROM stock_movements WHERE item_id = ?", (item_id,)
         ).fetchone()["cnt"]
-        if has_movements > 0:
+        has_stocktakes = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM stocktake_lines WHERE item_id = ?", (item_id,)
+        ).fetchone()["cnt"]
+        if has_movements > 0 or has_stocktakes > 0:
             raise HTTPException(
                 status_code=409,
                 detail="Cannot switch between utility and stock-tracked types after stock movements exist.",
@@ -301,12 +313,28 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
         new_category_id = existing["category_id"]
 
     new_name = payload.name if payload.name is not None else existing["name"]
+    if payload.name is not None:
+        dup = conn.execute(
+            "SELECT id FROM items WHERE PY_LOWER(name) = ? AND id != ?",
+            (new_name.lower(), item_id),
+        ).fetchone()
+        if dup:
+            raise HTTPException(
+                status_code=409,
+                detail=f"An item named '{new_name}' already exists",
+            )
+
     new_unit = payload.unit if payload.unit is not None else existing["unit"]
-    new_stock = (
-        0.0
-        if not track_stock
-        else (float(payload.current_stock) if payload.current_stock is not None else float(existing["current_stock"]))
-    )
+    old_stock = float(existing["current_stock"])
+    stock_changed = False
+    if not track_stock:
+        new_stock = 0.0
+    elif payload.current_stock is not None:
+        new_stock = round(float(payload.current_stock), 4)
+        stock_changed = abs(new_stock - old_stock) > 1e-6
+    else:
+        new_stock = old_stock
+
     new_purchase = (
         float(payload.purchase_price) if payload.purchase_price is not None else float(existing["purchase_price"])
     )
@@ -326,36 +354,70 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
     new_active = int(payload.is_active) if payload.is_active is not None else int(existing["is_active"])
     now = utc_now_iso()
 
+    # Build targeted SET clause so partial edits never overwrite untouched stock/price fields
+    set_parts = [
+        "name = ?",
+        "item_type = ?",
+        "category_id = ?",
+        "unit = ?",
+        "track_stock = ?",
+        "sale_price = ?",
+        "min_stock = ?",
+        "notes = ?",
+        "is_active = ?",
+        "updated_at = ?",
+    ]
+    params: list[object] = [
+        new_name,
+        new_type,
+        new_category_id,
+        new_unit,
+        track_stock,
+        new_sale,
+        new_min_stock,
+        new_notes,
+        new_active,
+        now,
+    ]
+    if not track_stock or payload.current_stock is not None:
+        set_parts.append("current_stock = ?")
+        params.append(new_stock)
+    if payload.purchase_price is not None:
+        set_parts.append("purchase_price = ?")
+        params.append(new_purchase)
+    params.append(item_id)
+
     try:
         conn.execute(
-            """
-            UPDATE items
-            SET name = ?, item_type = ?, category_id = ?, unit = ?, track_stock = ?,
-                current_stock = ?, purchase_price = ?, sale_price = ?,
-                min_stock = ?, notes = ?, is_active = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                new_name,
-                new_type,
-                new_category_id,
-                new_unit,
-                track_stock,
-                new_stock,
-                new_purchase,
-                new_sale,
-                new_min_stock,
-                new_notes,
-                new_active,
-                now,
-                item_id,
-            ),
+            f"UPDATE items SET {', '.join(set_parts)} WHERE id = ?",
+            params,
         )
     except sqlite3.IntegrityError as exc:
         raise HTTPException(
             status_code=409,
             detail=f"An item named '{new_name}' already exists",
         ) from exc
+
+    if stock_changed:
+        delta = round(new_stock - old_stock, 4)
+        conn.execute(
+            """
+            INSERT INTO stock_movements (
+                item_id, movement_type, quantity_delta, unit_cost, total_cost,
+                sale_price_snapshot, reference_type, reason, is_reversed,
+                occurred_at, created_at
+            )
+            VALUES (?, 'inventory_adjust', ?, ?, ?, NULL, 'manual_edit', 'Manual stock adjustment', 0, ?, ?)
+            """,
+            (
+                item_id,
+                delta,
+                round(new_purchase, 6),
+                round(abs(delta) * new_purchase, 4),
+                now,
+                now,
+            ),
+        )
 
     if not track_stock:
         conn.execute("DELETE FROM item_packages WHERE item_id = ?", (item_id,))
@@ -380,7 +442,14 @@ def delete_item(conn: sqlite3.Connection, item_id: int) -> None:
     in_movements = conn.execute("SELECT COUNT(*) AS cnt FROM stock_movements WHERE item_id = ?", (item_id,)).fetchone()[
         "cnt"
     ]
-    if in_movements > 0:
+    in_stocktakes = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM stocktake_lines WHERE item_id = ?", (item_id,)
+    ).fetchone()["cnt"]
+    in_sales = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM sales_lines WHERE target_type = 'item' AND target_id = ?",
+        (item_id,),
+    ).fetchone()["cnt"]
+    if in_movements > 0 or in_stocktakes > 0 or in_sales > 0:
         raise HTTPException(
             status_code=409,
             detail="Item has stock movement history. Archive it instead of deleting.",

@@ -209,9 +209,9 @@ def test_remote_commit_comparison_and_update_with_backup_and_migration(
         if cmd[:3] == ["git", "rev-list", "--count"]:
             count = "0" if state["remote"] == local_sha else "2"
             return subprocess.CompletedProcess(cmd, 0, stdout=f"{count}\n", stderr="")
-        if cmd == ["git", "status", "--porcelain"]:
+        if cmd[:2] == ["git", "status"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[:3] == ["git", "diff", "--name-only"]:
+        if "diff" in cmd and "--name-only" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout="app/main.py\n", stderr="")
         if cmd[:3] == ["git", "pull", "--ff-only"]:
             state["pulled"] = True

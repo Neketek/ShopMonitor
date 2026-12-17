@@ -5,11 +5,11 @@ import sqlite3
 
 from fastapi import HTTPException
 
-from app.db import utc_now_iso
+from app.db import escape_like, utc_now_iso
 from app.schemas import CategoryCreate, CategoryResponse, CategoryUpdate, PaginatedResponse
 
 CATEGORY_SORT_COLUMNS: dict[str, str] = {
-    "name": "LOWER(c.name)",
+    "name": "PY_LOWER(c.name)",
     "items_count": "items_count",
     "recipes_count": "recipes_count",
 }
@@ -34,7 +34,7 @@ def list_categories(conn: sqlite3.Connection) -> list[CategoryResponse]:
                (SELECT COUNT(*) FROM items i WHERE i.category_id = c.id) AS items_count,
                (SELECT COUNT(*) FROM recipes r WHERE r.category_id = c.id) AS recipes_count
         FROM categories c
-        ORDER BY LOWER(c.name) ASC
+        ORDER BY PY_LOWER(c.name) ASC
         """
     ).fetchall()
     return [_row_to_category(r) for r in rows]
@@ -51,8 +51,8 @@ def list_categories_paged(
     clauses: list[str] = []
     params: list[object] = []
     if search and search.strip():
-        clauses.append("(LOWER(c.name) LIKE ? OR LOWER(c.notes) LIKE ?)")
-        like = f"%{search.strip().lower()}%"
+        clauses.append("(PY_LOWER(c.name) LIKE ? ESCAPE '\\' OR PY_LOWER(c.notes) LIKE ? ESCAPE '\\')")
+        like = f"%{escape_like(search.strip())}%"
         params.extend([like, like])
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -68,7 +68,7 @@ def list_categories_paged(
     page = min(page, total_pages)
     offset = (page - 1) * page_size
 
-    sort_expr = CATEGORY_SORT_COLUMNS.get(sort_by, "LOWER(c.name)")
+    sort_expr = CATEGORY_SORT_COLUMNS.get(sort_by, "PY_LOWER(c.name)")
     direction = "DESC" if sort_dir.lower() == "desc" else "ASC"
 
     rows = conn.execute(
@@ -78,7 +78,7 @@ def list_categories_paged(
                (SELECT COUNT(*) FROM recipes r WHERE r.category_id = c.id) AS recipes_count
         FROM categories c
         {where_sql}
-        ORDER BY {sort_expr} {direction}, LOWER(c.name) ASC
+        ORDER BY {sort_expr} {direction}, PY_LOWER(c.name) ASC
         LIMIT ? OFFSET ?
         """,
         [*params, page_size, offset],
@@ -118,6 +118,12 @@ def ensure_category_exists(conn: sqlite3.Connection, category_id: int | None) ->
 
 
 def create_category(conn: sqlite3.Connection, payload: CategoryCreate) -> CategoryResponse:
+    dup = conn.execute("SELECT id FROM categories WHERE PY_LOWER(name) = ?", (payload.name.lower(),)).fetchone()
+    if dup:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Category '{payload.name}' already exists",
+        )
     now = utc_now_iso()
     try:
         cursor = conn.execute(
@@ -141,6 +147,16 @@ def update_category(conn: sqlite3.Connection, category_id: int, payload: Categor
         raise HTTPException(status_code=404, detail="Category not found")
 
     new_name = payload.name if payload.name is not None else existing["name"]
+    if payload.name is not None:
+        dup = conn.execute(
+            "SELECT id FROM categories WHERE PY_LOWER(name) = ? AND id != ?",
+            (new_name.lower(), category_id),
+        ).fetchone()
+        if dup:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Category '{new_name}' already exists",
+            )
     new_notes = payload.notes.strip() if payload.notes is not None else existing["notes"]
     now = utc_now_iso()
 

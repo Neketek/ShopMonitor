@@ -489,10 +489,16 @@ def seed_packages(db_path: Path | None = None) -> int:
 def seed_database(db_path: Path | None = None, reset: bool = False) -> dict[str, int]:
     target = db_path or get_db_path()
     if reset:
-        for suffix in ("", "-wal", "-shm"):
+        # Remove WAL/SHM journal sidecars BEFORE the main .db file to avoid leaving orphaned WALs on Windows
+        for suffix in ("-wal", "-shm", ""):
             p = Path(f"{target}{suffix}")
             if p.exists():
-                p.unlink()
+                try:
+                    p.unlink()
+                except PermissionError as exc:
+                    raise RuntimeError(
+                        f"Cannot reset database because '{p.name}' is in use. Stop ShopMonitor first and retry."
+                    ) from exc
 
     init_db(target)
     with db_session(target) as conn:
@@ -556,6 +562,11 @@ def seed_database(db_path: Path | None = None, reset: bool = False) -> dict[str,
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="Populate ShopMonitor DB with sample coffee shop data.")
     parser.add_argument("--reset", action="store_true", help="Delete existing database file before seeding.")
     parser.add_argument(
