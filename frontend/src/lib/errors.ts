@@ -63,6 +63,23 @@ const EXACT_UK: Record<string, string> = {
   "Must not be blank": "Поле не може бути порожнім.",
   "Must be a valid calendar date (YYYY-MM-DD)": "Вкажіть коректну календарну дату.",
   "Must be a valid ISO date/time": "Вкажіть коректну дату та час.",
+  "Date must be between 1971-01-01 and 2998-12-31":
+    "Дата має бути в межах від 1971-01-01 до 2998-12-31.",
+  "Dates must be between 1971-01-01 and 2998-12-31":
+    "Дати мають бути в межах від 1971-01-01 до 2998-12-31.",
+  "Date/time must be between 1971 and 2998":
+    "Дата та час мають бути в межах 1971–2998 років.",
+  "Date/time is out of supported range": "Дата або час виходять за допустимі межі.",
+  "Date is out of supported local timezone range":
+    "Дата виходить за допустимі межі часового поясу.",
+  "Ingredient quantity must be at least 0.0001.":
+    "Кількість інгредієнта має бути не менше 0.0001.",
+  "Batch totals overflow valid finite range":
+    "Підсумкові суми операції перевищують допустимі межі.",
+  "Excel file contains out-of-range numeric values":
+    "Excel-файл містить числові значення за межами допустимого діапазону.",
+  "Excel file contains out-of-range numeric totals":
+    "Підсумкові суми в Excel-файлі перевищують допустимий діапазон.",
   "Validation error": "Помилка перевірки введених даних.",
   "Input should be a finite number": "Введіть коректне скінченне число.",
   "Input should be a valid number": "Введіть коректне число.",
@@ -168,6 +185,57 @@ const PATTERN_UK: PatternRule[] = [
     /^Cannot reverse stocktake #(\d+) because a newer stocktake \(#(\d+)\)/,
     (_, id, newer) =>
       `Не можна скасувати переоблік #${id}, оскільки для цих товарів уже є новіший переоблік (#${newer}). Спочатку скасуйте #${newer}.`,
+  ],
+  [
+    /^Cannot reverse stocktake #(\d+): item '(.+)' was manually adjusted after this stocktake\.$/,
+    (_, id, name) =>
+      `Не можна скасувати переоблік #${id}: залишок товару «${name}» було змінено вручну після цього переобліку.`,
+  ],
+  [
+    /^Cannot record movement for '(.+)' before existing stocktake #(\d+)\./,
+    (_, name, stId) =>
+      `Не можна провести операцію для «${name}» датою раніше існуючого переобліку #${stId}. Спочатку скасуйте новіший переоблік.`,
+  ],
+  [
+    /^Cannot reverse movement for '(.+)' from before stocktake #(\d+)\./,
+    (_, name, stId) =>
+      `Не можна скасувати операцію для «${name}», проведену до переобліку #${stId}. Спочатку скасуйте новіший переоблік.`,
+  ],
+  [
+    /^Quantity on row '(.+)' must be greater than zero$/,
+    (_, name) => `Кількість у рядку «${name}» має бути більшою за 0.`,
+  ],
+  [
+    /^Invalid line total on row '(.+)'$/,
+    (_, name) => `Некоректна сума у рядку «${name}».`,
+  ],
+  [
+    /^Line total exceeds quantity × unit price on row '(.+)'$/,
+    (_, name) => `Сума у рядку «${name}» перевищує добуток кількості на ціну.`,
+  ],
+  [
+    /^(?:COGS|Quantity\/COGS) overflow on row '(.+)'$/,
+    (_, name) => `Значення у рядку «${name}» перевищують допустимі межі.`,
+  ],
+  [
+    /^Contradictory actual_qty and package_counts for '(.+)'$/,
+    (_, name) => `Фактична кількість та кількість упаковок для «${name}» суперечать одна одній.`,
+  ],
+  [
+    /^Invalid counted quantity for '(.+)'$/,
+    (_, name) => `Некоректна порахована кількість для «${name}».`,
+  ],
+  [
+    /^Discrepancy value overflow for '(.+)'$/,
+    (_, name) => `Сума розбіжності для «${name}» перевищує допустимі межі.`,
+  ],
+  [
+    /^Invalid expense category '(.+)'$/,
+    (_, cat) => `Некоректна категорія витрат «${cat}».`,
+  ],
+  [
+    /^(.+) is out of valid finite range$/,
+    () => "Введене число виходить за межі допустимого діапазону.",
   ],
   [
     /^Item '(.+)' is archived\. Restore it before recording sales\.$/,

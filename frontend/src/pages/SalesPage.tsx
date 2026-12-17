@@ -154,8 +154,9 @@ export function SalesPage() {
     () => recipes.filter((r) => r.is_active),
     [recipes],
   );
+  // Include all active items (including utility items, which contribute COGS without stock deduction)
   const activeStockItems = useMemo(
-    () => items.filter((i) => i.is_active && i.track_stock),
+    () => items.filter((i) => i.is_active),
     [items],
   );
   const activeRecipeById = useMemo(
@@ -203,7 +204,7 @@ export function SalesPage() {
       dateTo: nextDateTo,
       appliedDateFrom: nextDateFrom,
       appliedDateTo: nextDateTo,
-      occurredAt: keepDates ? prev.occurredAt || defaultOccurred : defaultOccurred,
+      occurredAt: defaultOccurred,
       onlyUnmapped: false,
       rows: res.rows.map((r) => ({
         key: draftSeq++,
@@ -392,6 +393,12 @@ export function SalesPage() {
               const canOverwriteAuto =
                 !r.pos_name.trim() ||
                 (Boolean(r.isManual) && Boolean(r.autoName) && r.pos_name === r.autoName);
+              // Never overwrite an imported POS row's price (e.g. valid $0 promo/complimentary lines)
+              const canAutoFillPrice =
+                Boolean(r.isManual) &&
+                (r.unit_price.trim() === "" ||
+                  Number(r.unit_price) === 0 ||
+                  (Boolean(r.autoName) && r.pos_name === r.autoName));
               if (target_type === "recipe" && target_id) {
                 const rec = activeRecipeById.get(target_id);
                 if (rec) {
@@ -399,12 +406,14 @@ export function SalesPage() {
                     next.pos_name = rec.name;
                     next.autoName = rec.name;
                   }
-                  if ((canOverwriteAuto || Number(r.unit_price) === 0) && rec.sale_price > 0) {
+                  if (canAutoFillPrice && rec.sale_price > 0) {
                     next.unit_price = String(rec.sale_price);
-                    const q = Number(r.quantity || 1);
-                    next.line_total = String(
-                      Number((q * rec.sale_price).toFixed(2)),
-                    );
+                    const q = Number(r.quantity);
+                    if (Number.isFinite(q) && q > 0) {
+                      next.line_total = String(
+                        Number((q * rec.sale_price).toFixed(2)),
+                      );
+                    }
                   }
                 }
               } else if (target_type === "item" && target_id) {
@@ -414,12 +423,14 @@ export function SalesPage() {
                     next.pos_name = it.name;
                     next.autoName = it.name;
                   }
-                  if ((canOverwriteAuto || Number(r.unit_price) === 0) && it.sale_price != null) {
+                  if (canAutoFillPrice && it.sale_price != null) {
                     next.unit_price = String(it.sale_price);
-                    const q = Number(r.quantity || 1);
-                    next.line_total = String(
-                      Number((q * it.sale_price).toFixed(2)),
-                    );
+                    const q = Number(r.quantity);
+                    if (Number.isFinite(q) && q > 0) {
+                      next.line_total = String(
+                        Number((q * it.sale_price).toFixed(2)),
+                      );
+                    }
                   }
                 }
               }

@@ -379,7 +379,10 @@ def get_finance_summary(
         raise HTTPException(status_code=400, detail="date_from must not be after date_to")
     d_from = parsed_from.isoformat()
     d_to = parsed_to.isoformat()
-    utc_start, utc_end_excl = local_date_range_to_utc_bounds(parsed_from, parsed_to)
+    try:
+        utc_start, utc_end_excl = local_date_range_to_utc_bounds(parsed_from, parsed_to)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     rev_row = conn.execute(
         """

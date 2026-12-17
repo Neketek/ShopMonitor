@@ -157,15 +157,10 @@ export function WriteoffsPage() {
         pushToast(t("val.positiveQty"), "error");
         return;
       }
-      const itemObj = stockItems.find((i) => i.id === itemId);
-      const validPkgId =
-        l.package_id && itemObj?.packages.some((p) => p.id === Number(l.package_id))
-          ? Number(l.package_id)
-          : undefined;
       validatedLines.push({
         item_id: itemId,
         quantity: qty,
-        package_id: validPkgId,
+        package_id: l.package_id ? Number(l.package_id) : undefined,
         reason: l.reason.trim(),
       });
     }

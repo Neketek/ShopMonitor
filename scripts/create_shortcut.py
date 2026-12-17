@@ -211,11 +211,11 @@ def create_windows_shortcut(shortcut_path: Path, icon_path: Path = ICON_PATH) ->
         '  [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"),\n'
         "   InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n"
         "  interface IPropertyStore {\n"
-        "    int GetCount(out uint cProps);\n"
-        "    int GetAt(uint iProp, out PROPERTYKEY pkey);\n"
-        "    int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);\n"
-        "    int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);\n"
-        "    int Commit();\n"
+        "    [PreserveSig] int GetCount(out uint cProps);\n"
+        "    [PreserveSig] int GetAt(uint iProp, out PROPERTYKEY pkey);\n"
+        "    [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);\n"
+        "    [PreserveSig] int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);\n"
+        "    [PreserveSig] int Commit();\n"
         "  }\n"
         '  [DllImport("shell32.dll", CharSet = CharSet.Unicode)]\n'
         "  static extern int SHGetPropertyStoreFromParsingName(\n"

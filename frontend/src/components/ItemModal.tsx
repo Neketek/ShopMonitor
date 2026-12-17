@@ -107,6 +107,8 @@ function ItemModalForm({
   const sym = settings?.currency_symbol || "$";
   const currentUnit = unitPreset === "__custom" ? customUnit.trim() : unitPreset;
   const itemPackages = item ? existingPackages.filter((p) => p.item_id === item.id) : [];
+  const initialStockStr = item ? String(item.current_stock) : "0";
+  const initialPurchaseStr = item ? String(item.purchase_price) : "0";
 
   const handleAddInlinePackage = async () => {
     const cleaned = newPkgName.trim();
@@ -174,6 +176,8 @@ function ItemModalForm({
       return;
     }
 
+    const stockChanged = !isEdit || (!isUtility && currentStock.trim() !== initialStockStr);
+    const purchaseChanged = !isEdit || purchasePrice.trim() !== initialPurchaseStr;
     const stockNum = isUtility ? 0 : Number(currentStock || 0);
     const minStockNum = isUtility ? 0 : Number(minStock || 0);
     const purchaseRaw = purchasePrice.trim();
@@ -182,12 +186,10 @@ function ItemModalForm({
     const saleNum = saleRaw === "" ? null : Number(saleRaw);
 
     if (
-      !Number.isFinite(stockNum) ||
-      stockNum < 0 ||
+      (stockChanged && (!Number.isFinite(stockNum) || stockNum < 0)) ||
       !Number.isFinite(minStockNum) ||
       minStockNum < 0 ||
-      !Number.isFinite(purchaseNum) ||
-      purchaseNum < 0 ||
+      (purchaseChanged && (!Number.isFinite(purchaseNum) || purchaseNum < 0)) ||
       (saleNum !== null && (!Number.isFinite(saleNum) || saleNum < 0))
     ) {
       pushToast(t("val.nonNegativeAmount"), "error");
@@ -207,9 +209,9 @@ function ItemModalForm({
             category_id: parsedCatId,
             clear_category: parsedCatId === null,
             unit,
-            current_stock: stockNum,
+            ...(stockChanged ? { current_stock: stockNum } : {}),
             min_stock: minStockNum,
-            purchase_price: purchaseNum,
+            ...(purchaseChanged ? { purchase_price: purchaseNum } : {}),
             sale_price: saleNum,
             clear_sale_price: saleNum === null,
             notes: notes.trim(),
@@ -377,7 +379,7 @@ function ItemModalForm({
                 <input
                   type="number"
                   step="any"
-                  min="0"
+                  min={isEdit && item && item.current_stock < 0 && currentStock.trim() === initialStockStr ? undefined : "0"}
                   value={currentStock}
                   onChange={(e) => setCurrentStock(e.target.value)}
                   className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"

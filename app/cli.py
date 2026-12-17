@@ -20,17 +20,22 @@ def _format_browser_url(host: str, port: int) -> str:
     return f"http://{browser_host}:{port}"
 
 
-def _wait_and_open_browser(url: str, timeout: float = 15.0) -> None:
-    health_url = f"{url}/api/health"
+def _is_health_up(url: str, timeout: float = 0.35) -> bool:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"{url}/api/health", timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _wait_and_open_browser(url: str, timeout: float = 30.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(health_url, timeout=0.4) as resp:
-                if resp.status == 200:
-                    webbrowser.open(url)
-                    return
-        except Exception:
-            time.sleep(0.2)
+        if _is_health_up(url, timeout=0.4):
+            webbrowser.open(url)
+            return
+        time.sleep(0.2)
 
 
 def _ensure_stdio_for_pythonw() -> None:
@@ -63,11 +68,13 @@ def main(argv: list[str] | None = None) -> None:
     should_open = settings.open_browser and not args.no_browser
     if should_open:
         url = _format_browser_url(args.host, args.port)
-        threading.Thread(
-            target=_wait_and_open_browser,
-            args=(url,),
-            daemon=True,
-        ).start()
+        # Skip auto-open thread if another server is already answering on this port
+        if not _is_health_up(url):
+            threading.Thread(
+                target=_wait_and_open_browser,
+                args=(url,),
+                daemon=True,
+            ).start()
 
     uvicorn.run(
         "app.main:app",

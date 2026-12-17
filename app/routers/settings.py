@@ -38,7 +38,11 @@ def get_logo() -> Response:
     return Response(
         content=raw,
         media_type=mime,
-        headers={"Cache-Control": "no-cache"},
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        },
     )
 
 

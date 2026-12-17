@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import math
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -10,7 +11,16 @@ from typing import Any
 from fastapi import HTTPException
 from openpyxl import load_workbook
 
+from app.schemas import MAX_SAFE_FLOAT
+
 EXCEL_EPOCH = datetime(1899, 12, 30)
+_CURRENCY_STRIP_RE = re.compile(
+    r"(?:^(?:[$₴€£¥]|usd|uah|eur|gbp|грн\.?)+|(?:[$₴€£¥]|usd|uah|eur|gbp|грн\.?)+$)",
+    re.IGNORECASE,
+)
+_WORD_COUNT_RE = re.compile(r"(?<![a-zа-яіїєґ])count(?![a-zа-яіїєґ])")
+_DISCOUNT_HEADER_RE = re.compile(r"discount|знижк|скидк|account", re.IGNORECASE)
+_UNIT_COST_HEADER_RE = re.compile(r"unit\s*cost|cost\s*price|собіварт|себест", re.IGNORECASE)
 
 SUMMARY_LABELS = {
     "разом",
@@ -50,15 +60,34 @@ def _to_float(val: Any) -> float | None:
         return None
     if isinstance(val, (int, float)):
         num = float(val)
-        return num if math.isfinite(num) else None
-    text = str(val).strip().replace("\u00a0", "").replace(" ", "").replace(",", ".")
+        return num if (math.isfinite(num) and abs(num) <= MAX_SAFE_FLOAT) else None
+    text = str(val).strip().replace("\u00a0", "").replace("\u202f", "").replace(" ", "").replace("'", "")
     if not text:
         return None
+    # Preserve leading sign around prefix currency symbols (e.g. "-$5.00" or "$-5.00")
+    sign = ""
+    if text[0] in ("+", "-"):
+        sign = text[0]
+        text = text[1:]
+    text = _CURRENCY_STRIP_RE.sub("", text).strip()
+    if text and text[0] in ("+", "-") and not sign:
+        sign = text[0]
+        text = text[1:]
+    text = _CURRENCY_STRIP_RE.sub("", text).strip()
+    if not text:
+        return None
+    if "," in text and "." in text:
+        # European (1.234,50) vs US/UK (1,234.50)
+        text = text.replace(".", "").replace(",", ".") if text.rfind(",") > text.rfind(".") else text.replace(",", "")
+    elif "," in text:
+        text = text.replace(",", "") if text.count(",") > 1 else text.replace(",", ".")
+    elif text.count(".") > 1:
+        text = text.replace(".", "")
     try:
-        num = float(text)
+        num = float(sign + text)
     except ValueError:
         return None
-    return num if math.isfinite(num) else None
+    return num if (math.isfinite(num) and abs(num) <= MAX_SAFE_FLOAT) else None
 
 
 def _to_str(val: Any) -> str:
@@ -197,6 +226,9 @@ def _parse_ua_prro(
         if not ware_name or qty is None or qty <= 0 or price is None or price < 0:
             skipped += 1
             continue
+        if cost is not None and cost < 0:
+            skipped += 1
+            continue
 
         row_date = _parse_excel_date(row[idx_date]) if idx_date is not None and idx_date < len(row) else None
         if row_date:
@@ -217,11 +249,17 @@ def _parse_ua_prro(
             if nf:
                 fiscal_ids.add(nf)
 
-        line_cost = cost if (cost is not None and cost >= 0) else round(qty * price, 4)
-        key = (ware_name.lower(), round(price, 4))
+        line_cost = cost if cost is not None else round(qty * price, 4)
+        if not math.isfinite(line_cost) or abs(line_cost) > MAX_SAFE_FLOAT:
+            raise HTTPException(status_code=400, detail="Excel file contains out-of-range numeric values")
+        # Group by effective unit price so discounted vs full-price tiers stay distinct and consistent
+        eff_price = round(line_cost / qty, 4) if qty > 0 else round(price, 4)
+        key = (ware_name.lower(), eff_price)
         canonical_name.setdefault(key, ware_name)
         agg_qty[key] += qty
         agg_total[key] += line_cost
+        if not math.isfinite(agg_qty[key]) or not math.isfinite(agg_total[key]) or abs(agg_total[key]) > MAX_SAFE_FLOAT:
+            raise HTTPException(status_code=400, detail="Excel file contains out-of-range numeric totals")
 
     available_dates = sorted(available_dates_set)
     rows_out: list[RawAggregatedSale] = []
@@ -258,15 +296,18 @@ def _find_generic_columns(header_row: tuple[Any, ...]) -> dict[str, int] | None:
     for i, text in enumerate(normalized):
         if not text:
             continue
-        # Check specific numeric columns before generic "item"/"product" substrings (e.g. "Item Price")
+        if _DISCOUNT_HEADER_RE.search(text) or _UNIT_COST_HEADER_RE.search(text):
+            continue
+        # Check specific numeric columns before generic "item"/"product" substrings; check qty before "total"
         if price_idx is None and any(k in text for k in ("ціна", "цена", "price")):
             price_idx = i
-        elif total_idx is None and any(k in text for k in ("сума", "сумма", "total", "cost", "виторг")):
-            total_idx = i
-        elif qty_idx is None and any(
-            k in text for k in ("кількість", "к-сть", "кол-во", "qty", "quantity", "amount", "count")
+        elif qty_idx is None and (
+            any(k in text for k in ("кількість", "к-сть", "кол-во", "qty", "quantity", "amount"))
+            or _WORD_COUNT_RE.search(text) is not None
         ):
             qty_idx = i
+        elif total_idx is None and any(k in text for k in ("сума", "сумма", "total", "cost", "виторг", "revenue")):
+            total_idx = i
         elif name_idx is None and any(
             k in text for k in ("найменування", "назва", "товар", "позиція", "name", "product", "item", "ware")
         ):
@@ -313,14 +354,22 @@ def _parse_generic(all_rows: list[tuple[Any, ...]]) -> ParsedExcelResult:
             continue
 
         qty = _to_float(row[col_map["qty"]]) if col_map["qty"] < len(row) else None
-        price = _to_float(row[col_map["price"]]) if 0 <= col_map["price"] < len(row) else None
-        total = _to_float(row[col_map["total"]]) if 0 <= col_map["total"] < len(row) else None
+        raw_price_cell = row[col_map["price"]] if 0 <= col_map["price"] < len(row) else None
+        raw_total_cell = row[col_map["total"]] if 0 <= col_map["total"] < len(row) else None
+        price = _to_float(raw_price_cell)
+        total = _to_float(raw_total_cell)
 
         if qty is None or qty <= 0 or round(qty, 4) <= 0:
             skipped += 1
             continue
         # Skip negative price/total refund rows instead of clamping them into $0 sales
         if (price is not None and price < 0) or (total is not None and total < 0):
+            skipped += 1
+            continue
+        # Do not silently turn unparseable non-empty price/total text into $0 revenue
+        has_raw_price = raw_price_cell is not None and str(raw_price_cell).strip() != ""
+        has_raw_total = raw_total_cell is not None and str(raw_total_cell).strip() != ""
+        if price is None and total is None and (has_raw_price or has_raw_total):
             skipped += 1
             continue
 
@@ -332,7 +381,7 @@ def _parse_generic(all_rows: list[tuple[Any, ...]]) -> ParsedExcelResult:
         if total is None:
             total = round(qty * price, 2)
 
-        if not math.isfinite(price) or not math.isfinite(total):
+        if not math.isfinite(price) or not math.isfinite(total) or abs(total) > MAX_SAFE_FLOAT:
             skipped += 1
             continue
 

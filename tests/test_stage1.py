@@ -315,8 +315,13 @@ def test_shop_logo_upload_serve_validation_and_delete(client: TestClient) -> Non
         == 400
     )
 
-    # Upload valid minimal PNG header + bytes
-    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    # Upload valid minimal 1x1 PNG image
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+        b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4"
+        b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
     up = client.post(
         "/api/settings/logo",
         files={"file": ("logo.png", png_bytes, "image/png")},

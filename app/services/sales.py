@@ -19,6 +19,7 @@ from app.schemas import (
     SaleLineResponse,
 )
 from app.services.pos_parser import parse_sales_excel
+from app.services.stock import ensure_no_newer_stocktake
 
 SALES_SORT_COLUMNS: dict[str, str] = {
     "occurred_at": "occurred_at",
@@ -29,12 +30,6 @@ SALES_SORT_COLUMNS: dict[str, str] = {
     "gross_profit": "(total_revenue - total_cogs)",
 }
 
-MAPPINGS_SORT_COLUMNS: dict[str, str] = {
-    "pos_name": "PY_LOWER(pos_name)",
-    "target_type": "target_type",
-    "created_at": "created_at",
-}
-
 
 def _upsert_pos_mapping_row(
     conn: sqlite3.Connection,
@@ -43,17 +38,21 @@ def _upsert_pos_mapping_row(
     target_id: int,
     now: str,
 ) -> int:
-    """Case-insensitive Unicode upsert into pos_name_mappings (prevents Cyrillic duplicates)."""
-    existing = conn.execute(
-        "SELECT id FROM pos_name_mappings WHERE PY_LOWER(pos_name) = ? ORDER BY id ASC LIMIT 1",
+    """Case-insensitive Unicode upsert into pos_name_mappings (deduplicates legacy Cyrillic variants)."""
+    matches = conn.execute(
+        "SELECT id FROM pos_name_mappings WHERE PY_LOWER(pos_name) = ? ORDER BY id ASC",
         (pos_name.lower(),),
-    ).fetchone()
-    if existing:
+    ).fetchall()
+    if matches:
+        keep_id = int(matches[0]["id"])
+        # Remove any pre-existing legacy Cyrillic case-variant duplicates before updating pos_name
+        for dup in matches[1:]:
+            conn.execute("DELETE FROM pos_name_mappings WHERE id = ?", (int(dup["id"]),))
         conn.execute(
             "UPDATE pos_name_mappings SET pos_name = ?, target_type = ?, target_id = ? WHERE id = ?",
-            (pos_name, target_type, target_id, int(existing["id"])),
+            (pos_name, target_type, target_id, keep_id),
         )
-        return int(existing["id"])
+        return keep_id
     cur = conn.execute(
         """
         INSERT INTO pos_name_mappings (pos_name, target_type, target_id, created_at)
@@ -166,6 +165,8 @@ def preview_excel_import(
             match_source = "exact"
 
         total_revenue += raw.line_total
+        if not math.isfinite(total_revenue):
+            raise HTTPException(status_code=400, detail="Excel file contains out-of-range numeric totals")
         preview_rows.append(
             ParsedSalesRow(
                 pos_name=raw.pos_name,
@@ -376,7 +377,10 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
     if payload.occurred_at and payload.occurred_at.strip():
         occurred_at = payload.occurred_at.strip()
     elif payload.date_to and payload.date_to < date.today().isoformat():
-        occurred_at = date_to_utc_noon_iso(payload.date_to)
+        try:
+            occurred_at = date_to_utc_noon_iso(payload.date_to)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
         occurred_at = now
 
@@ -409,9 +413,23 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
         if not math.isfinite(qty) or qty <= 0:
             raise HTTPException(status_code=400, detail=f"Quantity on row '{line.pos_name}' must be greater than zero")
         unit_price = float(line.unit_price)
-        line_total = round(float(line.line_total), 2) if line.line_total is not None else round(qty * unit_price, 2)
-        if not math.isfinite(line_total) or line_total < 0:
-            raise HTTPException(status_code=400, detail=f"Invalid line total on row '{line.pos_name}'")
+        expected_total = round(qty * unit_price, 2)
+        if line.line_total is not None:
+            line_total = round(float(line.line_total), 2)
+            if not math.isfinite(line_total) or line_total < 0:
+                raise HTTPException(status_code=400, detail=f"Invalid line total on row '{line.pos_name}'")
+            # Allow discounts (0 <= line_total <= expected_total), but reject inflated totals exceeding qty * unit_price
+            tolerance = max(0.05, 0.02 * max(expected_total, 1.0))
+            if not math.isfinite(expected_total) or line_total > expected_total + tolerance:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Line total exceeds quantity × unit price on row '{line.pos_name}'",
+                )
+        else:
+            line_total = expected_total
+            if not math.isfinite(line_total) or line_total < 0:
+                raise HTTPException(status_code=400, detail=f"Invalid line total on row '{line.pos_name}'")
+        effective_sale_price = round(line_total / qty, 4)
         total_revenue += line_total
 
         target_type = line.target_type
@@ -446,6 +464,7 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
                 raise HTTPException(status_code=400, detail=f"COGS overflow on row '{line.pos_name}'")
 
             if int(item["track_stock"]):
+                ensure_no_newer_stocktake(conn, target_id, target_name, occurred_at, action="record")
                 conn.execute(
                     "UPDATE items SET current_stock = ROUND(current_stock - ?, 4), updated_at = ? WHERE id = ?",
                     (qty, now, target_id),
@@ -464,7 +483,7 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
                         -qty,
                         unit_cost,
                         line_total_cogs,
-                        unit_price,
+                        effective_sale_price,
                         batch_id,
                         f"Sale: {target_name}",
                         occurred_at,
@@ -503,6 +522,7 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
                 line_total_cogs += comp_cost
 
                 if int(ing["track_stock"]) and used_qty > 0:
+                    ensure_no_newer_stocktake(conn, int(ing["item_id"]), str(ing["name"]), occurred_at, action="record")
                     conn.execute(
                         "UPDATE items SET current_stock = ROUND(current_stock - ?, 4), updated_at = ? WHERE id = ?",
                         (used_qty, now, ing["item_id"]),
@@ -535,7 +555,8 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
         if line.save_mapping and target_type is not None and target_id is not None:
             _upsert_pos_mapping_row(conn, line.pos_name, target_type, target_id, now)
 
-        total_cogs += line_total_cogs
+        line_cogs_rounded = round(line_total_cogs, 2)
+        total_cogs += line_cogs_rounded
 
         conn.execute(
             """
@@ -555,7 +576,7 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
                 unit_price,
                 line_total,
                 line_unit_cogs,
-                round(line_total_cogs, 2),
+                line_cogs_rounded,
             ),
         )
 
@@ -637,6 +658,26 @@ def reverse_sales_batch(conn: sqlite3.Connection, batch_id: int) -> SaleBatchRes
     batch = conn.execute("SELECT * FROM sales_batches WHERE id = ?", (batch_id,)).fetchone()
     if not batch:
         raise HTTPException(status_code=404, detail="Sales batch not found")
+    if int(batch["is_reversed"]):
+        raise HTTPException(status_code=409, detail="Sales batch is already reversed")
+
+    movements = conn.execute(
+        """
+        SELECT m.*, i.name AS item_name
+        FROM stock_movements m
+        JOIN items i ON i.id = m.item_id
+        WHERE m.reference_type = 'sale_batch' AND m.reference_id = ? AND m.is_reversed = 0
+        """,
+        (batch_id,),
+    ).fetchall()
+    for m in movements:
+        ensure_no_newer_stocktake(
+            conn,
+            int(m["item_id"]),
+            str(m["item_name"]),
+            str(m["occurred_at"]),
+            action="reverse",
+        )
 
     # Atomic guard against concurrent double-reversal
     upd_batch = conn.execute(
@@ -647,13 +688,6 @@ def reverse_sales_batch(conn: sqlite3.Connection, batch_id: int) -> SaleBatchRes
         raise HTTPException(status_code=409, detail="Sales batch is already reversed")
 
     now = utc_now_iso()
-    movements = conn.execute(
-        """
-        SELECT * FROM stock_movements
-        WHERE reference_type = 'sale_batch' AND reference_id = ? AND is_reversed = 0
-        """,
-        (batch_id,),
-    ).fetchall()
 
     for m in movements:
         mv_upd = conn.execute(

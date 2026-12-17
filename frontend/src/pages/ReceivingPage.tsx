@@ -230,15 +230,10 @@ export function ReceivingPage() {
         pushToast(t("val.positiveQty"), "error");
         return;
       }
-      const itemObj = stockItems.find((i) => i.id === itemId);
-      const validPkgId =
-        l.package_id && itemObj?.packages.some((p) => p.id === Number(l.package_id))
-          ? Number(l.package_id)
-          : undefined;
       const entry: StockReceiptLineInput = {
         item_id: itemId,
         quantity: qty,
-        package_id: validPkgId,
+        package_id: l.package_id ? Number(l.package_id) : undefined,
       };
       if (l.amount.trim() !== "") {
         const amt = Number(l.amount);

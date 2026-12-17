@@ -91,6 +91,11 @@ def _validate_ingredients(
                 status_code=400,
                 detail="Duplicate ingredient in recipe. Combine quantities on one line.",
             )
+        if round(float(ing.quantity), 4) <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Ingredient quantity must be at least 0.0001.",
+            )
         seen.add(ing.item_id)
 
     if seen:
@@ -206,7 +211,7 @@ def create_recipe(conn: sqlite3.Connection, payload: RecipeCreate) -> RecipeResp
             INSERT INTO recipe_ingredients (recipe_id, item_id, quantity)
             VALUES (?, ?, ?)
             """,
-            (recipe_id, ing.item_id, float(ing.quantity)),
+            (recipe_id, ing.item_id, round(float(ing.quantity), 4)),
         )
 
     return get_recipe(conn, recipe_id)
@@ -271,7 +276,7 @@ def update_recipe(conn: sqlite3.Connection, recipe_id: int, payload: RecipeUpdat
                 INSERT INTO recipe_ingredients (recipe_id, item_id, quantity)
                 VALUES (?, ?, ?)
                 """,
-                (recipe_id, ing.item_id, float(ing.quantity)),
+                (recipe_id, ing.item_id, round(float(ing.quantity), 4)),
             )
 
     return get_recipe(conn, recipe_id)

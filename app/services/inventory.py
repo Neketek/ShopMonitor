@@ -239,6 +239,13 @@ def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) ->
                     )
             loose_val = round(float(line.loose_qty), 4) if line.loose_qty is not None else 0.0
             actual_qty = round(total_from_packs + loose_val, 4)
+            if line.package_counts and line.actual_qty is not None:
+                provided_qty = round(float(line.actual_qty), 4)
+                if abs(actual_qty - provided_qty) > 1e-3:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Contradictory actual_qty and package_counts for '{item['name']}'",
+                    )
             if packs_payload or loose_val > 0:
                 breakdown_json = json.dumps(
                     {
@@ -259,10 +266,11 @@ def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) ->
         if not math.isfinite(diff_value):
             raise HTTPException(status_code=400, detail=f"Discrepancy value overflow for '{item['name']}'")
 
-        if diff_value < 0:
-            shortage_value += abs(diff_value)
-        elif diff_value > 0:
-            surplus_value += diff_value
+        line_diff_value = round(diff_value, 2)
+        if line_diff_value < 0:
+            shortage_value += abs(line_diff_value)
+        elif line_diff_value > 0:
+            surplus_value += line_diff_value
 
         conn.execute(
             """
@@ -282,7 +290,7 @@ def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) ->
                 actual_qty,
                 diff_qty,
                 unit_cost,
-                round(diff_value, 2),
+                line_diff_value,
                 breakdown_json,
             ),
         )
@@ -358,6 +366,41 @@ def reverse_stocktake(conn: sqlite3.Connection, stocktake_id: int) -> StocktakeR
             ),
         )
 
+    # Also block reversal if a newer manual absolute stock edit superseded any adjusted item
+    max_st_mv_id = int(
+        conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS max_id FROM stock_movements "
+            "WHERE reference_type = 'stocktake' AND reference_id = ?",
+            (stocktake_id,),
+        ).fetchone()["max_id"]
+    )
+    if max_st_mv_id > 0:
+        later_manual = conn.execute(
+            """
+            SELECT i.name, m.occurred_at
+            FROM stock_movements m
+            JOIN items i ON i.id = m.item_id
+            WHERE m.movement_type = 'inventory_adjust'
+              AND m.reference_type = 'manual_edit'
+              AND m.is_reversed = 0
+              AND m.item_id IN (
+                  SELECT item_id FROM stock_movements
+                  WHERE reference_type = 'stocktake' AND reference_id = ? AND is_reversed = 0
+              )
+              AND (m.occurred_at > ? OR (m.occurred_at = ? AND m.id > ?))
+            LIMIT 1
+            """,
+            (stocktake_id, st["counted_at"], st["counted_at"], max_st_mv_id),
+        ).fetchone()
+        if later_manual is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot reverse stocktake #{stocktake_id}: item '{later_manual['name']}' "
+                    "was manually adjusted after this stocktake."
+                ),
+            )
+
     # Atomic guard against concurrent double-reversal
     upd_st = conn.execute(
         "UPDATE stocktakes SET is_reversed = 1 WHERE id = ? AND is_reversed = 0",
@@ -429,7 +472,10 @@ def get_period_inventory_report(
         raise HTTPException(status_code=400, detail="date_from must not be after date_to")
     d_from = parsed_from.isoformat()
     d_to = parsed_to.isoformat()
-    utc_start, utc_end_excl = local_date_range_to_utc_bounds(parsed_from, parsed_to)
+    try:
+        utc_start, utc_end_excl = local_date_range_to_utc_bounds(parsed_from, parsed_to)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     sales_row = conn.execute(
         """

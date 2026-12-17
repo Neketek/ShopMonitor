@@ -310,21 +310,16 @@ export function StocktakePage() {
     });
   };
 
-  const stepPackCount = (item: Item, pkgId: number, pkgSize: number, delta: number) => {
+  const stepPackCount = (itemId: number, pkgId: number, delta: number) => {
     setDrafts((prev) => {
-      const cur = prev[item.id];
-      const ev = evaluateDraft(item, cur);
-      if (!ev.hasAnyInput) {
-        const target = Math.max(0, Number((item.current_stock + delta * pkgSize).toFixed(4)));
-        return { ...prev, [item.id]: decomposeQtyToDraft(item, target) };
-      }
-      const baseDraft = cur ?? { loose: "", packs: {} };
-      const existingVal = Number(baseDraft.packs[pkgId] || 0);
+      const baseDraft = prev[itemId] ?? { loose: "", packs: {} };
+      const rawVal = (baseDraft.packs[pkgId] ?? "").trim();
+      const existingVal = rawVal === "" ? 0 : Number(rawVal);
       const safeCur = Number.isFinite(existingVal) ? existingVal : 0;
       const nextVal = Math.max(0, Number((safeCur + delta).toFixed(4)));
       return {
         ...prev,
-        [item.id]: {
+        [itemId]: {
           ...baseDraft,
           packs: {
             ...baseDraft.packs,
@@ -345,7 +340,9 @@ export function StocktakePage() {
 
   const handleFillExpected = () => {
     const next: Record<number, ItemCountDraft> = {};
-    for (const item of stockItems) {
+    for (const item of filteredItems) {
+      // Never auto-clamp negative stock to 0 (avoids silently fabricating surplus adjustments)
+      if (item.current_stock < 0) continue;
       next[item.id] = decomposeQtyToDraft(item, item.current_stock);
     }
     setDrafts(next);
@@ -906,12 +903,7 @@ export function StocktakePage() {
                                             <button
                                               type="button"
                                               onClick={() =>
-                                                stepPackCount(
-                                                  item,
-                                                  pkg.id,
-                                                  pkg.quantity_in_base,
-                                                  -1,
-                                                )
+                                                stepPackCount(item.id, pkg.id, -1)
                                               }
                                               aria-label={`Decrease ${pkg.name}`}
                                               className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-stone-300 bg-stone-50 text-stone-700 hover:bg-stone-200"
@@ -936,12 +928,7 @@ export function StocktakePage() {
                                             <button
                                               type="button"
                                               onClick={() =>
-                                                stepPackCount(
-                                                  item,
-                                                  pkg.id,
-                                                  pkg.quantity_in_base,
-                                                  1,
-                                                )
+                                                stepPackCount(item.id, pkg.id, 1)
                                               }
                                               aria-label={`Increase ${pkg.name}`}
                                               className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-stone-300 bg-stone-50 text-stone-700 hover:bg-stone-200"

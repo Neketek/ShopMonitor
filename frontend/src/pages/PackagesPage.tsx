@@ -1,6 +1,7 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { Boxes, Pencil, Search, Trash2, X } from "lucide-react";
 import {
+  useAppSettings,
   useCreatePackage,
   useDeletePackage,
   useItems,
@@ -17,6 +18,7 @@ import type { ItemPackage, SortDir } from "../types/api";
 
 export function PackagesPage() {
   const { t, lang, unitLabel } = useT();
+  const { data: settings } = useAppSettings();
   const { data: items = [] } = useItems();
   const createPackage = useCreatePackage();
   const updatePackage = useUpdatePackage();
@@ -185,6 +187,7 @@ export function PackagesPage() {
             <SearchableItemSelect
               items={selectableItems}
               value={itemId}
+              settings={settings}
               onChange={setItemId}
               placeholder={t("pkg.selectItem")}
             />

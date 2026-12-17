@@ -544,4 +544,461 @@ def test_set_version_line_endings_uv_lock_and_lockfile_guard(tmp_path: Path) -> 
     assert "Get-NpmCommand" in setup_text
     assert "npm.cmd" in setup_text
     assert "Invoke-Native" in setup_text
+    assert "| Out-Host" in setup_text
     assert "read_versions" in str(read_versions)
+    shortcut_text = (ROOT_DIR / "scripts" / "create_shortcut.py").read_text(encoding="utf-8")
+    assert "[PreserveSig] int SetValue" in shortcut_text
+
+
+def test_round2_receipt_out_of_order_manual_edit_and_sale_price_reversal(client: TestClient) -> None:
+    # 1. Multi-line same-item batch reversed out of order (R1 first, then R2) restores original 10.0
+    item = client.post(
+        "/api/items",
+        json={"name": "C1 Beans", "item_type": "ingredient", "unit": "g", "purchase_price": 10.0},
+    ).json()
+    batch = client.post(
+        "/api/stock/receipts",
+        json={
+            "lines": [
+                {"item_id": item["id"], "quantity": 10, "unit_cost": 12.0},
+                {"item_id": item["id"], "quantity": 5, "unit_cost": 15.0},
+            ]
+        },
+    )
+    assert batch.status_code == 201
+    m1, m2 = batch.json()
+    assert client.get(f"/api/items/{item['id']}").json()["purchase_price"] == pytest.approx(15.0)
+    assert client.post(f"/api/stock/movements/{m1['id']}/reverse").status_code == 200
+    assert client.post(f"/api/stock/movements/{m2['id']}/reverse").status_code == 200
+    assert client.get(f"/api/items/{item['id']}").json()["purchase_price"] == pytest.approx(10.0)
+
+    # 2. Manual PATCH purchase_price between R1 and R2 is preserved when R2 is reversed
+    r1 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-05-01T10:00:00+00:00",
+            "lines": [{"item_id": item["id"], "quantity": 5, "unit_cost": 12.0}],
+        },
+    ).json()[0]
+    assert client.patch(f"/api/items/{item['id']}", json={"purchase_price": 18.0}).status_code == 200
+    r2 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-05-05T10:00:00+00:00",
+            "lines": [{"item_id": item["id"], "quantity": 5, "unit_cost": 20.0}],
+        },
+    ).json()[0]
+    assert client.post(f"/api/stock/movements/{r2['id']}/reverse").status_code == 200
+    assert client.get(f"/api/items/{item['id']}").json()["purchase_price"] == pytest.approx(18.0)
+    assert client.post(f"/api/stock/movements/{r1['id']}/reverse").status_code == 200
+
+    # 3. sale_price updated by a receipt reverts (including back to None) on reversal
+    resale = client.post(
+        "/api/items",
+        json={"name": "Cookie", "item_type": "resale", "unit": "pcs", "purchase_price": 1.0},
+    ).json()
+    assert resale["sale_price"] is None
+    rs1 = client.post(
+        "/api/stock/receipts",
+        json={"lines": [{"item_id": resale["id"], "quantity": 5, "unit_cost": 1.2, "sale_price": 500.0}]},
+    ).json()[0]
+    assert client.get(f"/api/items/{resale['id']}").json()["sale_price"] == pytest.approx(500.0)
+    assert client.post(f"/api/stock/movements/{rs1['id']}/reverse").status_code == 200
+    assert client.get(f"/api/items/{resale['id']}").json()["sale_price"] is None
+
+    # 4. Package-mode contradictory unit_cost + total_cost rejected (400)
+    pkg = client.post(
+        "/api/packages",
+        json={"item_id": item["id"], "name": "1kg Bag", "quantity_in_base": 1000},
+    ).json()
+    bad_pkg_cost = client.post(
+        "/api/stock/receipts",
+        json={
+            "lines": [
+                {"item_id": item["id"], "package_id": pkg["id"], "quantity": 2, "unit_cost": 500.0, "total_cost": 0.0}
+            ]
+        },
+    )
+    assert bad_pkg_cost.status_code == 400
+
+    # 5. Opening stock ('initial') does not inflate dashboard receipts or block yesterday's invoice
+    syrup = client.post(
+        "/api/items",
+        json={
+            "name": "Opening Syrup",
+            "item_type": "ingredient",
+            "unit": "ml",
+            "current_stock": 1000,
+            "purchase_price": 0.0,
+        },
+    ).json()
+    dash = client.get("/api/dashboard").json()
+    assert dash["recent_receipts_count"] == 0
+    inv = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-01-05T10:00:00+00:00",
+            "lines": [{"item_id": syrup["id"], "quantity": 500, "unit_cost": 0.5}],
+        },
+    )
+    assert inv.status_code == 201
+    assert client.get(f"/api/items/{syrup['id']}").json()["purchase_price"] == pytest.approx(0.5)
+
+    # 6. 6-decimal manual price edit (0.00001 -> 0.00002) is not overwritten when reversing receipt
+    water = client.post(
+        "/api/items",
+        json={"name": "Filtered Water", "item_type": "ingredient", "unit": "ml", "purchase_price": 0.0},
+    ).json()
+    rw = client.post(
+        "/api/stock/receipts",
+        json={"lines": [{"item_id": water["id"], "quantity": 10000, "unit_cost": 0.00001}]},
+    ).json()[0]
+    assert client.patch(f"/api/items/{water['id']}", json={"purchase_price": 0.00002}).status_code == 200
+    assert client.post(f"/api/stock/movements/{rw['id']}/reverse").status_code == 200
+    assert client.get(f"/api/items/{water['id']}").json()["purchase_price"] == pytest.approx(0.00002)
+
+
+def test_round2_bidirectional_stocktake_chronology_and_reconciliation(client: TestClient) -> None:
+    beans = client.post(
+        "/api/items",
+        json={
+            "name": "Chrono Beans",
+            "item_type": "ingredient",
+            "unit": "g",
+            "current_stock": 1000,
+            "purchase_price": 1.004,
+        },
+    ).json()
+    pkg = client.post(
+        "/api/packages",
+        json={"item_id": beans["id"], "name": "Pack 100g", "quantity_in_base": 100},
+    ).json()
+
+    # Contradictory actual_qty + package_counts rejected (400)
+    bad_st = client.post(
+        "/api/inventory/stocktakes",
+        json={
+            "counted_at": "2026-05-10T20:00:00+00:00",
+            "lines": [
+                {
+                    "item_id": beans["id"],
+                    "actual_qty": 500,
+                    "package_counts": [{"package_id": pkg["id"], "quantity": 0}],
+                }
+            ],
+        },
+    )
+    assert bad_st.status_code == 400
+
+    # Record May 5 receipt, then May 10 stocktake
+    r_may5 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-05-05T10:00:00+00:00",
+            "lines": [{"item_id": beans["id"], "quantity": 100, "unit_cost": 1.004}],
+        },
+    ).json()[0]
+    st_may10 = client.post(
+        "/api/inventory/stocktakes",
+        json={"counted_at": "2026-05-10T20:00:00+00:00", "lines": [{"item_id": beans["id"], "actual_qty": 1000}]},
+    )
+    assert st_may10.status_code == 201
+    st_id = st_may10.json()["id"]
+
+    # Backdated May 6 sale / receipt / writeoff before May 10 stocktake all blocked (409)
+    assert (
+        client.post(
+            "/api/sales",
+            json={
+                "source": "excel",
+                "date_to": "2026-05-06",
+                "lines": [
+                    {
+                        "pos_name": "Beans",
+                        "quantity": 10,
+                        "unit_price": 2.0,
+                        "target_type": "item",
+                        "target_id": beans["id"],
+                    }
+                ],
+            },
+        ).status_code
+        == 409
+    )
+    assert (
+        client.post(
+            "/api/stock/receipts",
+            json={
+                "occurred_at": "2026-05-06T10:00:00+00:00",
+                "lines": [{"item_id": beans["id"], "quantity": 50, "unit_cost": 1.0}],
+            },
+        ).status_code
+        == 409
+    )
+    assert (
+        client.post(
+            "/api/stock/writeoffs",
+            json={"occurred_at": "2026-05-06T10:00:00+00:00", "lines": [{"item_id": beans["id"], "quantity": 10}]},
+        ).status_code
+        == 409
+    )
+    # Reversing May 5 receipt before May 10 stocktake is blocked (409)
+    assert client.post(f"/api/stock/movements/{r_may5['id']}/reverse").status_code == 409
+
+    # Manual stock edit after May 10 stocktake blocks reversing May 10 stocktake (409)
+    assert client.patch(f"/api/items/{beans['id']}", json={"current_stock": 950}).status_code == 200
+    assert client.post(f"/api/inventory/stocktakes/{st_id}/reverse").status_code == 409
+
+    # Header-vs-line rounding reconciliation on sales_batches & stocktakes
+    sale = client.post(
+        "/api/sales",
+        json={
+            "source": "manual",
+            "lines": [
+                {"pos_name": f"B{i}", "quantity": 1, "unit_price": 2.0, "target_type": "item", "target_id": beans["id"]}
+                for i in range(10)
+            ],
+        },
+    ).json()
+    assert sale["total_cogs"] == pytest.approx(sum(ln["total_cogs"] for ln in sale["lines"]))
+
+
+def test_round2_legacy_db_upgrade_cyrillic_mappings_and_boundary_dates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    legacy_db = tmp_path / "legacy_stage2.db"
+    conn = sqlite3.connect(str(legacy_db))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                item_type TEXT NOT NULL,
+                unit TEXT NOT NULL,
+                track_stock INTEGER NOT NULL DEFAULT 1,
+                current_stock REAL NOT NULL DEFAULT 0,
+                purchase_price REAL NOT NULL DEFAULT 0,
+                sale_price REAL,
+                min_stock REAL NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE stock_movements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE RESTRICT,
+                movement_type TEXT NOT NULL,
+                quantity_delta REAL NOT NULL,
+                unit_cost REAL NOT NULL DEFAULT 0,
+                total_cost REAL NOT NULL DEFAULT 0,
+                sale_price_snapshot REAL,
+                reference_type TEXT,
+                reference_id INTEGER,
+                reason TEXT NOT NULL DEFAULT '',
+                is_reversed INTEGER NOT NULL DEFAULT 0,
+                occurred_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE pos_name_mappings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pos_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                target_type TEXT NOT NULL,
+                target_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE sales_batches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                source_filename TEXT NOT NULL DEFAULT '',
+                occurred_at TEXT NOT NULL,
+                date_from TEXT,
+                date_to TEXT,
+                receipt_count INTEGER NOT NULL DEFAULT 0,
+                total_revenue REAL NOT NULL DEFAULT 0,
+                total_cogs REAL NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT '',
+                is_reversed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE imported_fiscal_receipts (
+                num_fiscal TEXT PRIMARY KEY,
+                batch_id INTEGER NOT NULL REFERENCES sales_batches(id) ON DELETE CASCADE,
+                imported_at TEXT NOT NULL
+            );
+            INSERT INTO items (name, item_type, unit, current_stock, purchase_price, created_at, updated_at)
+            VALUES ('Legacy Milk', 'ingredient', 'ml', 1000, 0.04, '2026-01-01', '2026-01-01');
+            INSERT INTO pos_name_mappings (pos_name, target_type, target_id, created_at)
+            VALUES ('Капучино', 'item', 1, '2026-01-01'), ('капучино', 'item', 1, '2026-01-02');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(settings, "db_path", legacy_db)
+    app = create_app()
+    with TestClient(app) as tc:
+        # Legacy DB adopted & upgraded cleanly: GET /api/items, receipts, and Cyrillic mapping upsert all succeed
+        items_res = tc.get("/api/items")
+        assert items_res.status_code == 200
+        item_id = items_res.json()[0]["id"]
+        assert (
+            tc.post(
+                "/api/stock/receipts", json={"lines": [{"item_id": item_id, "quantity": 100, "unit_cost": 0.05}]}
+            ).status_code
+            == 201
+        )
+        assert len(tc.get("/api/sales/mappings").json()) == 1
+        assert (
+            tc.post(
+                "/api/sales/mappings", json={"pos_name": "капучино", "target_type": "item", "target_id": item_id}
+            ).status_code
+            == 200
+        )
+
+        # Boundary dates return 400/422 instead of Windows OSError/OverflowError 500
+        assert (
+            tc.get("/api/inventory/report", params={"date_from": "0026-05-01", "date_to": "0026-05-31"}).status_code
+            == 400
+        )
+        assert (
+            tc.get("/api/inventory/report", params={"date_from": "2026-01-01", "date_to": "9999-12-31"}).status_code
+            == 400
+        )
+        assert (
+            tc.get("/api/finances/summary", params={"date_from": "1969-01-01", "date_to": "2026-01-01"}).status_code
+            == 400
+        )
+        assert (
+            tc.post(
+                "/api/stock/receipts",
+                json={"occurred_at": "1969-12-31T12:00:00", "lines": [{"item_id": item_id, "quantity": 1}]},
+            ).status_code
+            == 422
+        )
+
+
+def test_round2_pos_parser_refunds_currency_headers_discounts_and_overflow() -> None:
+    # 1. Currency-formatted & thousands-separated strings parse cleanly
+    assert _to_float("$5.00") == pytest.approx(5.0)
+    assert _to_float("120,00 ₴") == pytest.approx(120.0)
+    assert _to_float("1,234.50") == pytest.approx(1234.5)
+    assert _to_float("1.234,50") == pytest.approx(1234.5)
+    assert _to_float(1e200) is None
+
+    # 2. Generic Excel: Discount / Unit Cost ignored, currency parsed, unparseable garbage skipped
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Item", "Discount", "Qty", "Unit Cost", "Price", "Total"])
+    ws.append(["Latte", 5, 10, 2.5, "$6.00", "$60.00"])
+    ws.append(["Cake", 0, 2, 1.0, "120,00 ₴", "240,00 ₴"])
+    ws.append(["BadRow", 0, 3, 1.0, "N/A", "N/A"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    parsed = parse_sales_excel(buf.getvalue())
+    assert len(parsed.rows) == 2
+    assert (
+        parsed.rows[0].pos_name == "Latte"
+        and parsed.rows[0].quantity == pytest.approx(10.0)
+        and parsed.rows[0].line_total == pytest.approx(60.0)
+    )
+    assert (
+        parsed.rows[1].pos_name == "Cake"
+        and parsed.rows[1].unit_price == pytest.approx(120.0)
+        and parsed.rows[1].line_total == pytest.approx(240.0)
+    )
+
+    # 3. UA PRRO: negative Cost refund skipped; full-price and discounted rows kept as separate effective-price tiers
+    wb2 = Workbook()
+    ws2 = wb2.active
+    ws2.append(["NumFiscal", "OrderDateTime", "DocumentType", "DocumentSubType", "WareName", "Amount", "Price", "Cost"])
+    ws2.append(["301", "2026-05-10 10:00:00", "SaleGoods", "CheckGoods", "Latte", 1, 70.0, 70.0])
+    ws2.append(["302", "2026-05-10 10:05:00", "SaleGoods", "CheckGoods", "Latte", 1, 70.0, 56.0])
+    ws2.append(["303", "2026-05-10 10:10:00", "SaleGoods", "CheckGoods", "Latte", 1, 70.0, -70.0])
+    buf2 = io.BytesIO()
+    wb2.save(buf2)
+    p2 = parse_sales_excel(buf2.getvalue())
+    assert len(p2.rows) == 2
+    prices = sorted(r.unit_price for r in p2.rows)
+    assert prices == pytest.approx([56.0, 70.0])
+    for r in p2.rows:
+        assert r.line_total == pytest.approx(r.quantity * r.unit_price)
+
+
+def test_round2_ledger_drift_sales_contradiction_tiny_recipe_logo_and_params(client: TestClient) -> None:
+    # 1. Opening stock rounds to 4 decimals -> ledger invariant holds cleanly
+    spice = client.post(
+        "/api/items",
+        json={
+            "name": "Spice",
+            "item_type": "ingredient",
+            "unit": "g",
+            "current_stock": 10.12346,
+            "purchase_price": 0.5,
+        },
+    ).json()
+    assert spice["current_stock"] == pytest.approx(10.1235)
+    assert client.patch(f"/api/items/{spice['id']}", json={"current_stock": 10.1235}).status_code == 200
+    movs = client.get("/api/stock/movements", params={"item_id": spice["id"]}).json()
+    assert sum(m["quantity_delta"] for m in movs) == pytest.approx(10.1235)
+    assert len(movs) == 1  # no bogus 0-delta adjustment row
+
+    # 2. Sales batch rejects inflated line_total > qty * unit_price (400), allows discount <= qty * unit_price
+    assert (
+        client.post(
+            "/api/sales",
+            json={
+                "source": "manual",
+                "lines": [{"pos_name": "Spice", "quantity": 1, "unit_price": 5.0, "line_total": 9999.0}],
+            },
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/sales",
+            json={
+                "source": "manual",
+                "lines": [{"pos_name": "Spice", "quantity": 1, "unit_price": 5.0, "line_total": 4.0}],
+            },
+        ).status_code
+        == 201
+    )
+
+    # 3. Tiny recipe ingredient < 0.00005 rejected (400)
+    assert (
+        client.post(
+            "/api/recipes",
+            json={"name": "Tiny", "sale_price": 5.0, "ingredients": [{"item_id": spice["id"], "quantity": 0.00001}]},
+        ).status_code
+        == 400
+    )
+
+    # 4. Logo rejects truncated JPEG and GIF/HTML polyglot, serves valid PNG with nosniff
+    assert (
+        client.post("/api/settings/logo", files={"file": ("bad.jpg", b"\xff\xd8\xff", "image/jpeg")}).status_code == 400
+    )
+    assert (
+        client.post(
+            "/api/settings/logo", files={"file": ("bad.gif", b"GIF89a<html><script>alert(1)</script>;", "image/gif")}
+        ).status_code
+        == 400
+    )
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+        b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4"
+        b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    assert client.post("/api/settings/logo", files={"file": ("ok.png", png_bytes, "image/png")}).status_code == 200
+    logo_resp = client.get("/api/settings/logo")
+    assert logo_resp.headers.get("x-content-type-options") == "nosniff"
+
+    # 5. Invalid item_type / movement_type filters return 422
+    assert client.get("/api/items", params={"item_type": "bogus"}).status_code == 422
+    assert client.get("/api/stock/movements", params={"movement_type": "bogus"}).status_code == 422

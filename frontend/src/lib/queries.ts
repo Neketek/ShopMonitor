@@ -164,9 +164,11 @@ export function useCreatePackage() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: ItemPackageCreateInput) => api.createPackage(body),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: queryKeys.packages });
-      qc.invalidateQueries({ queryKey: queryKeys.items });
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: queryKeys.packages }),
+        qc.invalidateQueries({ queryKey: queryKeys.items }),
+      ]);
     },
   });
 }

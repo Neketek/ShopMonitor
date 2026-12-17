@@ -221,6 +221,21 @@ function RecipeModalForm({
     }
   };
 
+  const handleToggleArchive = async () => {
+    if (!recipe) return;
+    try {
+      const saved = await updateRecipe.mutateAsync({
+        id: recipe.id,
+        body: { is_active: !recipe.is_active },
+      });
+      pushToast(t("toast.saved"), "success");
+      onSaved?.(saved);
+      onClose();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
   const isPending = createRecipe.isPending || updateRecipe.isPending || deleteRecipe.isPending;
 
   return (
@@ -379,15 +394,25 @@ function RecipeModalForm({
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-stone-200 pt-4">
-          {isEdit && (
-            <button
-              type="button"
-              onClick={handleDelete}
-              disabled={isPending}
-              className="mr-auto rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
-            >
-              {t("wh.deleteBtn")}
-            </button>
+          {isEdit && recipe && (
+            <div className="mr-auto flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDelete}
+                disabled={isPending}
+                className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+              >
+                {t("wh.deleteBtn")}
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleArchive}
+                disabled={isPending}
+                className="rounded-lg border border-stone-300 bg-white px-3.5 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50"
+              >
+                {recipe.is_active ? t("wh.archiveBtn") : t("wh.restoreBtn")}
+              </button>
+            </div>
           )}
           <button
             type="button"

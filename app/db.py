@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import sqlite3
+import time as time_mod
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
@@ -15,7 +17,10 @@ from app.config import BASE_DIR, settings
 from app.models import Base
 
 INITIAL_REVISION = "0001_initial_schema"
-HEAD_REVISION = "0002_integrity_hardening"
+HEAD_REVISION = "0003_round2_hardening"
+
+MIN_SAFE_DATE = date(1971, 1, 1)
+MAX_SAFE_DATE = date(2998, 12, 31)
 
 DEFAULT_SETTINGS: dict[str, str] = {
     "currency_symbol": "$",
@@ -32,19 +37,29 @@ def utc_now_iso() -> str:
 
 def local_date_range_to_utc_bounds(d_from: date, d_to: date) -> tuple[str, str]:
     """Convert inclusive local calendar dates [d_from, d_to] into [start_utc, end_exclusive_utc)."""
-    start_local = datetime.combine(d_from, time.min).astimezone()
-    end_local = datetime.combine(d_to + timedelta(days=1), time.min).astimezone()
-    return (
-        start_local.astimezone(UTC).replace(microsecond=0).isoformat(),
-        end_local.astimezone(UTC).replace(microsecond=0).isoformat(),
-    )
+    if d_from < MIN_SAFE_DATE or d_from > MAX_SAFE_DATE or d_to < MIN_SAFE_DATE or d_to > MAX_SAFE_DATE:
+        raise ValueError(f"Dates must be between {MIN_SAFE_DATE.isoformat()} and {MAX_SAFE_DATE.isoformat()}")
+    try:
+        start_local = datetime.combine(d_from, time.min).astimezone()
+        end_local = datetime.combine(d_to + timedelta(days=1), time.min).astimezone()
+        return (
+            start_local.astimezone(UTC).replace(microsecond=0).isoformat(),
+            end_local.astimezone(UTC).replace(microsecond=0).isoformat(),
+        )
+    except (OSError, OverflowError) as exc:
+        raise ValueError("Date is out of supported local timezone range") from exc
 
 
 def date_to_utc_noon_iso(d_str: str) -> str:
     """Convert a YYYY-MM-DD local calendar date to canonical UTC ISO at local noon."""
     parsed = date.fromisoformat(d_str)
-    noon_local = datetime.combine(parsed, time(12, 0)).astimezone()
-    return noon_local.astimezone(UTC).replace(microsecond=0).isoformat()
+    if parsed < MIN_SAFE_DATE or parsed > MAX_SAFE_DATE:
+        raise ValueError(f"Date must be between {MIN_SAFE_DATE.isoformat()} and {MAX_SAFE_DATE.isoformat()}")
+    try:
+        noon_local = datetime.combine(parsed, time(12, 0)).astimezone()
+        return noon_local.astimezone(UTC).replace(microsecond=0).isoformat()
+    except (OSError, OverflowError) as exc:
+        raise ValueError("Date is out of supported local timezone range") from exc
 
 
 def escape_like(value: str) -> str:
@@ -121,7 +136,7 @@ def _is_legacy_untracked_db(db_path: Path) -> bool:
 
 
 def _ensure_prelive_schema_extensions(db_path: Path) -> None:
-    """Safely add pre-live columns/tables to an already-initialized local DB without wiping data."""
+    """Safely add 0001-era columns/tables to pre-Alembic or pre-live local DBs without wiping data."""
     if not db_path.exists():
         return
     conn = sqlite3.connect(str(db_path), timeout=5.0)
@@ -130,12 +145,28 @@ def _ensure_prelive_schema_extensions(db_path: Path) -> None:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
         if "items" not in tables:
             return
-        if "item_packages" not in tables:
+        missing_tables = [t for t in ("categories", "item_packages") if t not in tables]
+        if missing_tables:
             engine = create_engine(_sqlite_url(db_path))
             try:
-                Base.metadata.create_all(engine, tables=[Base.metadata.tables["item_packages"]])
+                Base.metadata.create_all(engine, tables=[Base.metadata.tables[t] for t in missing_tables])
             finally:
                 engine.dispose()
+
+        item_cols = {row[1] for row in conn.execute("PRAGMA table_info(items)").fetchall()}
+        if "category_id" not in item_cols:
+            conn.execute(
+                "ALTER TABLE items ADD COLUMN category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_items_category ON items(category_id)")
+
+        if "recipes" in tables:
+            rec_cols = {row[1] for row in conn.execute("PRAGMA table_info(recipes)").fetchall()}
+            if "category_id" not in rec_cols:
+                conn.execute(
+                    "ALTER TABLE recipes ADD COLUMN category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL"
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_category ON recipes(category_id)")
 
         if "stock_movements" in tables:
             sm_cols = {row[1] for row in conn.execute("PRAGMA table_info(stock_movements)").fetchall()}
@@ -162,22 +193,70 @@ def _ensure_prelive_schema_extensions(db_path: Path) -> None:
         conn.close()
 
 
+@contextmanager
+def _migration_file_lock(db_path: Path) -> Iterator[None]:
+    """Serialize Alembic startup migrations across concurrent workers/processes."""
+    lock_path = db_path.parent / f"{db_path.name}.migrate.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = time_mod.monotonic() + 30.0
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time_mod.monotonic() >= deadline:
+                        raise
+                    time_mod.sleep(0.05)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
 def run_migrations(db_path: Path | None = None) -> None:
     target = (db_path or get_db_path()).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     cfg = make_alembic_config(target)
 
-    if _is_legacy_untracked_db(target):
-        # Adopt an existing pre-Alembic database without losing data
-        engine = create_engine(_sqlite_url(target))
-        try:
-            Base.metadata.create_all(engine)
-        finally:
-            engine.dispose()
-        command.stamp(cfg, HEAD_REVISION)
-    else:
-        _ensure_prelive_schema_extensions(target)
-        command.upgrade(cfg, "head")
+    with _migration_file_lock(target):
+        if _is_legacy_untracked_db(target):
+            # Adopt an existing pre-Alembic database without losing data,
+            # align it to 0001 baseline, then run all incremental migrations to head.
+            engine = create_engine(_sqlite_url(target))
+            try:
+                Base.metadata.create_all(engine)
+            finally:
+                engine.dispose()
+            _ensure_prelive_schema_extensions(target)
+            command.stamp(cfg, INITIAL_REVISION)
+            command.upgrade(cfg, "head")
+        else:
+            _ensure_prelive_schema_extensions(target)
+            command.upgrade(cfg, "head")
 
 
 def init_db(db_path: Path | None = None) -> None:

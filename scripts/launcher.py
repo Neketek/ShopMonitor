@@ -671,7 +671,19 @@ class ShopMonitorLauncher:
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
         self.server_ready = False
-        self._log(f"Starting ShopMonitor on {self._browser_url()} ...")
+        url = self._browser_url()
+        # Avoid false "ready" race if another ShopMonitor instance already listens on this port
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"{url}/api/health", timeout=0.35) as resp:
+                if resp.status == 200:
+                    self._log(f"ShopMonitor is already running on {url} -> opening browser.")
+                    webbrowser.open(url)
+                    return
+        except Exception:
+            pass
+
+        self._log(f"Starting ShopMonitor on {url} ...")
         try:
             proc = subprocess.Popen(cmd, **kwargs)
         except OSError as exc:
@@ -690,12 +702,13 @@ class ShopMonitorLauncher:
     def _wait_ready_and_open(self, proc: subprocess.Popen[str]) -> None:
         url = self._browser_url()
         health_url = f"{url}/api/health"
-        deadline = time.monotonic() + 20.0
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        deadline = time.monotonic() + 45.0
         while time.monotonic() < deadline:
             if self._closing or self.server_proc is not proc or proc.poll() is not None:
                 return
             try:
-                with urllib.request.urlopen(health_url, timeout=0.4) as resp:
+                with opener.open(health_url, timeout=0.4) as resp:
                     if resp.status == 200:
                         if self.server_proc is not proc or proc.poll() is not None:
                             return
@@ -711,6 +724,9 @@ class ShopMonitorLauncher:
                         return
             except Exception:
                 time.sleep(0.2)
+
+        if not self._closing and self.server_proc is proc and proc.poll() is None:
+            self._log(f"Server is still starting after 45s. Check logs or open {url} manually once ready.")
 
     def _stream_server_output(self, proc: subprocess.Popen[str]) -> None:
         if not proc.stdout:

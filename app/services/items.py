@@ -85,9 +85,12 @@ def list_items(
         clauses.append("i.category_id = ?")
         params.append(category_id)
     if search and search.strip():
-        clauses.append("(PY_LOWER(i.name) LIKE ? ESCAPE '\\' OR PY_LOWER(i.notes) LIKE ? ESCAPE '\\')")
+        clauses.append(
+            "(PY_LOWER(i.name) LIKE ? ESCAPE '\\' OR PY_LOWER(i.notes) LIKE ? ESCAPE '\\' "
+            "OR PY_LOWER(COALESCE(c.name, '')) LIKE ? ESCAPE '\\')"
+        )
         like = f"%{escape_like(search.strip())}%"
-        params.extend([like, like])
+        params.extend([like, like, like])
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = conn.execute(
@@ -218,8 +221,8 @@ def create_item(conn: sqlite3.Connection, payload: ItemCreate) -> ItemResponse:
         )
     now = utc_now_iso()
     track_stock = 0 if payload.item_type == "utility" else 1
-    initial_stock = float(payload.current_stock) if track_stock else 0.0
-    min_stock = float(payload.min_stock) if track_stock else 0.0
+    initial_stock = round(float(payload.current_stock), 4) if track_stock else 0.0
+    min_stock = round(float(payload.min_stock), 4) if track_stock else 0.0
 
     try:
         cursor = conn.execute(
@@ -327,11 +330,13 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
     new_unit = payload.unit if payload.unit is not None else existing["unit"]
     old_stock = float(existing["current_stock"])
     stock_changed = False
+    stock_delta = 0.0
     if not track_stock:
         new_stock = 0.0
     elif payload.current_stock is not None:
         new_stock = round(float(payload.current_stock), 4)
-        stock_changed = abs(new_stock - old_stock) > 1e-6
+        stock_delta = round(new_stock - old_stock, 4)
+        stock_changed = stock_delta != 0.0
     else:
         new_stock = old_stock
 
@@ -379,7 +384,7 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
         new_active,
         now,
     ]
-    if not track_stock or payload.current_stock is not None:
+    if not track_stock or stock_changed:
         set_parts.append("current_stock = ?")
         params.append(new_stock)
     if payload.purchase_price is not None:
@@ -399,7 +404,6 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
         ) from exc
 
     if stock_changed:
-        delta = round(new_stock - old_stock, 4)
         conn.execute(
             """
             INSERT INTO stock_movements (
@@ -411,9 +415,9 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
             """,
             (
                 item_id,
-                delta,
+                stock_delta,
                 round(new_purchase, 6),
-                round(abs(delta) * new_purchase, 4),
+                round(abs(stock_delta) * new_purchase, 4),
                 now,
                 now,
             ),

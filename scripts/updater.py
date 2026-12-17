@@ -622,10 +622,13 @@ def check_or_update(
     if pull.returncode != 0:
         raise RuntimeError(f"git pull failed: {_cmd_error_text(pull)}")
 
-    # Execute post-pull build & migration steps; roll back git HEAD on any failure so updates never stall
+    # Execute post-pull migration & build steps; run migrations before overwriting frontend/dist
+    # so a failed migration rolls back cleanly without leaving an incompatible new frontend bundle.
     try:
         if not has_venv() or (changed_files & {"pyproject.toml", "uv.lock", "requirements.txt", ".python-version"}):
             _sync_python_env(log=log)
+
+        _run_migrations(log=log)
 
         frontend_dir = ROOT_DIR / "frontend"
         frontend_changed = any(f.startswith("frontend/") for f in changed_files)
@@ -634,8 +637,6 @@ def check_or_update(
         if frontend_changed or dist_missing:
             pkg_changed = bool(changed_files & {"frontend/package.json", "frontend/package-lock.json"})
             _build_frontend_bundle(log=log, install_deps=pkg_changed)
-
-        _run_migrations(log=log)
     except Exception as exc:
         log(f"Post-pull step failed ({exc}); rolling back repository to {old_commit}...")
         rb = _run(["git", "reset", "--hard", local_hash])

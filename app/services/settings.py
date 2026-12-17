@@ -3,12 +3,13 @@ from __future__ import annotations
 import base64
 import binascii
 import sqlite3
+import struct
 from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
 from fastapi import HTTPException
 
-from app.db import DEFAULT_SETTINGS, utc_now_iso
+from app.db import DEFAULT_SETTINGS
 from app.schemas import AppSettingsResponse, AppSettingsUpdate, DashboardSummaryResponse
 from app.services.recipes import list_recipes
 
@@ -17,15 +18,36 @@ LOGO_DATA_KEY = "shop_logo_data"
 LOGO_MIME_KEY = "shop_logo_mime"
 LOGO_UPDATED_KEY = "shop_logo_updated_at"
 
+_POLYGLOT_MARKERS = (b"<html", b"<script", b"<svg", b"<!doctype")
+
 
 def _detect_image_mime(data: bytes) -> str | None:
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(data) < 33 or data[12:16] != b"IHDR" or b"IEND" not in data:
+            return None
+        width, height = struct.unpack(">II", data[16:24])
+        if width <= 0 or height <= 0:
+            return None
         return "image/png"
     if data.startswith(b"\xff\xd8\xff"):
+        trimmed = data.rstrip(b"\x00\r\n\t ")
+        if len(trimmed) < 16 or not trimmed.endswith(b"\xff\xd9"):
+            return None
         return "image/jpeg"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+    if len(data) >= 16 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        if data[12:16] not in (b"VP8 ", b"VP8L", b"VP8X"):
+            return None
         return "image/webp"
     if data.startswith((b"GIF87a", b"GIF89a")):
+        trimmed = data.rstrip(b"\r\n\t ")
+        if len(trimmed) < 14 or not trimmed.endswith(b"\x3b"):
+            return None
+        width, height = struct.unpack("<HH", trimmed[6:10])
+        if width <= 0 or height <= 0:
+            return None
+        lowered = trimmed.lower()
+        if any(marker in lowered for marker in _POLYGLOT_MARKERS):
+            return None
         return "image/gif"
     return None
 
@@ -68,7 +90,7 @@ def save_shop_logo(conn: sqlite3.Connection, file_bytes: bytes) -> AppSettingsRe
         )
 
     encoded = base64.b64encode(file_bytes).decode("ascii")
-    stamp = utc_now_iso()
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     for key, val in (
         (LOGO_DATA_KEY, encoded),
         (LOGO_MIME_KEY, mime),
@@ -152,7 +174,9 @@ def get_dashboard_summary(conn: sqlite3.Connection) -> DashboardSummaryResponse:
         """
         SELECT COUNT(*) AS cnt, COALESCE(SUM(total_cost), 0) AS total
         FROM stock_movements
-        WHERE movement_type = 'receipt' AND is_reversed = 0 AND occurred_at >= ?
+        WHERE movement_type = 'receipt' AND is_reversed = 0
+          AND COALESCE(reference_type, '') != 'initial'
+          AND occurred_at >= ?
         """,
         (since,),
     ).fetchone()

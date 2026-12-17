@@ -1,5 +1,6 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { Pencil, Trash2, X } from "lucide-react";
+import { api } from "../lib/api";
 import {
   useAppSettings,
   useCreateExpense,
@@ -177,7 +178,15 @@ export function FinancesPage() {
       pushToast(t("val.nonNegativeInteger"), "error");
       return;
     }
-    const existsForDate = revenues.some((r) => r.revenue_date === revDate);
+    let existsForDate = revenues.some((r) => r.revenue_date === revDate);
+    if (!existsForDate && editingRevDate !== revDate) {
+      try {
+        const matches = await api.listDailyRevenues(revDate, revDate);
+        existsForDate = matches.some((r) => r.revenue_date === revDate);
+      } catch {
+        // Proceed if lookup fails; server still validates date
+      }
+    }
     if (existsForDate && editingRevDate !== revDate) {
       if (
         !window.confirm(
@@ -222,8 +231,12 @@ export function FinancesPage() {
 
   const handleDeleteRevenue = async (id: number) => {
     if (!window.confirm(t("common.confirmDelete"))) return;
+    const deletedRow = revenues.find((r) => r.id === id);
     try {
       await deleteRevenue.mutateAsync(id);
+      if (deletedRow && editingRevDate === deletedRow.revenue_date) {
+        resetRevenueForm();
+      }
       pushToast(t("toast.deleted"), "success");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");
@@ -447,9 +460,10 @@ export function FinancesPage() {
                   <input
                     type="date"
                     required
+                    disabled={editingRevDate !== null}
                     value={revDate}
                     onChange={(e) => setRevDate(e.target.value)}
-                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm disabled:cursor-not-allowed disabled:bg-stone-100 disabled:text-stone-500"
                   />
                 </div>
                 <div>

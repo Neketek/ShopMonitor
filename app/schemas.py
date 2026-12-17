@@ -51,6 +51,8 @@ def _validate_iso_date(value: str) -> str:
         parsed = date.fromisoformat(cleaned)
     except ValueError as exc:
         raise ValueError("Must be a valid calendar date (YYYY-MM-DD)") from exc
+    if parsed.year < 1971 or parsed.year > 2998:
+        raise ValueError("Date must be between 1971-01-01 and 2998-12-31")
     return parsed.isoformat()
 
 
@@ -72,9 +74,14 @@ def _validate_optional_iso_datetime(value: str | None) -> str | None:
         parsed = datetime.fromisoformat(normalized)
     except ValueError as exc:
         raise ValueError("Must be a valid ISO date/time") from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.astimezone()
-    return parsed.astimezone(UTC).replace(microsecond=0).isoformat()
+    if parsed.year < 1971 or parsed.year > 2998:
+        raise ValueError("Date/time must be between 1971 and 2998")
+    try:
+        if parsed.tzinfo is None:
+            parsed = parsed.astimezone()
+        return parsed.astimezone(UTC).replace(microsecond=0).isoformat()
+    except (OSError, OverflowError) as exc:
+        raise ValueError("Date/time is out of supported range") from exc
 
 
 class AppSettingsResponse(BaseModel):
@@ -460,7 +467,7 @@ class SaleBatchCreateInput(BaseModel):
     date_from: str | None = None
     date_to: str | None = None
     receipt_count: NonNegInt = 0
-    fiscal_receipt_ids: list[str] = Field(default_factory=list)
+    fiscal_receipt_ids: list[Annotated[str, Field(max_length=120)]] = Field(default_factory=list, max_length=20000)
     note: str = Field(default="", max_length=400)
     lines: list[SaleLineInput] = Field(..., min_length=1, max_length=2000)
 

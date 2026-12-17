@@ -144,6 +144,11 @@ class StockMovementModel(Base):
             "sale_price_snapshot IS NULL OR sale_price_snapshot >= 0",
             name="sale_price_snapshot",
         ),
+        CheckConstraint(
+            "previous_sale_price IS NULL OR previous_sale_price >= 0",
+            name="previous_sale_price",
+        ),
+        CheckConstraint("sale_price_applied IN (0, 1)", name="sale_price_applied"),
         CheckConstraint("is_reversed IN (0, 1)", name="is_reversed"),
         Index("idx_stock_movements_item", "item_id"),
         Index("idx_stock_movements_type_date", "movement_type", "occurred_at"),
@@ -158,6 +163,8 @@ class StockMovementModel(Base):
     total_cost: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
     previous_unit_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
     sale_price_snapshot: Mapped[float | None] = mapped_column(Float, nullable=True)
+    previous_sale_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sale_price_applied: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     package_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("item_packages.id", ondelete="SET NULL"), nullable=True
     )

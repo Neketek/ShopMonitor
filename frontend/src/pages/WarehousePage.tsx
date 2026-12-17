@@ -35,7 +35,7 @@ export function WarehousePage() {
   const navigate = useNavigate();
 
   const { data: settings } = useAppSettings();
-  const { data: categories = [] } = useCategories();
+  const { data: categories = [], isLoading: categoriesLoading } = useCategories();
   const updateItem = useUpdateItem();
 
   const typeFilter = useUiStore((s) => s.warehouseTypeFilter);
@@ -56,7 +56,7 @@ export function WarehousePage() {
 
   const effectiveCategoryFilter =
     categoryFilter &&
-    (categories.length === 0 ||
+    (categoriesLoading ||
       categories.some((c) => String(c.id) === categoryFilter))
       ? categoryFilter
       : "";

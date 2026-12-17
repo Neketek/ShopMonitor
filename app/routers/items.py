@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Path, Query, Response
 
 from app.db import db_session
-from app.schemas import MAX_SQLITE_INT, ItemCreate, ItemResponse, ItemUpdate, PaginatedResponse, SortDir
+from app.schemas import MAX_SQLITE_INT, ItemCreate, ItemResponse, ItemType, ItemUpdate, PaginatedResponse, SortDir
 from app.services import items as item_service
 
 router = APIRouter(prefix="/api/items", tags=["items"])
@@ -11,7 +11,7 @@ router = APIRouter(prefix="/api/items", tags=["items"])
 
 @router.get("", response_model=list[ItemResponse])
 def list_items(
-    item_type: str | None = Query(default=None),
+    item_type: ItemType | None = Query(default=None),
     category_id: int | None = Query(default=None, ge=1, le=MAX_SQLITE_INT),
     search: str | None = Query(default=None),
     include_inactive: bool = Query(default=False),
@@ -32,7 +32,7 @@ def list_items_paged(
     page_size: int = Query(default=20, ge=1, le=200),
     sort_by: str = Query(default="name"),
     sort_dir: SortDir = Query(default="asc"),
-    item_type: str | None = Query(default=None),
+    item_type: ItemType | None = Query(default=None),
     category_id: int | None = Query(default=None, ge=1, le=MAX_SQLITE_INT),
     search: str | None = Query(default=None),
     include_inactive: bool = Query(default=False),
