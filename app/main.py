@@ -50,7 +50,7 @@ def _sanitize_json_value(val: Any) -> Any:
 def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
-        version="1.1.0",
+        version="1.1.1",
         lifespan=lifespan,
     )
 
@@ -76,7 +76,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "version": "1.1.0"}
+        return {"status": "ok", "version": "1.1.1"}
 
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.exists():
