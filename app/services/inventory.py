@@ -17,6 +17,7 @@ from app.schemas import (
     StocktakeResponse,
 )
 from app.services.packages import get_package_for_item
+from app.services.stock import fetch_reversal_timestamps
 
 STOCKTAKE_SORT_COLUMNS: dict[str, str] = {
     "counted_at": "counted_at",
@@ -47,7 +48,11 @@ def _parse_breakdown(raw: str) -> tuple[list[StocktakePackageCountResponse], flo
     return packs, (round(float(loose), 4) if loose is not None else None)
 
 
-def _build_stocktake_response(conn: sqlite3.Connection, row: sqlite3.Row) -> StocktakeResponse:
+def _build_stocktake_response(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    reversed_at: str | None = None,
+) -> StocktakeResponse:
     line_rows = conn.execute(
         "SELECT * FROM stocktake_lines WHERE stocktake_id = ? ORDER BY PY_LOWER(item_name) ASC",
         (row["id"],),
@@ -86,6 +91,7 @@ def _build_stocktake_response(conn: sqlite3.Connection, row: sqlite3.Row) -> Sto
         items_counted=len(lines),
         discrepancies_count=discrepancies,
         is_reversed=bool(row["is_reversed"]),
+        reversed_at=reversed_at,
         lines=lines,
         created_at=row["created_at"],
     )
@@ -96,7 +102,9 @@ def list_stocktakes(conn: sqlite3.Connection, limit: int = 50) -> list[Stocktake
         "SELECT * FROM stocktakes ORDER BY counted_at DESC, id DESC LIMIT ?",
         (max(1, min(limit, 200)),),
     ).fetchall()
-    return [_build_stocktake_response(conn, r) for r in rows]
+    rev_ids = [int(r["id"]) for r in rows if int(r["is_reversed"])]
+    rev_map = fetch_reversal_timestamps(conn, "stocktake", rev_ids)
+    return [_build_stocktake_response(conn, r, reversed_at=rev_map.get(int(r["id"]))) for r in rows]
 
 
 def list_stocktakes_paged(
@@ -125,8 +133,11 @@ def list_stocktakes_paged(
         (page_size, offset),
     ).fetchall()
 
+    rev_ids = [int(r["id"]) for r in rows if int(r["is_reversed"])]
+    rev_map = fetch_reversal_timestamps(conn, "stocktake", rev_ids)
+
     return PaginatedResponse(
-        items=[_build_stocktake_response(conn, r) for r in rows],
+        items=[_build_stocktake_response(conn, r, reversed_at=rev_map.get(int(r["id"]))) for r in rows],
         total=total,
         page=page,
         page_size=page_size,
@@ -452,7 +463,8 @@ def reverse_stocktake(conn: sqlite3.Connection, stocktake_id: int) -> StocktakeR
         )
 
     updated = conn.execute("SELECT * FROM stocktakes WHERE id = ?", (stocktake_id,)).fetchone()
-    return _build_stocktake_response(conn, updated)
+    reversed_at = fetch_reversal_timestamps(conn, "stocktake", [stocktake_id]).get(stocktake_id)
+    return _build_stocktake_response(conn, updated, reversed_at=reversed_at)
 
 
 def get_period_inventory_report(

@@ -6,14 +6,16 @@ import {
   useDeleteCategory,
   useUpdateCategory,
 } from "../lib/queries";
+import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
+import { ConfirmModal } from "../components/ConfirmModal";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
 import type { Category, SortDir } from "../types/api";
 
 export function CategoriesPage() {
-  const { t } = useT();
+  const { t, lang } = useT();
   const createCategory = useCreateCategory();
   const updateCategory = useUpdateCategory();
   const deleteCategory = useDeleteCategory();
@@ -81,14 +83,21 @@ export function CategoriesPage() {
     setNotes(cat.notes);
   };
 
-  const handleDelete = async (cat: Category) => {
-    if (!window.confirm(t("cat.confirmDelete"))) return;
+  const [deleteTarget, setDeleteTarget] = useState<Category | null>(null);
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
     try {
-      await deleteCategory.mutateAsync(cat.id);
-      if (editingId === cat.id) resetForm();
+      await deleteCategory.mutateAsync(deleteTarget.id);
+      if (editingId === deleteTarget.id) resetForm();
+      setDeleteTarget(null);
       pushToast(t("toast.deleted"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      setDeleteTarget(null);
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -232,9 +241,9 @@ export function CategoriesPage() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDelete(cat)}
+                            onClick={() => setDeleteTarget(cat)}
                             disabled={deleteCategory.isPending}
-                            aria-label="Delete"
+                            aria-label={t("wh.deleteBtn")}
                             className="rounded-md border border-stone-200 p-1.5 text-stone-500 hover:bg-red-50 hover:text-red-700"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -263,6 +272,26 @@ export function CategoriesPage() {
           )}
         </div>
       </div>
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={t("confirm.deleteCategory.title")}
+        subject={
+          deleteTarget
+            ? `${deleteTarget.name} (${t("cat.colItems")}: ${deleteTarget.items_count}, ${t("cat.colRecipes")}: ${deleteTarget.recipes_count})`
+            : undefined
+        }
+        details={[
+          t("confirm.deleteCategory.d1"),
+          t("confirm.deleteCategory.d2"),
+        ]}
+        warningNote={t("confirm.permanentNote")}
+        confirmLabel={t("wh.deleteBtn")}
+        variant="danger"
+        isPending={deleteCategory.isPending}
+        onConfirm={handleConfirmDelete}
+        onClose={() => setDeleteTarget(null)}
+      />
     </div>
   );
 }

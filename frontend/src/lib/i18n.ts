@@ -421,6 +421,95 @@ const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
     "toast.writeoffDone": "Списання проведено, залишки оновлено",
     "toast.stocktakeDone": "Переоблік проведено, залишки скориговано",
     "toast.reversed": "Операцію скасовано",
+
+    "confirm.whatHappens": "Що відбудеться",
+    "confirm.permanentNote": "Цю дію неможливо скасувати — запис буде видалено назавжди.",
+    "confirm.oneWayReverseNote": "Скасування є одностороннім — повернути цю операцію назад неможливо (за потреби проведіть нову).",
+
+    "confirm.deleteItem.title": "Видалити товар назавжди?",
+    "confirm.deleteItem.d1": "Товар, його фасування та збережені зіставлення POS-назв буде остаточно видалено.",
+    "confirm.deleteItem.d2": "Видалення автоматично блокується, якщо товар використовується у рецептах або має історію приходів, продажів, списань чи переобліків.",
+    "confirm.deleteItem.d3": "Якщо товар уже має історію, скористайтеся кнопкою «В архів» — вона приховає його з активних списків і збереже всю звітність.",
+
+    "confirm.deleteRecipe.title": "Видалити рецепт назавжди?",
+    "confirm.deleteRecipe.d1": "Рецепт, його склад інгредієнтів та збережені зіставлення POS-назв буде остаточно видалено.",
+    "confirm.deleteRecipe.d2": "Видалення автоматично блокується, якщо за цим рецептом уже є історія продажів.",
+    "confirm.deleteRecipe.d3": "Якщо за рецептом були продажі, скористайтеся кнопкою «В архів» — вона приховає рецепт з активного меню без втрати історії.",
+
+    "confirm.deleteCategory.title": "Видалити категорію?",
+    "confirm.deleteCategory.d1": "Категорію буде видалено з довідника.",
+    "confirm.deleteCategory.d2": "Усі пов’язані товари та рецепти залишаться на місці — у них просто очиститься поле категорії («Без категорії»).",
+
+    "confirm.deleteSupplier.title": "Видалити постачальника?",
+    "confirm.deleteSupplier.d1": "Постачальника буде видалено з довідника та випадаючих списків приходу.",
+    "confirm.deleteSupplier.d2": "Усі раніше проведені приходи зберігаються та й надалі показуватимуть збережену назву постачальника.",
+
+    "confirm.deletePackage.title": "Видалити фасування?",
+    "confirm.deletePackage.d1": "Це фасування більше не буде доступним у формах приходу, списання та переобліку.",
+    "confirm.deletePackage.d2": "Поточний залишок товару на складі у базових одиницях не зміниться.",
+    "confirm.deletePackage.d3": "Минулі приходи та списання збережуть записану назву і розмір фасування в історії.",
+
+    "confirm.deleteMapping.title": "Видалити зіставлення POS-назви?",
+    "confirm.deleteMapping.d1": "Збережене правило автозіставлення буде видалено, тому під час наступних імпортів Excel цю назву доведеться вказати вручну.",
+    "confirm.deleteMapping.d2": "Уже проведені продажі та їхня історія не зміняться.",
+
+    "confirm.deleteRevenue.title": "Видалити запис виручки?",
+    "confirm.deleteRevenue.d1": "Запис денної виручки (готівка, картка та кількість чеків) буде остаточно видалено.",
+    "confirm.deleteRevenue.d2": "Підсумки місяця у «Фінансах» та звіти за період перерахуються миттєво.",
+    "confirm.deleteRevenue.d3": "Складські залишки та операції продажів не зачіпаються.",
+
+    "confirm.deleteExpense.title": "Видалити витрату?",
+    "confirm.deleteExpense.d1": "Запис операційної витрати буде остаточно видалено з бази даних.",
+    "confirm.deleteExpense.d2": "Суми витрат і чистий прибуток у звітах за період перерахуються миттєво.",
+
+    "confirm.removeLogo.title": "Видалити логотип закладу?",
+    "confirm.removeLogo.d1": "Завантажений файл логотипа буде видалено з диска, а в бічній панелі відновиться стандартна іконка.",
+    "confirm.removeLogo.note": "Ви зможете завантажити новий логотип у будь-який момент.",
+
+    "confirm.reverseReceipt.title": "Скасувати прихід товару?",
+    "confirm.reverseReceipt.d1": "Запис отримає статус «Скасовано» з часом скасування та залишиться приглушеним в історії (окремий рядок скасування не відображатиметься).",
+    "confirm.reverseReceipt.d2": "Оприбутковану кількість буде віднято від поточного залишку на складі.",
+    "confirm.reverseReceipt.d3": "Якщо цей прихід встановлював останню закупівельну або продажну ціну, ціни товару повернуться до попереднього приходу, а собівартість рецептів перерахується автоматично.",
+    "confirm.reverseReceipt.d4": "Скасування блокується, якщо після цієї дати вже проведено активний переоблік для цього товару (спершу скасуйте новіший переоблік).",
+
+    "confirm.reverseWriteoff.title": "Скасувати списання?",
+    "confirm.reverseWriteoff.d1": "Запис отримає статус «Скасовано» з часом скасування та залишиться приглушеним в історії.",
+    "confirm.reverseWriteoff.d2": "Списану кількість буде повернуто назад на склад.",
+    "confirm.reverseWriteoff.d3": "Сума втрат більше не враховуватиметься на дашборді та у звітах за період.",
+    "confirm.reverseWriteoff.d4": "Скасування блокується, якщо після цієї дати вже проведено активний переоблік для цього товару.",
+
+    "confirm.reverseSale.title": "Скасувати операцію продажу?",
+    "confirm.reverseSale.d1": "Операцію та її списання інгредієнтів буде позначено як «Скасовано» з часом скасування в історії.",
+    "confirm.reverseSale.d2": "Усі списані інгредієнти рецептів і штучні товари повернуться назад на склад.",
+    "confirm.reverseSale.d3": "Виручка та собівартість цієї операції будуть виключені з дашборду, фінансових і складських звітів.",
+    "confirm.reverseSale.d4": "Ідентифікатори фіскальних чеків цієї операції буде очищено — за потреби ви зможете повторно імпортувати той самий Excel-файл без попередження про дублікати.",
+    "confirm.reverseSale.d5": "Скасування блокується, якщо для будь-якого з витрачених товарів уже є новіший активний переоблік.",
+
+    "confirm.reverseStocktake.title": "Скасувати переоблік?",
+    "confirm.reverseStocktake.d1": "Переоблік та його коригування залишків отримають статус «Скасовано» з часом скасування в історії.",
+    "confirm.reverseStocktake.d2": "Складські залишки по всіх скоригованих товарах повернуться до значень до цього переобліку.",
+    "confirm.reverseStocktake.d3": "Нестачі та надлишки цього переобліку будуть виключені зі звітів за період.",
+    "confirm.reverseStocktake.d4": "Скасування блокується, якщо після цього переобліку було проведено новіший переоблік або ручне редагування залишку для тих самих товарів.",
+
+    "confirm.refilterExcel.title": "Оновити діапазон дат Excel?",
+    "confirm.refilterExcel.d1": "Файл буде повторно розпарсено за новим діапазоном дат.",
+    "confirm.refilterExcel.d2": "Усі незбережені правки у таблиці та вручну додані рядки буде скинуто.",
+    "confirm.refilterExcel.confirmBtn": "Застосувати фільтр",
+
+    "confirm.duplicatePost.title": "Провести імпорт із дублікатами чеків?",
+    "confirm.duplicatePost.d1": "У цьому файлі знайдено чеки, які вже імпортувалися раніше.",
+    "confirm.duplicatePost.d2": "Повторне проведення може задублювати продажі та двічі списати інгредієнти зі складу.",
+    "confirm.duplicatePost.confirmBtn": "Провести все одно",
+
+    "confirm.overwriteRevenue.title": "Перезаписати виручку за цю дату?",
+    "confirm.overwriteRevenue.d1": "Для обраної дати вже існує запис денної виручки.",
+    "confirm.overwriteRevenue.d2": "Попередні значення готівки, картки, кількості чеків і коментаря буде замінено новими.",
+    "confirm.overwriteRevenue.confirmBtn": "Перезаписати",
+
+    "confirm.zeroRevenue.title": "Зберегти нульову виручку?",
+    "confirm.zeroRevenue.d1": "Обидва поля (готівка та картка) дорівнюють нулю.",
+    "confirm.zeroRevenue.d2": "Запис буде збережено як день із нульовою виручкою (0).",
+    "confirm.zeroRevenue.confirmBtn": "Зберегти нуль",
   },
   en: {
     "nav.dashboard": "Overview",
@@ -840,6 +929,95 @@ const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
     "toast.writeoffDone": "Write-off posted; stock updated",
     "toast.stocktakeDone": "Stocktake posted; warehouse balances reconciled",
     "toast.reversed": "Movement reversed",
+
+    "confirm.whatHappens": "What happens",
+    "confirm.permanentNote": "This action is permanent and cannot be undone.",
+    "confirm.oneWayReverseNote": "Reversals are one-way and cannot be un-reversed (post a new transaction if needed).",
+
+    "confirm.deleteItem.title": "Permanently delete item?",
+    "confirm.deleteItem.d1": "The item, its packaging units, and any saved POS name mappings will be permanently removed.",
+    "confirm.deleteItem.d2": "Deletion is automatically blocked if the item is used in any recipe or has deliveries, sales, write-offs, or stocktakes in history.",
+    "confirm.deleteItem.d3": "If the item has history, use Archive instead — it hides the item from active lists while preserving all reports.",
+
+    "confirm.deleteRecipe.title": "Permanently delete recipe?",
+    "confirm.deleteRecipe.d1": "The recipe, its ingredient list, and any saved POS name mappings will be permanently removed.",
+    "confirm.deleteRecipe.d2": "Deletion is automatically blocked if this recipe already has sales history.",
+    "confirm.deleteRecipe.d3": "If the recipe has sales history, use Archive instead to hide it from the active menu without losing past data.",
+
+    "confirm.deleteCategory.title": "Delete category?",
+    "confirm.deleteCategory.d1": "The category will be permanently removed from the catalog.",
+    "confirm.deleteCategory.d2": "All assigned items and recipes remain untouched — their category will simply be cleared (Uncategorized).",
+
+    "confirm.deleteSupplier.title": "Delete supplier?",
+    "confirm.deleteSupplier.d1": "The supplier will be permanently removed from the directory and delivery dropdowns.",
+    "confirm.deleteSupplier.d2": "Past deliveries are preserved and keep their saved supplier name snapshot.",
+
+    "confirm.deletePackage.title": "Delete package?",
+    "confirm.deletePackage.d1": "This package format will no longer appear in receiving, write-off, or stocktake forms.",
+    "confirm.deletePackage.d2": "Current warehouse stock in base units will not change.",
+    "confirm.deletePackage.d3": "Past deliveries and write-offs keep their recorded package name and size snapshots in history.",
+
+    "confirm.deleteMapping.title": "Delete POS name mapping?",
+    "confirm.deleteMapping.d1": "This saved alias will be removed, so future Excel imports will not auto-match this POS name.",
+    "confirm.deleteMapping.d2": "Already posted sales history is not affected.",
+
+    "confirm.deleteRevenue.title": "Delete daily revenue entry?",
+    "confirm.deleteRevenue.d1": "This daily revenue record (cash, card, and receipt count) will be permanently deleted.",
+    "confirm.deleteRevenue.d2": "Monthly finance summaries and period reports recalculate immediately.",
+    "confirm.deleteRevenue.d3": "Warehouse stock and sales batches are not affected.",
+
+    "confirm.deleteExpense.title": "Delete operating expense?",
+    "confirm.deleteExpense.d1": "This operating expense entry will be permanently deleted from the database.",
+    "confirm.deleteExpense.d2": "Expense totals and net profit summaries recalculate immediately.",
+
+    "confirm.removeLogo.title": "Remove shop logo?",
+    "confirm.removeLogo.d1": "The uploaded logo file will be permanently deleted from disk and the default sidebar icon will be restored.",
+    "confirm.removeLogo.note": "You can upload a new logo at any time.",
+
+    "confirm.reverseReceipt.title": "Reverse stock delivery?",
+    "confirm.reverseReceipt.d1": "This entry will be marked as Reversed with a reversal timestamp and stay dimmed in history (no separate reversal row will be shown).",
+    "confirm.reverseReceipt.d2": "The received quantity will be subtracted from current warehouse stock.",
+    "confirm.reverseReceipt.d3": "If this delivery set the latest purchase or sale price, the item's prices roll back to the previous delivery and live recipe COGS recalculates automatically.",
+    "confirm.reverseReceipt.d4": "Blocked if a newer active stocktake already covers this item (reverse the newer stocktake first).",
+
+    "confirm.reverseWriteoff.title": "Reverse write-off?",
+    "confirm.reverseWriteoff.d1": "This entry will be marked as Reversed with a reversal timestamp and stay dimmed in history.",
+    "confirm.reverseWriteoff.d2": "The written-off quantity will be returned to current warehouse stock.",
+    "confirm.reverseWriteoff.d3": "This loss will be excluded from dashboard totals and period inventory reports.",
+    "confirm.reverseWriteoff.d4": "Blocked if a newer active stocktake already covers this item.",
+
+    "confirm.reverseSale.title": "Reverse sales batch?",
+    "confirm.reverseSale.d1": "This batch and its stock deductions will be marked as Reversed with a reversal timestamp in history.",
+    "confirm.reverseSale.d2": "All deducted recipe ingredients and resale items will be returned to warehouse stock.",
+    "confirm.reverseSale.d3": "This batch's revenue and COGS will be excluded from dashboard, finance, and period reports.",
+    "confirm.reverseSale.d4": "Tracked fiscal receipt IDs for this batch will be cleared so the same Excel file can be re-imported cleanly without duplicate warnings.",
+    "confirm.reverseSale.d5": "Blocked if any affected item already has a newer active stocktake.",
+
+    "confirm.reverseStocktake.title": "Reverse stocktake?",
+    "confirm.reverseStocktake.d1": "This stocktake and its adjustment movements will be marked as Reversed with a reversal timestamp in history.",
+    "confirm.reverseStocktake.d2": "Warehouse balances for all adjusted items will revert to their pre-count quantities.",
+    "confirm.reverseStocktake.d3": "Shortages and surpluses from this stocktake will be excluded from period reports.",
+    "confirm.reverseStocktake.d4": "Blocked if a newer active stocktake or a manual stock edit superseded any of the same items.",
+
+    "confirm.refilterExcel.title": "Re-filter Excel date range?",
+    "confirm.refilterExcel.d1": "The uploaded Excel file will be re-parsed using the updated date range.",
+    "confirm.refilterExcel.d2": "Any unsaved edits in the staging table and manually added rows will be discarded.",
+    "confirm.refilterExcel.confirmBtn": "Apply Filter",
+
+    "confirm.duplicatePost.title": "Post import with duplicate receipts?",
+    "confirm.duplicatePost.d1": "This file contains fiscal receipts that were already imported earlier.",
+    "confirm.duplicatePost.d2": "Posting anyway may double-count sales revenue and deduct warehouse stock twice.",
+    "confirm.duplicatePost.confirmBtn": "Post Anyway",
+
+    "confirm.overwriteRevenue.title": "Overwrite daily revenue for this date?",
+    "confirm.overwriteRevenue.d1": "A daily revenue entry already exists for the selected date.",
+    "confirm.overwriteRevenue.d2": "The existing cash, card, receipt count, and note will be replaced with the new values.",
+    "confirm.overwriteRevenue.confirmBtn": "Overwrite",
+
+    "confirm.zeroRevenue.title": "Record zero daily revenue?",
+    "confirm.zeroRevenue.d1": "Both cash and card amounts are zero.",
+    "confirm.zeroRevenue.d2": "The entry will be saved as a zero-revenue day (0).",
+    "confirm.zeroRevenue.confirmBtn": "Save Zero",
   },
 };
 

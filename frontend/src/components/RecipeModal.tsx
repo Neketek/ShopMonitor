@@ -1,6 +1,7 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Modal } from "./Modal";
+import { ConfirmModal } from "./ConfirmModal";
 import { CategorySelectWithCreate } from "./CategorySelectWithCreate";
 import { DecimalInput } from "./DecimalInput";
 import { SearchableItemSelect } from "./SearchableItemSelect";
@@ -215,13 +216,17 @@ function RecipeModalForm({
     }
   };
 
-  const handleDelete = async () => {
-    if (!recipe || !window.confirm(t("common.confirmDelete"))) return;
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+
+  const handleConfirmDelete = async () => {
+    if (!recipe) return;
     try {
       await deleteRecipe.mutateAsync(recipe.id);
+      setConfirmDeleteOpen(false);
       pushToast(t("toast.deleted"), "success");
       onClose();
     } catch (err) {
+      setConfirmDeleteOpen(false);
       pushToast(
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
@@ -250,11 +255,12 @@ function RecipeModalForm({
   const isPending = createRecipe.isPending || updateRecipe.isPending || deleteRecipe.isPending;
 
   return (
-    <Modal
-      open={open}
-      title={isEdit ? t("recModal.editTitle") : t("recModal.createTitle")}
-      onClose={onClose}
-    >
+    <>
+      <Modal
+        open={open}
+        title={isEdit ? t("recModal.editTitle") : t("recModal.createTitle")}
+        onClose={onClose}
+      >
       <form noValidate onSubmit={handleSubmit} className="space-y-4">
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           <div>
@@ -415,7 +421,7 @@ function RecipeModalForm({
             <div className="mr-auto flex items-center gap-2">
               <button
                 type="button"
-                onClick={handleDelete}
+                onClick={() => setConfirmDeleteOpen(true)}
                 disabled={isPending}
                 className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
               >
@@ -447,6 +453,23 @@ function RecipeModalForm({
           </button>
         </div>
       </form>
-    </Modal>
+      </Modal>
+      <ConfirmModal
+        open={confirmDeleteOpen && Boolean(recipe)}
+        title={t("confirm.deleteRecipe.title")}
+        subject={recipe?.name}
+        details={[
+          t("confirm.deleteRecipe.d1"),
+          t("confirm.deleteRecipe.d2"),
+          t("confirm.deleteRecipe.d3"),
+        ]}
+        warningNote={t("confirm.permanentNote")}
+        confirmLabel={t("wh.deleteBtn")}
+        variant="danger"
+        isPending={deleteRecipe.isPending}
+        onConfirm={handleConfirmDelete}
+        onClose={() => setConfirmDeleteOpen(false)}
+      />
+    </>
   );
 }

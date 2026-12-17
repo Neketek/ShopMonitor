@@ -39,13 +39,22 @@ import {
 import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore, type DraftSaleRow } from "../store/uiStore";
+import { ConfirmModal } from "../components/ConfirmModal";
 import { DecimalInput } from "../components/DecimalInput";
 import { RecipeModal } from "../components/RecipeModal";
 import { ItemModal } from "../components/ItemModal";
 import { SearchableTargetSelect } from "../components/SearchableTargetSelect";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
-import type { ExcelImportPreview, Item, Recipe, SortDir, TargetType } from "../types/api";
+import type {
+  ExcelImportPreview,
+  Item,
+  PosNameMapping,
+  Recipe,
+  SaleBatch,
+  SortDir,
+  TargetType,
+} from "../types/api";
 
 type SalesTab = "new" | "history" | "mappings";
 
@@ -238,26 +247,41 @@ export function SalesPage() {
     }
   };
 
-  const handleRefilterByDate = async () => {
+  const [confirmRefilterOpen, setConfirmRefilterOpen] = useState(false);
+  const [confirmDupPostOpen, setConfirmDupPostOpen] = useState(false);
+  const [reverseBatchTarget, setReverseBatchTarget] = useState<SaleBatch | null>(null);
+  const [deleteMappingTarget, setDeleteMappingTarget] = useState<PosNameMapping | null>(null);
+
+  const executeRefilterByDate = async () => {
     if (!uploadedFile) return;
-    if (dateFrom && dateTo && dateFrom > dateTo) {
-      pushToast(t("val.invalidDateRange"), "error");
-      return;
-    }
-    if (rows.length > 0 && !window.confirm(t("sales.confirmRefilter"))) return;
     try {
       const res = await previewExcel.mutateAsync({
         file: uploadedFile,
         dateFrom: dateFrom || undefined,
         dateTo: dateTo || undefined,
       });
+      setConfirmRefilterOpen(false);
       applyPreviewResult(res, uploadedFile, true);
     } catch (err) {
+      setConfirmRefilterOpen(false);
       pushToast(
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
       );
     }
+  };
+
+  const handleRefilterByDate = async () => {
+    if (!uploadedFile) return;
+    if (dateFrom && dateTo && dateFrom > dateTo) {
+      pushToast(t("val.invalidDateRange"), "error");
+      return;
+    }
+    if (rows.length > 0) {
+      setConfirmRefilterOpen(true);
+      return;
+    }
+    await executeRefilterByDate();
   };
 
   const handleRefreshMatches = async () => {
@@ -585,20 +609,12 @@ export function SalesPage() {
     setMapPage(1);
   };
 
-  const handlePostSales = async (e: FormEvent) => {
-    e.preventDefault();
+  const submitSales = async (skipDupConfirm: boolean) => {
     if (rows.length === 0) return;
 
     if (appliedDateFrom && appliedDateTo && appliedDateFrom > appliedDateTo) {
       pushToast(t("val.invalidDateRange"), "error");
       return;
-    }
-
-    if (previewMeta && previewMeta.duplicate_receipt_count > 0) {
-      const msg = t("sales.confirmDuplicatePost")
-        .replace("{dup}", String(previewMeta.duplicate_receipt_count))
-        .replace("{total}", String(previewMeta.receipt_count));
-      if (!window.confirm(msg)) return;
     }
 
     const lines = [];
@@ -645,6 +661,11 @@ export function SalesPage() {
       });
     }
 
+    if (!skipDupConfirm && previewMeta && previewMeta.duplicate_receipt_count > 0) {
+      setConfirmDupPostOpen(true);
+      return;
+    }
+
     try {
       const isoOccurredAt = localDateTimeInputToIso(effectiveOccurredAt);
       await createSale.mutateAsync({
@@ -658,10 +679,12 @@ export function SalesPage() {
         note: note.trim(),
         lines,
       });
+      setConfirmDupPostOpen(false);
       resetStagedSales();
       pushToast(t("toast.saleDone"), "success");
       setActiveTab("history");
     } catch (err) {
+      setConfirmDupPostOpen(false);
       pushToast(
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
@@ -669,12 +692,19 @@ export function SalesPage() {
     }
   };
 
-  const handleReverseBatch = async (id: number) => {
-    if (!window.confirm(t("sales.confirmReverse"))) return;
+  const handlePostSales = async (e: FormEvent) => {
+    e.preventDefault();
+    await submitSales(false);
+  };
+
+  const handleConfirmReverseBatch = async () => {
+    if (!reverseBatchTarget) return;
     try {
-      await reverseSale.mutateAsync(id);
+      await reverseSale.mutateAsync(reverseBatchTarget.id);
+      setReverseBatchTarget(null);
       pushToast(t("toast.reversed"), "success");
     } catch (err) {
+      setReverseBatchTarget(null);
       pushToast(
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
@@ -682,12 +712,14 @@ export function SalesPage() {
     }
   };
 
-  const handleDeleteMapping = async (id: number) => {
-    if (!window.confirm(t("common.confirmDelete"))) return;
+  const handleConfirmDeleteMapping = async () => {
+    if (!deleteMappingTarget) return;
     try {
-      await deleteMapping.mutateAsync(id);
+      await deleteMapping.mutateAsync(deleteMappingTarget.id);
+      setDeleteMappingTarget(null);
       pushToast(t("toast.deleted"), "success");
     } catch (err) {
+      setDeleteMappingTarget(null);
       pushToast(
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
@@ -1272,6 +1304,7 @@ export function SalesPage() {
                             {batch.is_reversed && (
                               <span className="rounded-full bg-red-50 px-2 py-0.5 text-[11px] font-semibold text-red-700">
                                 {t("rcv.reversedBadge")}
+                                {batch.reversed_at ? ` · ${formatDateTime(batch.reversed_at, lang)}` : ""}
                               </span>
                             )}
                           </div>
@@ -1317,7 +1350,7 @@ export function SalesPage() {
                         {!batch.is_reversed && (
                           <button
                             type="button"
-                            onClick={() => handleReverseBatch(batch.id)}
+                            onClick={() => setReverseBatchTarget(batch)}
                             disabled={reverseSale.isPending}
                             className="inline-flex items-center gap-1 rounded-md border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
                           >
@@ -1462,7 +1495,7 @@ export function SalesPage() {
                       <td className="px-4 py-2.5 text-right">
                         <button
                           type="button"
-                          onClick={() => handleDeleteMapping(m.id)}
+                          onClick={() => setDeleteMappingTarget(m)}
                           disabled={deleteMapping.isPending}
                           className="rounded-md border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-600 hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
                         >
@@ -1523,6 +1556,90 @@ export function SalesPage() {
         }
         onSaved={handleQuickItemSaved}
         onClose={() => setQuickItemCtx(null)}
+      />
+
+      <ConfirmModal
+        open={confirmRefilterOpen}
+        title={t("confirm.refilterExcel.title")}
+        subject={
+          uploadedFile
+            ? `${uploadedFile.name}${dateFrom || dateTo ? ` (${dateFrom || "…"} — ${dateTo || "…"})` : ""}`
+            : undefined
+        }
+        details={[
+          t("confirm.refilterExcel.d1"),
+          t("confirm.refilterExcel.d2"),
+        ]}
+        confirmLabel={t("confirm.refilterExcel.confirmBtn")}
+        variant="warning"
+        isPending={previewExcel.isPending}
+        onConfirm={executeRefilterByDate}
+        onClose={() => setConfirmRefilterOpen(false)}
+      />
+
+      <ConfirmModal
+        open={confirmDupPostOpen && Boolean(previewMeta)}
+        title={t("confirm.duplicatePost.title")}
+        subject={
+          previewMeta
+            ? `${previewMeta.filename} · ${previewMeta.duplicate_receipt_count} / ${previewMeta.receipt_count} ${t("sales.receiptsCount").toLowerCase()}`
+            : undefined
+        }
+        details={[
+          t("confirm.duplicatePost.d1"),
+          t("confirm.duplicatePost.d2"),
+        ]}
+        confirmLabel={t("confirm.duplicatePost.confirmBtn")}
+        variant="warning"
+        isPending={createSale.isPending}
+        onConfirm={() => {
+          void submitSales(true);
+        }}
+        onClose={() => setConfirmDupPostOpen(false)}
+      />
+
+      <ConfirmModal
+        open={Boolean(reverseBatchTarget)}
+        title={t("confirm.reverseSale.title")}
+        subject={
+          reverseBatchTarget
+            ? `#${reverseBatchTarget.id} · ${formatDateTime(reverseBatchTarget.occurred_at, lang)} · ${formatMoney(reverseBatchTarget.total_revenue, settings, lang)}`
+            : undefined
+        }
+        details={[
+          t("confirm.reverseSale.d1"),
+          t("confirm.reverseSale.d2"),
+          t("confirm.reverseSale.d3"),
+          t("confirm.reverseSale.d4"),
+          t("confirm.reverseSale.d5"),
+        ]}
+        warningNote={t("confirm.oneWayReverseNote")}
+        confirmLabel={t("rcv.reverseBtn")}
+        variant="warning"
+        icon="reverse"
+        isPending={reverseSale.isPending}
+        onConfirm={handleConfirmReverseBatch}
+        onClose={() => setReverseBatchTarget(null)}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteMappingTarget)}
+        title={t("confirm.deleteMapping.title")}
+        subject={
+          deleteMappingTarget
+            ? `${deleteMappingTarget.pos_name} → ${deleteMappingTarget.target_name}`
+            : undefined
+        }
+        details={[
+          t("confirm.deleteMapping.d1"),
+          t("confirm.deleteMapping.d2"),
+        ]}
+        warningNote={t("confirm.permanentNote")}
+        confirmLabel={t("wh.deleteBtn")}
+        variant="danger"
+        isPending={deleteMapping.isPending}
+        onConfirm={handleConfirmDeleteMapping}
+        onClose={() => setDeleteMappingTarget(null)}
       />
     </div>
   );

@@ -6,14 +6,16 @@ import {
   useSuppliersPaged,
   useUpdateSupplier,
 } from "../lib/queries";
+import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
+import { ConfirmModal } from "../components/ConfirmModal";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
 import type { SortDir, Supplier } from "../types/api";
 
 export function SuppliersPage() {
-  const { t } = useT();
+  const { t, lang } = useT();
   const createSupplier = useCreateSupplier();
   const updateSupplier = useUpdateSupplier();
   const deleteSupplier = useDeleteSupplier();
@@ -92,14 +94,21 @@ export function SuppliersPage() {
     setNotes(sup.notes);
   };
 
-  const handleDelete = async (sup: Supplier) => {
-    if (!window.confirm(t("sup.confirmDelete"))) return;
+  const [deleteTarget, setDeleteTarget] = useState<Supplier | null>(null);
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
     try {
-      await deleteSupplier.mutateAsync(sup.id);
-      if (editingId === sup.id) resetForm();
+      await deleteSupplier.mutateAsync(deleteTarget.id);
+      if (editingId === deleteTarget.id) resetForm();
+      setDeleteTarget(null);
       pushToast(t("toast.deleted"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      setDeleteTarget(null);
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -269,9 +278,9 @@ export function SuppliersPage() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDelete(sup)}
+                            onClick={() => setDeleteTarget(sup)}
                             disabled={deleteSupplier.isPending}
-                            aria-label="Delete"
+                            aria-label={t("wh.deleteBtn")}
                             className="rounded-md border border-stone-200 p-1.5 text-stone-500 hover:bg-red-50 hover:text-red-700"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -300,6 +309,26 @@ export function SuppliersPage() {
           )}
         </div>
       </div>
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={t("confirm.deleteSupplier.title")}
+        subject={
+          deleteTarget
+            ? `${deleteTarget.name} (${t("sup.colReceipts")}: ${deleteTarget.receipts_count})`
+            : undefined
+        }
+        details={[
+          t("confirm.deleteSupplier.d1"),
+          t("confirm.deleteSupplier.d2"),
+        ]}
+        warningNote={t("confirm.permanentNote")}
+        confirmLabel={t("wh.deleteBtn")}
+        variant="danger"
+        isPending={deleteSupplier.isPending}
+        onConfirm={handleConfirmDelete}
+        onClose={() => setDeleteTarget(null)}
+      />
     </div>
   );
 }

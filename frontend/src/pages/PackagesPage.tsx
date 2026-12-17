@@ -9,8 +9,10 @@ import {
   useUpdatePackage,
 } from "../lib/queries";
 import { formatNumber } from "../lib/format";
+import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
+import { ConfirmModal } from "../components/ConfirmModal";
 import { SearchableItemSelect } from "../components/SearchableItemSelect";
 import { DecimalInput } from "../components/DecimalInput";
 import { PaginationBar, SortableTh } from "../components/TableControls";
@@ -141,14 +143,21 @@ export function PackagesPage() {
     setNotes(pkg.notes);
   };
 
-  const handleDelete = async (pkg: ItemPackage) => {
-    if (!window.confirm(t("pkg.confirmDelete"))) return;
+  const [deleteTarget, setDeleteTarget] = useState<ItemPackage | null>(null);
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
     try {
-      await deletePackage.mutateAsync(pkg.id);
-      if (editingId === pkg.id) resetForm();
+      await deletePackage.mutateAsync(deleteTarget.id);
+      if (editingId === deleteTarget.id) resetForm();
+      setDeleteTarget(null);
       pushToast(t("toast.deleted"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      setDeleteTarget(null);
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -355,7 +364,7 @@ export function PackagesPage() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDelete(pkg)}
+                            onClick={() => setDeleteTarget(pkg)}
                             disabled={deletePackage.isPending}
                             className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
                           >
@@ -387,6 +396,27 @@ export function PackagesPage() {
           )}
         </div>
       </div>
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={t("confirm.deletePackage.title")}
+        subject={
+          deleteTarget
+            ? `${deleteTarget.name} (${formatNumber(deleteTarget.quantity_in_base, lang)} ${unitLabel(deleteTarget.item_unit)}) — ${deleteTarget.item_name}`
+            : undefined
+        }
+        details={[
+          t("confirm.deletePackage.d1"),
+          t("confirm.deletePackage.d2"),
+          t("confirm.deletePackage.d3"),
+        ]}
+        warningNote={t("confirm.permanentNote")}
+        confirmLabel={t("wh.deleteBtn")}
+        variant="danger"
+        isPending={deletePackage.isPending}
+        onConfirm={handleConfirmDelete}
+        onClose={() => setDeleteTarget(null)}
+      />
     </div>
   );
 }

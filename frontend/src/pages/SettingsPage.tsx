@@ -6,8 +6,10 @@ import {
   useUpdateSettings,
   useUploadLogo,
 } from "../lib/queries";
+import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
+import { ConfirmModal } from "../components/ConfirmModal";
 import type { AppSettings, CurrencyPosition, LanguageCode } from "../types/api";
 
 const MAX_LOGO_BYTES = 2 * 1024 * 1024;
@@ -21,7 +23,7 @@ export function SettingsPage() {
 }
 
 function SettingsForm({ settings }: { settings?: AppSettings }) {
-  const { t } = useT();
+  const { t, lang } = useT();
   const updateSettings = useUpdateSettings();
   const uploadLogo = useUploadLogo();
   const deleteLogo = useDeleteLogo();
@@ -82,13 +84,19 @@ function SettingsForm({ settings }: { settings?: AppSettings }) {
     }
   };
 
-  const handleRemoveLogo = async () => {
-    if (!window.confirm(t("set.confirmRemoveLogo"))) return;
+  const [confirmRemoveLogo, setConfirmRemoveLogo] = useState(false);
+
+  const handleConfirmRemoveLogo = async () => {
     try {
       await deleteLogo.mutateAsync();
+      setConfirmRemoveLogo(false);
       pushToast(t("toast.logoRemoved"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      setConfirmRemoveLogo(false);
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -236,7 +244,7 @@ function SettingsForm({ settings }: { settings?: AppSettings }) {
                     <button
                       type="button"
                       disabled={deleteLogo.isPending}
-                      onClick={handleRemoveLogo}
+                      onClick={() => setConfirmRemoveLogo(true)}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -270,6 +278,18 @@ function SettingsForm({ settings }: { settings?: AppSettings }) {
           </div>
         </div>
       </div>
+
+      <ConfirmModal
+        open={confirmRemoveLogo}
+        title={t("confirm.removeLogo.title")}
+        details={[t("confirm.removeLogo.d1")]}
+        warningNote={t("confirm.removeLogo.note")}
+        confirmLabel={t("set.removeLogo")}
+        variant="danger"
+        isPending={deleteLogo.isPending}
+        onConfirm={handleConfirmRemoveLogo}
+        onClose={() => setConfirmRemoveLogo(false)}
+      />
     </div>
   );
 }

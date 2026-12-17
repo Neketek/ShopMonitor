@@ -19,7 +19,7 @@ from app.schemas import (
     SaleLineResponse,
 )
 from app.services.pos_parser import parse_sales_excel
-from app.services.stock import ensure_no_newer_stocktake
+from app.services.stock import ensure_no_newer_stocktake, fetch_reversal_timestamps
 
 SALES_SORT_COLUMNS: dict[str, str] = {
     "occurred_at": "occurred_at",
@@ -362,7 +362,10 @@ def delete_mapping(conn: sqlite3.Connection, mapping_id: int) -> None:
 
 
 def _build_batch_response(
-    conn: sqlite3.Connection, batch_row: sqlite3.Row, include_lines: bool = True
+    conn: sqlite3.Connection,
+    batch_row: sqlite3.Row,
+    include_lines: bool = True,
+    reversed_at: str | None = None,
 ) -> SaleBatchResponse:
     line_rows = conn.execute(
         "SELECT * FROM sales_lines WHERE batch_id = ? ORDER BY id ASC",
@@ -405,6 +408,7 @@ def _build_batch_response(
         gross_profit=round(rev - cogs, 2),
         note=batch_row["note"],
         is_reversed=bool(batch_row["is_reversed"]),
+        reversed_at=reversed_at,
         lines_count=len(line_rows),
         unmapped_count=unmapped,
         lines=lines,
@@ -657,7 +661,9 @@ def list_sales_batches(conn: sqlite3.Connection, limit: int = 50) -> list[SaleBa
         "SELECT * FROM sales_batches ORDER BY occurred_at DESC, id DESC LIMIT ?",
         (max(1, min(limit, 200)),),
     ).fetchall()
-    return [_build_batch_response(conn, r, include_lines=True) for r in rows]
+    rev_ids = [int(r["id"]) for r in rows if int(r["is_reversed"])]
+    rev_map = fetch_reversal_timestamps(conn, "sale_batch", rev_ids)
+    return [_build_batch_response(conn, r, include_lines=True, reversed_at=rev_map.get(int(r["id"]))) for r in rows]
 
 
 def list_sales_batches_paged(
@@ -686,8 +692,11 @@ def list_sales_batches_paged(
         (page_size, offset),
     ).fetchall()
 
+    rev_ids = [int(r["id"]) for r in rows if int(r["is_reversed"])]
+    rev_map = fetch_reversal_timestamps(conn, "sale_batch", rev_ids)
+
     return PaginatedResponse(
-        items=[_build_batch_response(conn, r, include_lines=True) for r in rows],
+        items=[_build_batch_response(conn, r, include_lines=True, reversed_at=rev_map.get(int(r["id"]))) for r in rows],
         total=total,
         page=page,
         page_size=page_size,
@@ -699,7 +708,10 @@ def get_sales_batch(conn: sqlite3.Connection, batch_id: int) -> SaleBatchRespons
     row = conn.execute("SELECT * FROM sales_batches WHERE id = ?", (batch_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Sales batch not found")
-    return _build_batch_response(conn, row, include_lines=True)
+    reversed_at = (
+        fetch_reversal_timestamps(conn, "sale_batch", [batch_id]).get(batch_id) if int(row["is_reversed"]) else None
+    )
+    return _build_batch_response(conn, row, include_lines=True, reversed_at=reversed_at)
 
 
 def reverse_sales_batch(conn: sqlite3.Connection, batch_id: int) -> SaleBatchResponse:
@@ -774,4 +786,5 @@ def reverse_sales_batch(conn: sqlite3.Connection, batch_id: int) -> SaleBatchRes
     conn.execute("DELETE FROM imported_fiscal_receipts WHERE batch_id = ?", (batch_id,))
 
     updated = conn.execute("SELECT * FROM sales_batches WHERE id = ?", (batch_id,)).fetchone()
-    return _build_batch_response(conn, updated, include_lines=True)
+    reversed_at = fetch_reversal_timestamps(conn, "sale_batch", [batch_id]).get(batch_id)
+    return _build_batch_response(conn, updated, include_lines=True, reversed_at=reversed_at)

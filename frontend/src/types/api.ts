@@ -245,6 +245,7 @@ export interface StockMovement {
   supplier_name: string | null;
   reason: string;
   is_reversed: boolean;
+  reversed_at: string | null;
   occurred_at: string;
   created_at: string;
 }
@@ -369,6 +370,7 @@ export interface SaleBatch {
   gross_profit: number;
   note: string;
   is_reversed: boolean;
+  reversed_at: string | null;
   lines_count: number;
   unmapped_count: number;
   lines: SaleLine[];
@@ -424,6 +426,7 @@ export interface Stocktake {
   items_counted: number;
   discrepancies_count: number;
   is_reversed: boolean;
+  reversed_at: string | null;
   lines: StocktakeLine[];
   created_at: string;
 }

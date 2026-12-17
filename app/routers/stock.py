@@ -25,6 +25,7 @@ def list_movements(
     item_id: int | None = Query(default=None, ge=1, le=MAX_SQLITE_INT),
     movement_type: MovementTypeFilter | None = Query(default=None),
     supplier_id: int | None = Query(default=None, ge=1, le=MAX_SQLITE_INT),
+    include_reversals: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> list[StockMovementResponse]:
     with db_session() as conn:
@@ -33,6 +34,7 @@ def list_movements(
             item_id=item_id,
             movement_type=movement_type,
             supplier_id=supplier_id,
+            include_reversals=include_reversals,
             limit=limit,
         )
 
@@ -46,6 +48,7 @@ def list_movements_paged(
     item_id: int | None = Query(default=None, ge=1, le=MAX_SQLITE_INT),
     movement_type: MovementTypeFilter | None = Query(default=None),
     supplier_id: int | None = Query(default=None, ge=1, le=MAX_SQLITE_INT),
+    include_reversals: bool = Query(default=False),
 ) -> PaginatedResponse[StockMovementResponse]:
     with db_session() as conn:
         return stock_service.list_movements_paged(
@@ -57,6 +60,7 @@ def list_movements_paged(
             item_id=item_id,
             movement_type=movement_type,
             supplier_id=supplier_id,
+            include_reversals=include_reversals,
         )
 
 

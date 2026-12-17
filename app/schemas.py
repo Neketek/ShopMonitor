@@ -375,6 +375,7 @@ class StockMovementResponse(BaseModel):
     supplier_name: str | None = None
     reason: str
     is_reversed: bool
+    reversed_at: str | None = None
     occurred_at: str
     created_at: str
 
@@ -550,6 +551,7 @@ class SaleBatchResponse(BaseModel):
     gross_profit: float
     note: str
     is_reversed: bool
+    reversed_at: str | None = None
     lines_count: int
     unmapped_count: int
     lines: list[SaleLineResponse] = Field(default_factory=list)
@@ -619,6 +621,7 @@ class StocktakeResponse(BaseModel):
     items_counted: int
     discrepancies_count: int
     is_reversed: bool
+    reversed_at: str | None = None
     lines: list[StocktakeLineResponse] = Field(default_factory=list)
     created_at: str
 

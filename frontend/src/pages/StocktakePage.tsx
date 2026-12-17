@@ -33,10 +33,11 @@ import {
 import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
+import { ConfirmModal } from "../components/ConfirmModal";
 import { DecimalInput } from "../components/DecimalInput";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
-import type { Item, ItemType, SortDir, StocktakeLineInput } from "../types/api";
+import type { Item, ItemType, SortDir, Stocktake, StocktakeLineInput } from "../types/api";
 
 type StocktakeTab = "new" | "history" | "report";
 
@@ -397,8 +398,19 @@ export function StocktakePage() {
     }
   };
 
-  const handleDeleteZeroPackage = async (itemId: number, pkgId: number, pkgName: string) => {
-    if (!window.confirm(`${pkgName} — ${t("pkg.confirmDelete")}`)) return;
+  const [deletePkgTarget, setDeletePkgTarget] = useState<{
+    itemId: number;
+    itemName: string;
+    itemUnit: string;
+    pkgId: number;
+    pkgName: string;
+    qtyInBase: number;
+  } | null>(null);
+  const [reverseTarget, setReverseTarget] = useState<Stocktake | null>(null);
+
+  const handleConfirmDeleteZeroPackage = async () => {
+    if (!deletePkgTarget) return;
+    const { itemId, pkgId } = deletePkgTarget;
     try {
       await deletePackage.mutateAsync(pkgId);
       setDrafts((prev) => {
@@ -408,8 +420,10 @@ export function StocktakePage() {
         delete nextPacks[pkgId];
         return { ...prev, [itemId]: { ...cur, packs: nextPacks } };
       });
+      setDeletePkgTarget(null);
       pushToast(t("toast.deleted"), "success");
     } catch (err) {
+      setDeletePkgTarget(null);
       pushToast(
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
@@ -417,12 +431,14 @@ export function StocktakePage() {
     }
   };
 
-  const handleReverse = async (id: number) => {
-    if (!window.confirm(t("st.confirmReverse"))) return;
+  const handleConfirmReverse = async () => {
+    if (!reverseTarget) return;
     try {
-      await reverseStocktake.mutateAsync(id);
+      await reverseStocktake.mutateAsync(reverseTarget.id);
+      setReverseTarget(null);
       pushToast(t("toast.reversed"), "success");
     } catch (err) {
+      setReverseTarget(null);
       pushToast(
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
@@ -901,11 +917,14 @@ export function StocktakePage() {
                                                 type="button"
                                                 disabled={deletePackage.isPending}
                                                 onClick={() =>
-                                                  handleDeleteZeroPackage(
-                                                    item.id,
-                                                    pkg.id,
-                                                    pkg.name,
-                                                  )
+                                                  setDeletePkgTarget({
+                                                    itemId: item.id,
+                                                    itemName: item.name,
+                                                    itemUnit: item.unit,
+                                                    pkgId: pkg.id,
+                                                    pkgName: pkg.name,
+                                                    qtyInBase: pkg.quantity_in_base,
+                                                  })
                                                 }
                                                 className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-40"
                                               >
@@ -1200,13 +1219,14 @@ export function StocktakePage() {
                           <ChevronRight className="h-4 w-4 text-stone-400" />
                         )}
                         <div>
-                          <div className="flex items-center gap-2 font-semibold text-stone-900">
+                          <div className="flex flex-wrap items-center gap-2 font-semibold text-stone-900">
                             <span>
                               #{st.id} · {formatDateTime(st.counted_at, lang)}
                             </span>
                             {st.is_reversed && (
                               <span className="rounded-full bg-red-50 px-2 py-0.5 text-[11px] font-semibold text-red-700">
                                 {t("rcv.reversedBadge")}
+                                {st.reversed_at ? ` · ${formatDateTime(st.reversed_at, lang)}` : ""}
                               </span>
                             )}
                           </div>
@@ -1249,7 +1269,7 @@ export function StocktakePage() {
                         {!st.is_reversed && (
                           <button
                             type="button"
-                            onClick={() => handleReverse(st.id)}
+                            onClick={() => setReverseTarget(st)}
                             disabled={reverseStocktake.isPending}
                             className="inline-flex items-center gap-1 rounded-md border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
                           >
@@ -1469,6 +1489,50 @@ export function StocktakePage() {
           )}
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(deletePkgTarget)}
+        title={t("confirm.deletePackage.title")}
+        subject={
+          deletePkgTarget
+            ? `${deletePkgTarget.pkgName} (${formatNumber(deletePkgTarget.qtyInBase, lang)} ${unitLabel(deletePkgTarget.itemUnit)}) — ${deletePkgTarget.itemName}`
+            : undefined
+        }
+        details={[
+          t("confirm.deletePackage.d1"),
+          t("confirm.deletePackage.d2"),
+          t("confirm.deletePackage.d3"),
+        ]}
+        warningNote={t("confirm.permanentNote")}
+        confirmLabel={t("wh.deleteBtn")}
+        variant="danger"
+        isPending={deletePackage.isPending}
+        onConfirm={handleConfirmDeleteZeroPackage}
+        onClose={() => setDeletePkgTarget(null)}
+      />
+
+      <ConfirmModal
+        open={Boolean(reverseTarget)}
+        title={t("confirm.reverseStocktake.title")}
+        subject={
+          reverseTarget
+            ? `#${reverseTarget.id} · ${formatDateTime(reverseTarget.counted_at, lang)} · ${reverseTarget.items_counted} ${t("st.itemsLabel")}`
+            : undefined
+        }
+        details={[
+          t("confirm.reverseStocktake.d1"),
+          t("confirm.reverseStocktake.d2"),
+          t("confirm.reverseStocktake.d3"),
+          t("confirm.reverseStocktake.d4"),
+        ]}
+        warningNote={t("confirm.oneWayReverseNote")}
+        confirmLabel={t("rcv.reverseBtn")}
+        variant="warning"
+        icon="reverse"
+        isPending={reverseStocktake.isPending}
+        onConfirm={handleConfirmReverse}
+        onClose={() => setReverseTarget(null)}
+      />
     </div>
   );
 }

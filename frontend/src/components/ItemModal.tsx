@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Boxes, Calculator, Plus, Trash2 } from "lucide-react";
 import { Modal } from "./Modal";
+import { ConfirmModal } from "./ConfirmModal";
 import { CategorySelectWithCreate } from "./CategorySelectWithCreate";
 import { DecimalInput } from "./DecimalInput";
 import {
@@ -295,13 +296,17 @@ function ItemModalForm({
     }
   };
 
-  const handleDelete = async () => {
-    if (!effectiveItem || !window.confirm(t("common.confirmDelete"))) return;
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+
+  const handleConfirmDelete = async () => {
+    if (!effectiveItem) return;
     try {
       await deleteItem.mutateAsync(effectiveItem.id);
+      setConfirmDeleteOpen(false);
       pushToast(t("toast.deleted"), "success");
       onClose();
     } catch (err) {
+      setConfirmDeleteOpen(false);
       pushToast(
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
@@ -317,11 +322,12 @@ function ItemModalForm({
     deletePackage.isPending;
 
   return (
-    <Modal
-      open={open}
-      title={isEdit ? t("itemModal.editTitle") : t("itemModal.createTitle")}
-      onClose={onClose}
-    >
+    <>
+      <Modal
+        open={open}
+        title={isEdit ? t("itemModal.editTitle") : t("itemModal.createTitle")}
+        onClose={onClose}
+      >
       <form noValidate onSubmit={handleSubmit} className="space-y-4">
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           <div className="sm:col-span-2">
@@ -626,7 +632,7 @@ function ItemModalForm({
           {isEdit && (
             <button
               type="button"
-              onClick={handleDelete}
+              onClick={() => setConfirmDeleteOpen(true)}
               disabled={isPending}
               className="mr-auto rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
             >
@@ -649,6 +655,27 @@ function ItemModalForm({
           </button>
         </div>
       </form>
-    </Modal>
+      </Modal>
+      <ConfirmModal
+        open={confirmDeleteOpen && Boolean(effectiveItem)}
+        title={t("confirm.deleteItem.title")}
+        subject={
+          effectiveItem
+            ? `${effectiveItem.name} (${unitLabel(effectiveItem.unit)})`
+            : undefined
+        }
+        details={[
+          t("confirm.deleteItem.d1"),
+          t("confirm.deleteItem.d2"),
+          t("confirm.deleteItem.d3"),
+        ]}
+        warningNote={t("confirm.permanentNote")}
+        confirmLabel={t("wh.deleteBtn")}
+        variant="danger"
+        isPending={deleteItem.isPending}
+        onConfirm={handleConfirmDelete}
+        onClose={() => setConfirmDeleteOpen(false)}
+      />
+    </>
   );
 }

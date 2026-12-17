@@ -300,11 +300,19 @@ export const api = {
   deleteRecipe: (id: number) =>
     request<void>(`/api/recipes/${id}`, { method: "DELETE" }),
 
-  listMovements: (params: { limit?: number; movement_type?: string; supplier_id?: number } = {}) => {
+  listMovements: (
+    params: {
+      limit?: number;
+      movement_type?: string;
+      supplier_id?: number;
+      include_reversals?: boolean;
+    } = {},
+  ) => {
     const qs = new URLSearchParams();
     qs.set("limit", String(params.limit ?? 100));
     if (params.movement_type) qs.set("movement_type", params.movement_type);
     if (params.supplier_id != null) qs.set("supplier_id", String(params.supplier_id));
+    if (params.include_reversals) qs.set("include_reversals", "true");
     return request<StockMovement[]>(`/api/stock/movements?${qs}`);
   },
   listMovementsPaged: (params: {
@@ -315,6 +323,7 @@ export const api = {
     item_id?: number;
     movement_type?: string;
     supplier_id?: number;
+    include_reversals?: boolean;
   }) => {
     const qs = new URLSearchParams({
       page: String(params.page),
@@ -325,6 +334,7 @@ export const api = {
     if (params.item_id != null) qs.set("item_id", String(params.item_id));
     if (params.movement_type) qs.set("movement_type", params.movement_type);
     if (params.supplier_id != null) qs.set("supplier_id", String(params.supplier_id));
+    if (params.include_reversals) qs.set("include_reversals", "true");
     return request<PaginatedResponse<StockMovement>>(
       `/api/stock/movements/paged?${qs}`,
     );

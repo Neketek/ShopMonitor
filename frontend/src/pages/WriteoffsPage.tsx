@@ -17,11 +17,12 @@ import {
 import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
+import { ConfirmModal } from "../components/ConfirmModal";
 import { DecimalInput } from "../components/DecimalInput";
 import { SearchableItemSelect } from "../components/SearchableItemSelect";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
-import type { SortDir } from "../types/api";
+import type { SortDir, StockMovement } from "../types/api";
 
 interface WriteoffDraftLine {
   key: number;
@@ -199,12 +200,16 @@ export function WriteoffsPage() {
     }
   };
 
-  const handleReverse = async (id: number) => {
-    if (!window.confirm(t("wo.confirmReverse"))) return;
+  const [reverseTarget, setReverseTarget] = useState<StockMovement | null>(null);
+
+  const handleConfirmReverse = async () => {
+    if (!reverseTarget) return;
     try {
-      await reverseMovement.mutateAsync(id);
+      await reverseMovement.mutateAsync(reverseTarget.id);
+      setReverseTarget(null);
       pushToast(t("toast.reversed"), "success");
     } catch (err) {
+      setReverseTarget(null);
       pushToast(
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
@@ -480,12 +485,15 @@ export function WriteoffsPage() {
                       {formatDateTime(m.occurred_at, lang)}
                     </td>
                     <td className="px-4 py-3 font-medium text-stone-900">
-                      {m.item_name}
-                      {m.is_reversed && (
-                        <span className="ml-2 rounded-full bg-stone-100 px-2 py-0.5 text-[11px] font-medium text-stone-500">
-                          {t("rcv.reversedBadge")}
-                        </span>
-                      )}
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span>{m.item_name}</span>
+                        {m.is_reversed && (
+                          <span className="rounded-full bg-red-50 px-2 py-0.5 text-[11px] font-semibold text-red-700">
+                            {t("rcv.reversedBadge")}
+                            {m.reversed_at ? ` · ${formatDateTime(m.reversed_at, lang)}` : ""}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap text-red-700">
                       <div>
@@ -536,7 +544,7 @@ export function WriteoffsPage() {
                       {!m.is_reversed && (
                         <button
                           type="button"
-                          onClick={() => handleReverse(m.id)}
+                          onClick={() => setReverseTarget(m)}
                           disabled={reverseMovement.isPending}
                           className="inline-flex items-center gap-1 rounded-md border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-100"
                         >
@@ -566,6 +574,29 @@ export function WriteoffsPage() {
           />
         )}
       </div>
+
+      <ConfirmModal
+        open={Boolean(reverseTarget)}
+        title={t("confirm.reverseWriteoff.title")}
+        subject={
+          reverseTarget
+            ? `${reverseTarget.item_name} · ${formatNumber(reverseTarget.quantity_delta, lang)} ${unitLabel(reverseTarget.item_unit)} · ${formatMoney(reverseTarget.total_cost, settings, lang)} · ${formatDateTime(reverseTarget.occurred_at, lang)}`
+            : undefined
+        }
+        details={[
+          t("confirm.reverseWriteoff.d1"),
+          t("confirm.reverseWriteoff.d2"),
+          t("confirm.reverseWriteoff.d3"),
+          t("confirm.reverseWriteoff.d4"),
+        ]}
+        warningNote={t("confirm.oneWayReverseNote")}
+        confirmLabel={t("rcv.reverseBtn")}
+        variant="warning"
+        icon="reverse"
+        isPending={reverseMovement.isPending}
+        onConfirm={handleConfirmReverse}
+        onClose={() => setReverseTarget(null)}
+      />
     </div>
   );
 }

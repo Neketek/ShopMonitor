@@ -17,6 +17,7 @@ import { formatMoney, formatNumber, safeFiniteNumber } from "../lib/format";
 import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
+import { ConfirmModal } from "../components/ConfirmModal";
 import { DecimalInput } from "../components/DecimalInput";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
@@ -171,6 +172,51 @@ export function FinancesPage() {
     setRevNote("");
   };
 
+  const [pendingRevConfirm, setPendingRevConfirm] = useState<{
+    kind: "overwrite" | "zero";
+    payload: {
+      revenue_date: string;
+      cash_amount: number;
+      card_amount: number;
+      receipts_count: number;
+      note: string;
+    };
+  } | null>(null);
+  const [deleteRevTarget, setDeleteRevTarget] = useState<DailyRevenue | null>(null);
+  const [deleteExpTarget, setDeleteExpTarget] = useState<OperatingExpense | null>(null);
+
+  const submitRevenuePayload = async (payload: {
+    revenue_date: string;
+    cash_amount: number;
+    card_amount: number;
+    receipts_count: number;
+    note: string;
+  }) => {
+    try {
+      if (editingRevId !== null) {
+        await updateRevenue.mutateAsync({ id: editingRevId, body: payload });
+      } else {
+        await upsertRevenue.mutateAsync(payload);
+      }
+      setPendingRevConfirm(null);
+      const entryMonth = payload.revenue_date.slice(0, 7);
+      if (isValidMonthStr(entryMonth) && entryMonth !== month) {
+        setMonth(entryMonth);
+        setMonthInput(entryMonth);
+        setRevPage(1);
+        setExpPage(1);
+      }
+      resetRevenueForm();
+      pushToast(t("toast.saved"), "success");
+    } catch (err) {
+      setPendingRevConfirm(null);
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
+    }
+  };
+
   const handleSaveRevenue = async (e: FormEvent) => {
     e.preventDefault();
     if (isCheckingDup || upsertRevenue.isPending || updateRevenue.isPending) {
@@ -195,6 +241,13 @@ export function FinancesPage() {
       pushToast(t("val.nonNegativeInteger"), "error");
       return;
     }
+    const payload = {
+      revenue_date: revDate,
+      cash_amount: cash,
+      card_amount: card,
+      receipts_count: receipts,
+      note: revNote.trim(),
+    };
     if (editingRevId === null) {
       let existsForDate = revenues.some((r) => r.revenue_date === revDate);
       if (!existsForDate && editingRevDate !== revDate) {
@@ -209,51 +262,18 @@ export function FinancesPage() {
         }
       }
       if (existsForDate) {
-        if (
-          !window.confirm(
-            t("fin.confirmOverwriteRevenue").replace("{date}", revDate),
-          )
-        ) {
-          return;
-        }
-      } else if (cash === 0 && card === 0) {
-        if (!window.confirm(t("fin.confirmZeroRevenue").replace("{date}", revDate))) {
-          return;
-        }
-      }
-    } else if (cash === 0 && card === 0) {
-      if (!window.confirm(t("fin.confirmZeroRevenue").replace("{date}", revDate))) {
+        setPendingRevConfirm({ kind: "overwrite", payload });
         return;
       }
-    }
-    try {
-      const payload = {
-        revenue_date: revDate,
-        cash_amount: cash,
-        card_amount: card,
-        receipts_count: receipts,
-        note: revNote.trim(),
-      };
-      if (editingRevId !== null) {
-        await updateRevenue.mutateAsync({ id: editingRevId, body: payload });
-      } else {
-        await upsertRevenue.mutateAsync(payload);
+      if (cash === 0 && card === 0) {
+        setPendingRevConfirm({ kind: "zero", payload });
+        return;
       }
-      const entryMonth = revDate.slice(0, 7);
-      if (isValidMonthStr(entryMonth) && entryMonth !== month) {
-        setMonth(entryMonth);
-        setMonthInput(entryMonth);
-        setRevPage(1);
-        setExpPage(1);
-      }
-      resetRevenueForm();
-      pushToast(t("toast.saved"), "success");
-    } catch (err) {
-      pushToast(
-        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
-        "error",
-      );
+    } else if (cash === 0 && card === 0) {
+      setPendingRevConfirm({ kind: "zero", payload });
+      return;
     }
+    await submitRevenuePayload(payload);
   };
 
   const handleEditRevenue = (rev: DailyRevenue) => {
@@ -266,15 +286,17 @@ export function FinancesPage() {
     setRevNote(rev.note);
   };
 
-  const handleDeleteRevenue = async (id: number) => {
-    if (!window.confirm(t("common.confirmDelete"))) return;
+  const handleConfirmDeleteRevenue = async () => {
+    if (!deleteRevTarget) return;
     try {
-      await deleteRevenue.mutateAsync(id);
-      if (editingRevId === id) {
+      await deleteRevenue.mutateAsync(deleteRevTarget.id);
+      if (editingRevId === deleteRevTarget.id) {
         resetRevenueForm();
       }
+      setDeleteRevTarget(null);
       pushToast(t("toast.deleted"), "success");
     } catch (err) {
+      setDeleteRevTarget(null);
       pushToast(
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
@@ -354,13 +376,15 @@ export function FinancesPage() {
     setExpNote(exp.note);
   };
 
-  const handleDeleteExpense = async (id: number) => {
-    if (!window.confirm(t("common.confirmDelete"))) return;
+  const handleConfirmDeleteExpense = async () => {
+    if (!deleteExpTarget) return;
     try {
-      await deleteExpense.mutateAsync(id);
-      if (editingExpId === id) resetExpenseForm();
+      await deleteExpense.mutateAsync(deleteExpTarget.id);
+      if (editingExpId === deleteExpTarget.id) resetExpenseForm();
+      setDeleteExpTarget(null);
       pushToast(t("toast.deleted"), "success");
     } catch (err) {
+      setDeleteExpTarget(null);
       pushToast(
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
@@ -704,9 +728,9 @@ export function FinancesPage() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleDeleteRevenue(r.id)}
+                              onClick={() => setDeleteRevTarget(r)}
                               disabled={deleteRevenue.isPending}
-                              aria-label="Delete"
+                              aria-label={t("wh.deleteBtn")}
                               className="rounded-md border border-stone-200 p-1.5 text-stone-500 hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -965,9 +989,9 @@ export function FinancesPage() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleDeleteExpense(exp.id)}
+                              onClick={() => setDeleteExpTarget(exp)}
                               disabled={deleteExpense.isPending}
-                              aria-label="Delete"
+                              aria-label={t("wh.deleteBtn")}
                               className="rounded-md border border-stone-200 p-1.5 text-stone-500 hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -997,6 +1021,86 @@ export function FinancesPage() {
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(pendingRevConfirm)}
+        title={
+          pendingRevConfirm?.kind === "overwrite"
+            ? t("confirm.overwriteRevenue.title")
+            : t("confirm.zeroRevenue.title")
+        }
+        subject={
+          pendingRevConfirm
+            ? `${pendingRevConfirm.payload.revenue_date} · ${formatMoney(
+                pendingRevConfirm.payload.cash_amount + pendingRevConfirm.payload.card_amount,
+                settings,
+                lang,
+              )}`
+            : undefined
+        }
+        details={
+          pendingRevConfirm?.kind === "overwrite"
+            ? [
+                t("confirm.overwriteRevenue.d1"),
+                t("confirm.overwriteRevenue.d2"),
+              ]
+            : [t("confirm.zeroRevenue.d1"), t("confirm.zeroRevenue.d2")]
+        }
+        confirmLabel={
+          pendingRevConfirm?.kind === "overwrite"
+            ? t("confirm.overwriteRevenue.confirmBtn")
+            : t("confirm.zeroRevenue.confirmBtn")
+        }
+        variant="warning"
+        isPending={upsertRevenue.isPending || updateRevenue.isPending}
+        onConfirm={() => {
+          if (pendingRevConfirm) {
+            void submitRevenuePayload(pendingRevConfirm.payload);
+          }
+        }}
+        onClose={() => setPendingRevConfirm(null)}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteRevTarget)}
+        title={t("confirm.deleteRevenue.title")}
+        subject={
+          deleteRevTarget
+            ? `${deleteRevTarget.revenue_date} · ${formatMoney(deleteRevTarget.total_amount, settings, lang)}`
+            : undefined
+        }
+        details={[
+          t("confirm.deleteRevenue.d1"),
+          t("confirm.deleteRevenue.d2"),
+          t("confirm.deleteRevenue.d3"),
+        ]}
+        warningNote={t("confirm.permanentNote")}
+        confirmLabel={t("wh.deleteBtn")}
+        variant="danger"
+        isPending={deleteRevenue.isPending}
+        onConfirm={handleConfirmDeleteRevenue}
+        onClose={() => setDeleteRevTarget(null)}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteExpTarget)}
+        title={t("confirm.deleteExpense.title")}
+        subject={
+          deleteExpTarget
+            ? `${deleteExpTarget.title} · ${deleteExpTarget.expense_date} · ${formatMoney(deleteExpTarget.amount, settings, lang)}`
+            : undefined
+        }
+        details={[
+          t("confirm.deleteExpense.d1"),
+          t("confirm.deleteExpense.d2"),
+        ]}
+        warningNote={t("confirm.permanentNote")}
+        confirmLabel={t("wh.deleteBtn")}
+        variant="danger"
+        isPending={deleteExpense.isPending}
+        onConfirm={handleConfirmDeleteExpense}
+        onClose={() => setDeleteExpTarget(null)}
+      />
     </div>
   );
 }

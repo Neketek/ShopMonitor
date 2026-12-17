@@ -216,13 +216,14 @@ export function DashboardPage() {
                     }`}
                   >
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                         <span className="truncate text-sm font-medium text-stone-900">
                           {m.item_name}
                         </span>
                         {m.is_reversed && (
-                          <span className="rounded-full bg-stone-100 px-2 py-0.5 text-[11px] font-medium text-stone-500">
+                          <span className="shrink-0 rounded-full bg-red-50 px-2 py-0.5 text-[11px] font-semibold text-red-700">
                             {t("rcv.reversedBadge")}
+                            {m.reversed_at ? ` · ${formatDateTime(m.reversed_at, lang)}` : ""}
                           </span>
                         )}
                       </div>

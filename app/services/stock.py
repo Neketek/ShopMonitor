@@ -32,7 +32,7 @@ def _ensure_finite_cost(value: float, label: str = "Amount") -> float:
     return value
 
 
-def _row_to_movement(row: sqlite3.Row) -> StockMovementResponse:
+def _row_to_movement(row: sqlite3.Row, reversed_at: str | None = None) -> StockMovementResponse:
     return StockMovementResponse(
         id=row["id"],
         item_id=row["item_id"],
@@ -55,9 +55,66 @@ def _row_to_movement(row: sqlite3.Row) -> StockMovementResponse:
         supplier_name=row["supplier_name"],
         reason=row["reason"],
         is_reversed=bool(row["is_reversed"]),
+        reversed_at=reversed_at,
         occurred_at=row["occurred_at"],
         created_at=row["created_at"],
     )
+
+
+def fetch_reversal_timestamps(
+    conn: sqlite3.Connection,
+    ref_type: str,
+    ref_ids: list[int],
+) -> dict[int, str]:
+    """Batch-lookup reversal timestamps for a given reference_type using idx_stock_movements_ref."""
+    unique_ids = list(dict.fromkeys(ref_ids))
+    if not unique_ids:
+        return {}
+    placeholders = ",".join("?" for _ in unique_ids)
+    rows = conn.execute(
+        f"""
+        SELECT reference_id, MAX(occurred_at) AS reversed_at
+        FROM stock_movements
+        WHERE reference_type = ?
+          AND reference_id IN ({placeholders})
+          AND movement_type = 'reversal'
+        GROUP BY reference_id
+        """,
+        [ref_type, *unique_ids],
+    ).fetchall()
+    return {int(r["reference_id"]): str(r["reversed_at"]) for r in rows if r["reversed_at"] is not None}
+
+
+def _rows_to_movements(
+    conn: sqlite3.Connection,
+    rows: list[sqlite3.Row],
+) -> list[StockMovementResponse]:
+    refs_by_type: dict[str, list[int]] = {}
+    row_keys: list[tuple[str, int] | None] = []
+    for r in rows:
+        if not int(r["is_reversed"]):
+            row_keys.append(None)
+            continue
+        mtype = r["movement_type"]
+        if mtype in ("receipt", "writeoff"):
+            key: tuple[str, int] | None = (mtype, int(r["id"]))
+        elif r["reference_type"] and r["reference_id"] is not None:
+            key = (str(r["reference_type"]), int(r["reference_id"]))
+        else:
+            key = None
+        row_keys.append(key)
+        if key is not None:
+            refs_by_type.setdefault(key[0], []).append(key[1])
+
+    lookup: dict[tuple[str, int], str] = {}
+    for ref_type, ref_ids in refs_by_type.items():
+        for ref_id, ts in fetch_reversal_timestamps(conn, ref_type, ref_ids).items():
+            lookup[(ref_type, ref_id)] = ts
+
+    return [
+        _row_to_movement(r, reversed_at=lookup.get(key) if key is not None else None)
+        for r, key in zip(rows, row_keys, strict=True)
+    ]
 
 
 def list_movements(
@@ -65,6 +122,7 @@ def list_movements(
     item_id: int | None = None,
     movement_type: str | None = None,
     supplier_id: int | None = None,
+    include_reversals: bool = False,
     limit: int = 100,
 ) -> list[StockMovementResponse]:
     clauses: list[str] = []
@@ -76,6 +134,8 @@ def list_movements(
     if movement_type:
         clauses.append("m.movement_type = ?")
         params.append(movement_type)
+    elif not include_reversals:
+        clauses.append("m.movement_type != 'reversal'")
     if supplier_id is not None:
         clauses.append("m.supplier_id = ?")
         params.append(supplier_id)
@@ -97,7 +157,7 @@ def list_movements(
         params,
     ).fetchall()
 
-    return [_row_to_movement(r) for r in rows]
+    return _rows_to_movements(conn, rows)
 
 
 def list_movements_paged(
@@ -109,6 +169,7 @@ def list_movements_paged(
     item_id: int | None = None,
     movement_type: str | None = None,
     supplier_id: int | None = None,
+    include_reversals: bool = False,
 ) -> PaginatedResponse[StockMovementResponse]:
     clauses: list[str] = []
     params: list[object] = []
@@ -119,6 +180,8 @@ def list_movements_paged(
     if movement_type:
         clauses.append("m.movement_type = ?")
         params.append(movement_type)
+    elif not include_reversals:
+        clauses.append("m.movement_type != 'reversal'")
     if supplier_id is not None:
         clauses.append("m.supplier_id = ?")
         params.append(supplier_id)
@@ -154,7 +217,7 @@ def list_movements_paged(
     ).fetchall()
 
     return PaginatedResponse(
-        items=[_row_to_movement(r) for r in rows],
+        items=_rows_to_movements(conn, rows),
         total=total,
         page=page,
         page_size=page_size,

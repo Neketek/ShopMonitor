@@ -1440,3 +1440,149 @@ def test_round3_accounting_ledger_parser_and_logo_integrity(client: TestClient) 
     )
     assert r_note.status_code == 201
     assert r_note.json()[0]["reason"] == "Legacy Note Preserved"
+
+
+def test_reversals_hidden_by_default_and_reversed_at_attached(client: TestClient) -> None:
+    """Standalone reversal rows are hidden by default while reversed_at is attached to canceled entries."""
+    beans = client.post(
+        "/api/items",
+        json={
+            "name": "Reversal Test Beans",
+            "item_type": "ingredient",
+            "unit": "g",
+            "current_stock": 500.0,
+            "purchase_price": 0.05,
+        },
+    ).json()
+    recipe = client.post(
+        "/api/recipes",
+        json={
+            "name": "Reversal Test Espresso",
+            "sale_price": 3.0,
+            "ingredients": [{"item_id": beans["id"], "quantity": 20.0}],
+        },
+    ).json()
+
+    # 1. Create and reverse a receipt, write-off, sales batch, and stocktake (plus an active receipt)
+    rcpt_rev = client.post(
+        "/api/stock/receipts",
+        json={"lines": [{"item_id": beans["id"], "quantity": 200.0, "unit_cost": 0.06}]},
+    ).json()[0]
+    rcpt_active = client.post(
+        "/api/stock/receipts",
+        json={"lines": [{"item_id": beans["id"], "quantity": 100.0, "unit_cost": 0.06}]},
+    ).json()[0]
+    wo_rev = client.post(
+        "/api/stock/writeoffs",
+        json={"lines": [{"item_id": beans["id"], "quantity": 50.0, "reason": "Spill"}]},
+    ).json()[0]
+    sale_rev = client.post(
+        "/api/sales",
+        json={
+            "source": "manual",
+            "lines": [
+                {
+                    "pos_name": "Reversal Test Espresso",
+                    "quantity": 2,
+                    "unit_price": 3.0,
+                    "target_type": "recipe",
+                    "target_id": recipe["id"],
+                }
+            ],
+        },
+    ).json()
+    sale_unmapped = client.post(
+        "/api/sales",
+        json={
+            "source": "manual",
+            "lines": [{"pos_name": "Unmapped Promo", "quantity": 1, "unit_price": 1.0}],
+        },
+    ).json()
+    st_rev = client.post(
+        "/api/inventory/stocktakes",
+        json={"lines": [{"item_id": beans["id"], "actual_qty": 700.0}]},
+    ).json()
+    st_zero = client.post(
+        "/api/inventory/stocktakes",
+        json={"lines": [{"item_id": beans["id"], "actual_qty": 700.0}]},
+    ).json()
+
+    # Reverse stocktakes newest-first, then sales, write-off, and receipt
+    st_zero_rev_resp = client.post(f"/api/inventory/stocktakes/{st_zero['id']}/reverse")
+    assert st_zero_rev_resp.status_code == 200
+    assert st_zero_rev_resp.json()["is_reversed"] is True
+    assert st_zero_rev_resp.json()["reversed_at"] is None  # zero-diff stocktake created no ledger rows
+
+    st_rev_resp = client.post(f"/api/inventory/stocktakes/{st_rev['id']}/reverse")
+    assert st_rev_resp.status_code == 200
+    st_reversed_at = st_rev_resp.json()["reversed_at"]
+    assert st_reversed_at is not None
+
+    sale_unmapped_rev = client.post(f"/api/sales/{sale_unmapped['id']}/reverse")
+    assert sale_unmapped_rev.status_code == 200
+    assert sale_unmapped_rev.json()["is_reversed"] is True
+    assert sale_unmapped_rev.json()["reversed_at"] is None
+
+    sale_rev_resp = client.post(f"/api/sales/{sale_rev['id']}/reverse")
+    assert sale_rev_resp.status_code == 200
+    sale_reversed_at = sale_rev_resp.json()["reversed_at"]
+    assert sale_reversed_at is not None
+
+    wo_rev_resp = client.post(f"/api/stock/movements/{wo_rev['id']}/reverse")
+    assert wo_rev_resp.status_code == 200
+    wo_reversed_at = wo_rev_resp.json()["occurred_at"]
+
+    rcpt_rev_resp = client.post(f"/api/stock/movements/{rcpt_rev['id']}/reverse")
+    assert rcpt_rev_resp.status_code == 200
+    rcpt_reversed_at = rcpt_rev_resp.json()["occurred_at"]
+
+    # 2. Default movement lists hide standalone reversal rows and attach reversed_at
+    mvs_default = client.get("/api/stock/movements", params={"item_id": beans["id"]}).json()
+    assert all(m["movement_type"] != "reversal" for m in mvs_default)
+
+    mvs_paged = client.get(
+        "/api/stock/movements/paged",
+        params={"item_id": beans["id"], "page": 1, "page_size": 50},
+    ).json()
+    assert mvs_paged["total"] == len(mvs_default)
+    assert all(m["movement_type"] != "reversal" for m in mvs_paged["items"])
+
+    by_id = {m["id"]: m for m in mvs_paged["items"]}
+    assert by_id[rcpt_rev["id"]]["is_reversed"] is True
+    assert by_id[rcpt_rev["id"]]["reversed_at"] == rcpt_reversed_at
+    assert by_id[rcpt_active["id"]]["is_reversed"] is False
+    assert by_id[rcpt_active["id"]]["reversed_at"] is None
+    assert by_id[wo_rev["id"]]["is_reversed"] is True
+    assert by_id[wo_rev["id"]]["reversed_at"] == wo_reversed_at
+
+    sale_mov = next(m for m in mvs_paged["items"] if m["movement_type"] == "sale")
+    assert sale_mov["is_reversed"] is True
+    assert sale_mov["reversed_at"] == sale_reversed_at
+
+    st_mov = next(m for m in mvs_paged["items"] if m["movement_type"] == "inventory_adjust")
+    assert st_mov["is_reversed"] is True
+    assert st_mov["reversed_at"] == st_reversed_at
+
+    # 3. Explicit include_reversals=true and movement_type=reversal still expose immutable ledger entries
+    mvs_with_rev = client.get(
+        "/api/stock/movements",
+        params={"item_id": beans["id"], "include_reversals": True},
+    ).json()
+    rev_only = client.get(
+        "/api/stock/movements",
+        params={"item_id": beans["id"], "movement_type": "reversal"},
+    ).json()
+    assert len(rev_only) == 4
+    assert len(mvs_with_rev) == len(mvs_default) + 4
+
+    # 4. Sales and stocktakes list/paged/detail endpoints also attach reversed_at
+    sales_paged = client.get("/api/sales/paged", params={"page": 1, "page_size": 20}).json()["items"]
+    sales_by_id = {b["id"]: b for b in sales_paged}
+    assert sales_by_id[sale_rev["id"]]["reversed_at"] == sale_reversed_at
+    assert sales_by_id[sale_unmapped["id"]]["reversed_at"] is None
+    assert client.get(f"/api/sales/{sale_rev['id']}").json()["reversed_at"] == sale_reversed_at
+
+    st_paged = client.get("/api/inventory/stocktakes/paged", params={"page": 1, "page_size": 20}).json()["items"]
+    st_by_id = {s["id"]: s for s in st_paged}
+    assert st_by_id[st_rev["id"]]["reversed_at"] == st_reversed_at
+    assert st_by_id[st_zero["id"]]["reversed_at"] is None
