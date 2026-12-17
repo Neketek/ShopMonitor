@@ -9,12 +9,15 @@ import {
   useDeleteExpense,
   useExpensesPaged,
   useFinanceSummary,
+  useUpdateDailyRevenue,
   useUpdateExpense,
   useUpsertDailyRevenue,
 } from "../lib/queries";
 import { formatMoney, formatNumber } from "../lib/format";
+import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
+import { DecimalInput } from "../components/DecimalInput";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
 import type {
@@ -121,12 +124,14 @@ export function FinancesPage() {
   };
 
   const upsertRevenue = useUpsertDailyRevenue();
+  const updateRevenue = useUpdateDailyRevenue();
   const deleteRevenue = useDeleteDailyRevenue();
   const createExpense = useCreateExpense();
   const updateExpense = useUpdateExpense();
   const deleteExpense = useDeleteExpense();
 
   // Daily revenue form state
+  const [editingRevId, setEditingRevId] = useState<number | null>(null);
   const [editingRevDate, setEditingRevDate] = useState<string | null>(null);
   const [revDate, setRevDate] = useState(todayDateStr);
   const [cashAmt, setCashAmt] = useState("");
@@ -149,6 +154,7 @@ export function FinancesPage() {
       : null;
 
   const resetRevenueForm = () => {
+    setEditingRevId(null);
     setEditingRevDate(null);
     setRevDate(todayDateStr());
     setCashAmt("");
@@ -178,22 +184,28 @@ export function FinancesPage() {
       pushToast(t("val.nonNegativeInteger"), "error");
       return;
     }
-    let existsForDate = revenues.some((r) => r.revenue_date === revDate);
-    if (!existsForDate && editingRevDate !== revDate) {
-      try {
-        const matches = await api.listDailyRevenues(revDate, revDate);
-        existsForDate = matches.some((r) => r.revenue_date === revDate);
-      } catch {
-        // Proceed if lookup fails; server still validates date
+    if (editingRevId === null) {
+      let existsForDate = revenues.some((r) => r.revenue_date === revDate);
+      if (!existsForDate && editingRevDate !== revDate) {
+        try {
+          const matches = await api.listDailyRevenues(revDate, revDate);
+          existsForDate = matches.some((r) => r.revenue_date === revDate);
+        } catch {
+          // Proceed if lookup fails; server still validates date
+        }
       }
-    }
-    if (existsForDate && editingRevDate !== revDate) {
-      if (
-        !window.confirm(
-          t("fin.confirmOverwriteRevenue").replace("{date}", revDate),
-        )
-      ) {
-        return;
+      if (existsForDate) {
+        if (
+          !window.confirm(
+            t("fin.confirmOverwriteRevenue").replace("{date}", revDate),
+          )
+        ) {
+          return;
+        }
+      } else if (cash === 0 && card === 0) {
+        if (!window.confirm(t("fin.confirmZeroRevenue").replace("{date}", revDate))) {
+          return;
+        }
       }
     } else if (cash === 0 && card === 0) {
       if (!window.confirm(t("fin.confirmZeroRevenue").replace("{date}", revDate))) {
@@ -201,13 +213,18 @@ export function FinancesPage() {
       }
     }
     try {
-      await upsertRevenue.mutateAsync({
+      const payload = {
         revenue_date: revDate,
         cash_amount: cash,
         card_amount: card,
         receipts_count: receipts,
         note: revNote.trim(),
-      });
+      };
+      if (editingRevId !== null) {
+        await updateRevenue.mutateAsync({ id: editingRevId, body: payload });
+      } else {
+        await upsertRevenue.mutateAsync(payload);
+      }
       const entryMonth = revDate.slice(0, 7);
       if (/^\d{4}-\d{2}$/.test(entryMonth) && entryMonth !== month) {
         setMonth(entryMonth);
@@ -216,11 +233,15 @@ export function FinancesPage() {
       resetRevenueForm();
       pushToast(t("toast.saved"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
   const handleEditRevenue = (rev: DailyRevenue) => {
+    setEditingRevId(rev.id);
     setEditingRevDate(rev.revenue_date);
     setRevDate(rev.revenue_date);
     setCashAmt(String(rev.cash_amount));
@@ -231,15 +252,17 @@ export function FinancesPage() {
 
   const handleDeleteRevenue = async (id: number) => {
     if (!window.confirm(t("common.confirmDelete"))) return;
-    const deletedRow = revenues.find((r) => r.id === id);
     try {
       await deleteRevenue.mutateAsync(id);
-      if (deletedRow && editingRevDate === deletedRow.revenue_date) {
+      if (editingRevId === id) {
         resetRevenueForm();
       }
       pushToast(t("toast.deleted"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -331,7 +354,10 @@ export function FinancesPage() {
           {(
             [
               ["revenue", `${t("fin.tabRevenue")} (${pagedRevenues?.total ?? 0})`],
-              ["expenses", `${t("fin.tabExpenses")} (${pagedExpenses?.total ?? 0})`],
+              [
+                "expenses",
+                `${t("fin.tabExpenses")} (${summary?.expenses_count ?? pagedExpenses?.total ?? 0})`,
+              ],
             ] as [FinanceTab, string][]
           ).map(([key, label]) => (
             <button
@@ -460,22 +486,18 @@ export function FinancesPage() {
                   <input
                     type="date"
                     required
-                    disabled={editingRevDate !== null}
                     value={revDate}
                     onChange={(e) => setRevDate(e.target.value)}
-                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm disabled:cursor-not-allowed disabled:bg-stone-100 disabled:text-stone-500"
+                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
                   />
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-semibold text-stone-600">
                     {t("fin.cash")} ({sym})
                   </label>
-                  <input
-                    type="number"
-                    step="any"
-                    min="0"
+                  <DecimalInput
                     value={cashAmt}
-                    onChange={(e) => setCashAmt(e.target.value)}
+                    onValueChange={setCashAmt}
                     placeholder="0"
                     className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
                   />
@@ -484,12 +506,9 @@ export function FinancesPage() {
                   <label className="mb-1 block text-xs font-semibold text-stone-600">
                     {t("fin.card")} ({sym})
                   </label>
-                  <input
-                    type="number"
-                    step="any"
-                    min="0"
+                  <DecimalInput
                     value={cardAmt}
-                    onChange={(e) => setCardAmt(e.target.value)}
+                    onValueChange={setCardAmt}
                     placeholder="0"
                     className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
                   />
@@ -538,7 +557,7 @@ export function FinancesPage() {
 
                 <button
                   type="submit"
-                  disabled={upsertRevenue.isPending}
+                  disabled={upsertRevenue.isPending || updateRevenue.isPending}
                   className="rounded-lg bg-espresso-700 px-4 py-2 text-xs font-semibold text-white hover:bg-espresso-800 disabled:opacity-50"
                 >
                   {t("fin.revSave")}
@@ -750,13 +769,10 @@ export function FinancesPage() {
                   <label className="mb-1 block text-xs font-semibold text-stone-600">
                     {t("fin.expAmount")} ({sym})
                   </label>
-                  <input
-                    type="number"
-                    step="any"
-                    min="0.01"
+                  <DecimalInput
                     required
                     value={expAmount}
-                    onChange={(e) => setExpAmount(e.target.value)}
+                    onValueChange={setExpAmount}
                     className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
                   />
                 </div>

@@ -18,6 +18,8 @@ import {
 import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
+import { DecimalInput } from "../components/DecimalInput";
+import { SearchableItemSelect } from "../components/SearchableItemSelect";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
 import type { SortDir, StockReceiptLineInput } from "../types/api";
@@ -369,19 +371,13 @@ export function ReceivingPage() {
                           <label className="mb-1 block text-[11px] font-semibold text-stone-600">
                             {t("rcv.item")}
                           </label>
-                          <select
+                          <SearchableItemSelect
+                            items={stockItems}
                             value={line.item_id}
-                            onChange={(e) =>
-                              updateLine(line.key, "item_id", e.target.value)
-                            }
-                            className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
-                          >
-                            {stockItems.map((i) => (
-                              <option key={i.id} value={i.id}>
-                                {i.name} ({unitLabel(i.unit)})
-                              </option>
-                            ))}
-                          </select>
+                            settings={settings}
+                            placeholder={t("pkg.selectItem")}
+                            onChange={(val) => updateLine(line.key, "item_id", val)}
+                          />
                         </div>
 
                         <div>
@@ -430,14 +426,11 @@ export function ReceivingPage() {
                             {t("rcv.qty")}{" "}
                             {selectedPkg ? `(${selectedPkg.name})` : u ? `(${u})` : ""}
                           </label>
-                          <input
-                            type="number"
-                            step="any"
-                            min="0.0001"
+                          <DecimalInput
                             required
                             value={line.quantity}
-                            onChange={(e) =>
-                              updateLine(line.key, "quantity", e.target.value)
+                            onValueChange={(val) =>
+                              updateLine(line.key, "quantity", val)
                             }
                             className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
                           />
@@ -469,13 +462,10 @@ export function ReceivingPage() {
                           <label className="mb-1 block text-[11px] font-semibold text-stone-600">
                             {t("rcv.amount")} ({sym})
                           </label>
-                          <input
-                            type="number"
-                            step="any"
-                            min="0"
+                          <DecimalInput
                             value={line.amount}
-                            onChange={(e) =>
-                              updateLine(line.key, "amount", e.target.value)
+                            onValueChange={(val) =>
+                              updateLine(line.key, "amount", val)
                             }
                             className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
                           />
@@ -485,14 +475,11 @@ export function ReceivingPage() {
                           <label className="mb-1 block text-[11px] font-semibold text-stone-600">
                             {t("rcv.newSalePrice")}
                           </label>
-                          <input
-                            type="number"
-                            step="any"
-                            min="0"
+                          <DecimalInput
                             placeholder="—"
                             value={line.sale_price}
-                            onChange={(e) =>
-                              updateLine(line.key, "sale_price", e.target.value)
+                            onValueChange={(val) =>
+                              updateLine(line.key, "sale_price", val)
                             }
                             className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
                           />
@@ -517,12 +504,9 @@ export function ReceivingPage() {
                             placeholder={t("pkg.namePlaceholder")}
                             className="h-8 min-w-[160px] flex-1 rounded-md border border-stone-300 px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
                           />
-                          <input
-                            type="number"
-                            step="any"
-                            min="0.0001"
+                          <DecimalInput
                             value={quickPkgSize}
-                            onChange={(e) => setQuickPkgSize(e.target.value)}
+                            onValueChange={setQuickPkgSize}
                             placeholder={`${t("pkg.size")} (${u})`}
                             className="h-8 w-36 rounded-md border border-stone-300 px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
                           />

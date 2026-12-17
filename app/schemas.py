@@ -688,5 +688,6 @@ class FinanceSummaryResponse(BaseModel):
     expenses_recurring: float
     expenses_purchases: float
     expenses_one_off: float
+    expenses_count: int = 0
     total_expenses: float
     net_cashflow: float

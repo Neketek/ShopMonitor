@@ -17,6 +17,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import json
 import os
 import platform
 import re
@@ -112,6 +114,23 @@ def get_venv_python(root_dir: Path = ROOT_DIR) -> Path:
 
 def has_venv(root_dir: Path = ROOT_DIR) -> bool:
     return get_venv_python(root_dir).exists()
+
+
+def find_standalone_python(root_dir: Path = ROOT_DIR, *, gui: bool = False) -> Path | None:
+    """Find a top-level managed Python binary under .tools/python (never Lib/venv stubs)."""
+    tools_py = root_dir / ".tools" / "python"
+    if not tools_py.exists():
+        return None
+    exe_name = ("pythonw.exe" if gui else "python.exe") if os.name == "nt" else "python3"
+    direct_candidates = [tools_py / exe_name]
+    for child in sorted(tools_py.iterdir(), reverse=True):
+        if child.is_dir():
+            direct_candidates.append(child / exe_name)
+            direct_candidates.append(child / "bin" / exe_name)
+    for cand in direct_candidates:
+        if cand.is_file():
+            return cand
+    return None
 
 
 def is_environment_ready(root_dir: Path = ROOT_DIR) -> bool:
@@ -486,6 +505,60 @@ def install_environment(
     )
 
 
+def _apply_post_pull_steps(
+    changed_files: set[str],
+    *,
+    log: LogFn = print,
+    root_dir: Path = ROOT_DIR,
+) -> None:
+    """Run dependency sync, DB migrations, frontend rebuild (with dist backup/restore), and shortcut refresh."""
+    if not has_venv(root_dir) or (changed_files & {"pyproject.toml", "uv.lock", "requirements.txt", ".python-version"}):
+        _sync_python_env(log=log, root_dir=root_dir)
+
+    _run_migrations(log=log, root_dir=root_dir)
+
+    frontend_dir = root_dir / "frontend"
+    frontend_changed = any(f.startswith("frontend/") for f in changed_files)
+    dist_dir = frontend_dir / "dist"
+    dist_missing = not (dist_dir / "index.html").exists()
+
+    if (frontend_changed or dist_missing) and (frontend_dir / "package.json").exists():
+        pkg_changed = bool(changed_files & {"frontend/package.json", "frontend/package-lock.json"})
+        dist_backup = frontend_dir / ".dist.prev"
+        had_dist_backup = False
+        if dist_backup.exists():
+            shutil.rmtree(dist_backup, ignore_errors=True)
+        if dist_dir.exists():
+            try:
+                dist_dir.rename(dist_backup)
+                had_dist_backup = True
+            except OSError:
+                had_dist_backup = False
+        try:
+            _build_frontend_bundle(log=log, root_dir=root_dir, install_deps=pkg_changed)
+        except Exception:
+            if had_dist_backup and dist_backup.exists():
+                if dist_dir.exists():
+                    shutil.rmtree(dist_dir, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    dist_backup.rename(dist_dir)
+            raise
+        else:
+            if had_dist_backup and dist_backup.exists():
+                shutil.rmtree(dist_backup, ignore_errors=True)
+
+    # Best-effort shortcut refresh on Windows when launcher/shortcut/icon files changed
+    if (
+        os.name == "nt"
+        and (root_dir / "ShopMonitor.lnk").exists()
+        and (changed_files & {"scripts/create_shortcut.py", "scripts/launcher.py", "assets/shopmonitor.ico"})
+    ):
+        py_cmd = str(find_standalone_python(root_dir, gui=False) or sys.executable)
+        sc_res = _run([py_cmd, str(root_dir / "scripts" / "create_shortcut.py")], cwd=root_dir)
+        if sc_res.returncode != 0:
+            log(f"WARNING: Could not refresh ShopMonitor.lnk: {_cmd_error_text(sc_res)}")
+
+
 def check_or_update(
     *,
     apply_update: bool = True,
@@ -602,6 +675,16 @@ def check_or_update(
             commits_behind=commits_behind,
         )
 
+    # Verify repository is on the expected branch (not detached HEAD or another branch)
+    branch_res = _run(["git", "symbolic-ref", "--short", "-q", "HEAD"])
+    if branch_res.returncode != 0 or not (branch_res.stdout or "").strip():
+        raise RuntimeError(f"Repository is in detached HEAD state. Checkout '{branch}' before updating.")
+    current_branch = (branch_res.stdout or "").strip()
+    if current_branch != branch:
+        raise RuntimeError(
+            f"Repository is on branch '{current_branch}', expected '{branch}'. Switch to '{branch}' before updating."
+        )
+
     # Ensure working tree has no uncommitted edits to tracked files (ignore untracked user exports/files)
     dirty = _run(["git", "status", "--porcelain", "--untracked-files=no"])
     if dirty.returncode != 0:
@@ -622,21 +705,28 @@ def check_or_update(
     if pull.returncode != 0:
         raise RuntimeError(f"git pull failed: {_cmd_error_text(pull)}")
 
-    # Execute post-pull migration & build steps; run migrations before overwriting frontend/dist
-    # so a failed migration rolls back cleanly without leaving an incompatible new frontend bundle.
+    # Execute post-pull migration & build steps; if updater.py itself changed, run the newly pulled copy
+    # in a fresh subprocess so post-pull logic uses the updated code instead of stale in-memory functions.
     try:
-        if not has_venv() or (changed_files & {"pyproject.toml", "uv.lock", "requirements.txt", ".python-version"}):
-            _sync_python_env(log=log)
-
-        _run_migrations(log=log)
-
-        frontend_dir = ROOT_DIR / "frontend"
-        frontend_changed = any(f.startswith("frontend/") for f in changed_files)
-        dist_missing = not (frontend_dir / "dist" / "index.html").exists()
-
-        if frontend_changed or dist_missing:
-            pkg_changed = bool(changed_files & {"frontend/package.json", "frontend/package-lock.json"})
-            _build_frontend_bundle(log=log, install_deps=pkg_changed)
+        if "scripts/updater.py" in changed_files:
+            py_cmd = str(find_standalone_python(ROOT_DIR, gui=False) or sys.executable)
+            post_res = _run(
+                [
+                    py_cmd,
+                    str(ROOT_DIR / "scripts" / "updater.py"),
+                    "--post-pull-changed",
+                    json.dumps(sorted(changed_files)),
+                ],
+                cwd=ROOT_DIR,
+            )
+            if post_res.stdout:
+                for line in post_res.stdout.splitlines():
+                    if line.strip():
+                        log(line.strip())
+            if post_res.returncode != 0:
+                raise RuntimeError(f"Post-pull updater step failed: {_cmd_error_text(post_res)}")
+        else:
+            _apply_post_pull_steps(changed_files, log=log, root_dir=ROOT_DIR)
     except Exception as exc:
         log(f"Post-pull step failed ({exc}); rolling back repository to {old_commit}...")
         rb = _run(["git", "reset", "--hard", local_hash])
@@ -684,9 +774,18 @@ def main() -> None:
         default=None,
         help="Override repository URL.",
     )
+    parser.add_argument(
+        "--post-pull-changed",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
 
     try:
+        if args.post_pull_changed is not None:
+            changed = set(json.loads(args.post_pull_changed))
+            _apply_post_pull_steps(changed, log=print, root_dir=ROOT_DIR)
+            return
         if args.install:
             res = install_environment(log=print)
         else:

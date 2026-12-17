@@ -38,8 +38,10 @@ import {
 import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore, type DraftSaleRow } from "../store/uiStore";
+import { DecimalInput } from "../components/DecimalInput";
 import { RecipeModal } from "../components/RecipeModal";
 import { ItemModal } from "../components/ItemModal";
+import { SearchableTargetSelect } from "../components/SearchableTargetSelect";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
 import type { ExcelImportPreview, Item, Recipe, SortDir, TargetType } from "../types/api";
@@ -999,48 +1001,16 @@ export function SalesPage() {
                               ) : (
                                 <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                               )}
-                              <select
+                              <SearchableTargetSelect
+                                recipes={activeRecipes}
+                                items={activeStockItems}
                                 value={effectiveTarget}
-                                onChange={(e) =>
-                                  updateRowField(row.key, "target", e.target.value)
+                                settings={settings}
+                                isMapped={isMapped}
+                                onChange={(val) =>
+                                  updateRowField(row.key, "target", val)
                                 }
-                                className={`h-8 min-w-[190px] flex-1 rounded-md border px-2 text-xs focus:border-espresso-700 focus:outline-none ${
-                                  isMapped
-                                    ? "border-stone-300 bg-white text-stone-900"
-                                    : "border-amber-300 bg-white text-amber-900"
-                                }`}
-                              >
-                                <option value="">{t("sales.unmappedOption")}</option>
-                                {activeRecipes.length > 0 && (
-                                  <optgroup label={t("sales.groupRecipes")}>
-                                    {activeRecipes.map((rec) => (
-                                      <option
-                                        key={`r-${rec.id}`}
-                                        value={`recipe:${rec.id}`}
-                                      >
-                                        {rec.name} (
-                                        {formatMoney(rec.cost_price, settings, lang)})
-                                      </option>
-                                    ))}
-                                  </optgroup>
-                                )}
-                                {activeStockItems.length > 0 && (
-                                  <optgroup label={t("sales.groupItems")}>
-                                    {activeStockItems.map((it) => (
-                                      <option
-                                        key={`i-${it.id}`}
-                                        value={`item:${it.id}`}
-                                      >
-                                        {it.name} (
-                                        {formatMoney(it.purchase_price, settings, lang, {
-                                          unitCost: true,
-                                        })}
-                                        )
-                                      </option>
-                                    ))}
-                                  </optgroup>
-                                )}
-                              </select>
+                              />
                               {!isMapped && (
                                 <div className="flex shrink-0 items-center gap-1">
                                   <button
@@ -1074,40 +1044,31 @@ export function SalesPage() {
                             </div>
                           </td>
                           <td className="px-3 py-2">
-                            <input
-                              type="number"
-                              step="any"
-                              min="0.0001"
+                            <DecimalInput
                               required
                               value={row.quantity}
-                              onChange={(e) =>
-                                updateRowField(row.key, "quantity", e.target.value)
+                              onValueChange={(val) =>
+                                updateRowField(row.key, "quantity", val)
                               }
                               className="h-8 w-full rounded-md border border-stone-300 bg-white px-2 text-right text-xs focus:border-espresso-700 focus:outline-none"
                             />
                           </td>
                           <td className="px-3 py-2">
-                            <input
-                              type="number"
-                              step="any"
-                              min="0"
+                            <DecimalInput
                               required
                               value={row.unit_price}
-                              onChange={(e) =>
-                                updateRowField(row.key, "unit_price", e.target.value)
+                              onValueChange={(val) =>
+                                updateRowField(row.key, "unit_price", val)
                               }
                               className="h-8 w-full rounded-md border border-stone-300 bg-white px-2 text-right text-xs focus:border-espresso-700 focus:outline-none"
                             />
                           </td>
                           <td className="px-3 py-2">
-                            <input
-                              type="number"
-                              step="any"
-                              min="0"
+                            <DecimalInput
                               required
                               value={row.line_total}
-                              onChange={(e) =>
-                                updateRowField(row.key, "line_total", e.target.value)
+                              onValueChange={(val) =>
+                                updateRowField(row.key, "line_total", val)
                               }
                               className="h-8 w-full rounded-md border border-stone-300 bg-white px-2 text-right text-xs font-medium focus:border-espresso-700 focus:outline-none"
                             />

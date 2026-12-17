@@ -17,7 +17,7 @@ from app.config import BASE_DIR, settings
 from app.models import Base
 
 INITIAL_REVISION = "0001_initial_schema"
-HEAD_REVISION = "0003_round2_hardening"
+HEAD_REVISION = "0004_sqlite_autoincrement"
 
 MIN_SAFE_DATE = date(1971, 1, 1)
 MAX_SAFE_DATE = date(2998, 12, 31)

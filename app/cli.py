@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import threading
@@ -24,7 +25,10 @@ def _is_health_up(url: str, timeout: float = 0.35) -> bool:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(f"{url}/api/health", timeout=timeout) as resp:
-            return resp.status == 200
+            if resp.status != 200:
+                return False
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return isinstance(payload, dict) and payload.get("status") == "ok"
     except Exception:
         return False
 

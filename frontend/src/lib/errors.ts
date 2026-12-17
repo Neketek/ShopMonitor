@@ -91,6 +91,10 @@ type PatternRule = [RegExp, (...args: string[]) => string];
 
 const PATTERN_UK: PatternRule[] = [
   [
+    /^A daily revenue record for (.+) already exists$/,
+    (_, dateStr) => `Запис денного виторгу за ${dateStr} вже існує.`,
+  ],
+  [
     /^Category '(.+)' already exists$/,
     (_, name) => `Категорія «${name}» вже існує.`,
   ],

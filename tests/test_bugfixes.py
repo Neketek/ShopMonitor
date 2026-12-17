@@ -471,6 +471,8 @@ def test_updater_dotenv_and_rollback_on_failure(tmp_path: Path, monkeypatch: pyt
             return subprocess.CompletedProcess(cmd, 0, stdout=f"{remote_sha}\n", stderr="")
         if cmd[:3] == ["git", "rev-list", "--count"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="1\n", stderr="")
+        if cmd[:3] == ["git", "symbolic-ref", "--short"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="main\n", stderr="")
         if cmd[:2] == ["git", "status"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "diff" in cmd and "--name-only" in cmd:
@@ -1002,3 +1004,143 @@ def test_round2_ledger_drift_sales_contradiction_tiny_recipe_logo_and_params(cli
     # 5. Invalid item_type / movement_type filters return 422
     assert client.get("/api/items", params={"item_type": "bogus"}).status_code == 422
     assert client.get("/api/stock/movements", params={"movement_type": "bogus"}).status_code == 422
+
+
+def test_known_bugs_fixes_backend_and_scripts(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts.updater import _apply_post_pull_steps
+
+    # 1. SQL-level list_mappings_paged: Cyrillic search, LIKE wildcard escape, target_name sort
+    m_item = client.post(
+        "/api/items",
+        json={"name": "Сироп 100%", "item_type": "ingredient", "unit": "ml", "purchase_price": 0.1},
+    ).json()
+    m_rec = client.post(
+        "/api/recipes",
+        json={"name": "Айс Латте", "sale_price": 75.0, "ingredients": [{"item_id": m_item["id"], "quantity": 20}]},
+    ).json()
+    client.post(
+        "/api/sales/mappings",
+        json={"pos_name": "POS_Syrup", "target_type": "item", "target_id": m_item["id"]},
+    )
+    client.post(
+        "/api/sales/mappings",
+        json={"pos_name": "POS_Ice", "target_type": "recipe", "target_id": m_rec["id"]},
+    )
+    pct_page = client.get("/api/sales/mappings/paged", params={"search": "100%"}).json()
+    assert pct_page["total"] == 1
+    assert pct_page["items"][0]["target_name"] == "Сироп 100%"
+    sorted_page = client.get(
+        "/api/sales/mappings/paged",
+        params={"sort_by": "target_name", "sort_dir": "asc", "page_size": 1},
+    ).json()
+    assert sorted_page["total"] == 2
+    assert sorted_page["total_pages"] == 2
+    assert sorted_page["items"][0]["target_name"] == "Айс Латте"
+
+    # 2. PATCH /api/finances/revenues/{id} moves date cleanly and rejects collisions (409)
+    rev1 = client.post(
+        "/api/finances/revenues",
+        json={"revenue_date": "2026-06-10", "cash_amount": 100.0, "card_amount": 50.0, "receipts_count": 10},
+    ).json()
+    rev2 = client.post(
+        "/api/finances/revenues",
+        json={"revenue_date": "2026-06-11", "cash_amount": 200.0, "card_amount": 0.0, "receipts_count": 12},
+    ).json()
+    # Moving rev1 onto rev2's date returns 409
+    assert (
+        client.patch(
+            f"/api/finances/revenues/{rev1['id']}",
+            json={"revenue_date": "2026-06-11", "cash_amount": 100.0, "card_amount": 50.0, "receipts_count": 10},
+        ).status_code
+        == 409
+    )
+    # Moving rev1 to a free date updates in place without duplicating rows
+    moved = client.patch(
+        f"/api/finances/revenues/{rev1['id']}",
+        json={"revenue_date": "2026-06-12", "cash_amount": 120.0, "card_amount": 50.0, "receipts_count": 11},
+    )
+    assert moved.status_code == 200
+    assert moved.json()["revenue_date"] == "2026-06-12"
+    all_revs = client.get("/api/finances/revenues", params={"date_from": "2026-06-01", "date_to": "2026-06-30"}).json()
+    assert sorted(r["revenue_date"] for r in all_revs) == ["2026-06-11", "2026-06-12"]
+    assert rev2["id"] != rev1["id"]
+
+    # 12. FinanceSummary.expenses_count returns full unfiltered monthly count
+    client.post(
+        "/api/finances/expenses",
+        json={"expense_date": "2026-06-10", "category": "recurring", "title": "Rent", "amount": 500.0},
+    )
+    client.post(
+        "/api/finances/expenses",
+        json={"expense_date": "2026-06-11", "category": "one_off", "title": "Repair", "amount": 50.0},
+    )
+    fin_sum = client.get("/api/finances/summary", params={"date_from": "2026-06-01", "date_to": "2026-06-30"}).json()
+    assert fin_sum["expenses_count"] == 2
+
+    # 3. SQLite AUTOINCREMENT prevents reusing deleted item/recipe IDs
+    temp_item = client.post(
+        "/api/items",
+        json={"name": "Disposable Item", "item_type": "ingredient", "unit": "g"},
+    ).json()
+    deleted_id = temp_item["id"]
+    assert client.delete(f"/api/items/{deleted_id}").status_code == 204
+    next_item = client.post(
+        "/api/items",
+        json={"name": "Next Item", "item_type": "ingredient", "unit": "g"},
+    ).json()
+    assert next_item["id"] > deleted_id
+
+    # 4. Deep PNG CRC32 / corrupt zlib IDAT rejected (400)
+    bad_crc_png = (
+        b"\x89PNG\r\n\x1a\n"
+        b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x00\x00\x00\x00"
+        b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4"
+        b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    assert (
+        client.post("/api/settings/logo", files={"file": ("badcrc.png", bad_crc_png, "image/png")}).status_code == 400
+    )
+    bad_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    assert client.post("/api/settings/logo", files={"file": ("nosof.jpg", bad_jpeg, "image/jpeg")}).status_code == 400
+
+    # 6. updater.py blocks detached HEAD / wrong branch AND restores frontend/dist on failed build
+    def fake_detached(
+        cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["git", "remote", "get-url"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/Neketek/ShopMonitor.git\n", stderr="")
+        if cmd[:2] == ["git", "fetch"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd == ["git", "rev-parse", "--short", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="aaaa111\n", stderr="")
+        if cmd == ["git", "rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="aaaa111111111111111111111111111111111111\n", stderr="")
+        if cmd == ["git", "rev-parse", "origin/main"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="bbbb222222222222222222222222222222222222\n", stderr="")
+        if cmd[:3] == ["git", "rev-list", "--count"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="1\n", stderr="")
+        if cmd[:3] == ["git", "symbolic-ref", "--short"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr("scripts.updater._run", fake_detached)
+    with pytest.raises(RuntimeError, match="detached HEAD"):
+        check_or_update(apply_update=True, log=lambda _: None)
+
+    # frontend/dist backup is restored if _build_frontend_bundle fails mid-update
+    fake_root = tmp_path / "dist_rollback"
+    (fake_root / ".venv" / "Scripts").mkdir(parents=True)
+    (fake_root / ".venv" / "Scripts" / "python.exe").write_bytes(b"")
+    (fake_root / "frontend" / "dist").mkdir(parents=True)
+    (fake_root / "frontend" / "package.json").write_text("{}", encoding="utf-8")
+    (fake_root / "frontend" / "dist" / "index.html").write_text("OLD_DIST", encoding="utf-8")
+    monkeypatch.setattr("scripts.updater._run_migrations", lambda **_: None)
+    monkeypatch.setattr(
+        "scripts.updater._build_frontend_bundle",
+        lambda **_: (_ for _ in ()).throw(RuntimeError("vite failed")),
+    )
+    with pytest.raises(RuntimeError, match="vite failed"):
+        _apply_post_pull_steps({"frontend/src/App.tsx"}, log=lambda _: None, root_dir=fake_root)
+    assert (fake_root / "frontend" / "dist" / "index.html").read_text(encoding="utf-8") == "OLD_DIST"

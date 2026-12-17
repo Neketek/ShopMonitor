@@ -2,6 +2,7 @@ import { useMemo, useState, type FormEvent } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Modal } from "./Modal";
 import { CategorySelectWithCreate } from "./CategorySelectWithCreate";
+import { DecimalInput } from "./DecimalInput";
 import { SearchableItemSelect } from "./SearchableItemSelect";
 import {
   useAppSettings,
@@ -271,13 +272,10 @@ function RecipeModalForm({
             <label className="mb-1 block text-xs font-semibold text-stone-600">
               {t("recModal.salePrice")} ({sym})
             </label>
-            <input
-              type="number"
-              step="any"
-              min="0"
+            <DecimalInput
               required
               value={salePrice}
-              onChange={(e) => setSalePrice(e.target.value)}
+              onValueChange={setSalePrice}
               className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
             />
           </div>
@@ -331,13 +329,10 @@ function RecipeModalForm({
                     placeholder={t("recModal.selectItem")}
                     onChange={(val) => updateRow(row.key, "item_id", val)}
                   />
-                  <input
-                    type="number"
-                    step="any"
-                    min="0.0001"
+                  <DecimalInput
                     required
                     value={row.quantity}
-                    onChange={(e) => updateRow(row.key, "quantity", e.target.value)}
+                    onValueChange={(val) => updateRow(row.key, "quantity", val)}
                     placeholder={t("recModal.qty")}
                     className={`h-9 rounded-lg border bg-white px-2.5 text-sm focus:outline-none ${
                       showQtyError

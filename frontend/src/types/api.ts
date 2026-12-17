@@ -477,6 +477,7 @@ export interface FinanceSummary {
   expenses_recurring: number;
   expenses_purchases: number;
   expenses_one_off: number;
+  expenses_count: number;
   total_expenses: number;
   net_cashflow: number;
 }

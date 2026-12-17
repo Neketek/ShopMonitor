@@ -195,6 +195,62 @@ def upsert_daily_revenue(conn: sqlite3.Connection, payload: DailyRevenueUpsertIn
     return _row_to_daily_revenue(row)
 
 
+def update_daily_revenue(
+    conn: sqlite3.Connection,
+    rev_id: int,
+    payload: DailyRevenueUpsertInput,
+) -> DailyRevenueResponse:
+    existing = conn.execute("SELECT * FROM daily_revenues WHERE id = ?", (rev_id,)).fetchone()
+    if not existing:
+        raise HTTPException(status_code=404, detail="Daily revenue entry not found")
+
+    if payload.revenue_date != existing["revenue_date"]:
+        conflict = conn.execute(
+            "SELECT id FROM daily_revenues WHERE revenue_date = ? AND id != ?",
+            (payload.revenue_date, rev_id),
+        ).fetchone()
+        if conflict is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A daily revenue record for {payload.revenue_date} already exists",
+            )
+
+    now = utc_now_iso()
+    cash = round(float(payload.cash_amount), 2)
+    card = round(float(payload.card_amount), 2)
+    total = round(cash + card, 2)
+    if not math.isfinite(total):
+        raise HTTPException(status_code=400, detail="Revenue total is out of valid finite range")
+
+    try:
+        conn.execute(
+            """
+            UPDATE daily_revenues
+            SET revenue_date = ?, cash_amount = ?, card_amount = ?, total_amount = ?,
+                receipts_count = ?, note = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                payload.revenue_date,
+                cash,
+                card,
+                total,
+                int(payload.receipts_count),
+                payload.note.strip(),
+                now,
+                rev_id,
+            ),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"A daily revenue record for {payload.revenue_date} already exists",
+        ) from exc
+
+    row = conn.execute("SELECT * FROM daily_revenues WHERE id = ?", (rev_id,)).fetchone()
+    return _row_to_daily_revenue(row)
+
+
 def delete_daily_revenue(conn: sqlite3.Connection, rev_id: int) -> None:
     existing = conn.execute("SELECT id FROM daily_revenues WHERE id = ?", (rev_id,)).fetchone()
     if not existing:
@@ -410,7 +466,7 @@ def get_finance_summary(
 
     exp_rows = conn.execute(
         """
-        SELECT category, COALESCE(SUM(amount), 0) AS total
+        SELECT category, COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total
         FROM operating_expenses
         WHERE expense_date >= ? AND expense_date <= ?
         GROUP BY category
@@ -418,6 +474,7 @@ def get_finance_summary(
         (d_from, d_to),
     ).fetchall()
     exp_by_cat = {r["category"]: round(float(r["total"] or 0.0), 2) for r in exp_rows}
+    expenses_count = sum(int(r["cnt"] or 0) for r in exp_rows)
 
     cash = round(float(rev_row["cash"] or 0.0), 2)
     card = round(float(rev_row["card"] or 0.0), 2)
@@ -443,6 +500,7 @@ def get_finance_summary(
         expenses_recurring=exp_rec,
         expenses_purchases=exp_pur,
         expenses_one_off=exp_one,
+        expenses_count=expenses_count,
         total_expenses=total_exp,
         net_cashflow=round(total_daily - total_exp, 2),
     )

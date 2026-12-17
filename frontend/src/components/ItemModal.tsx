@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Boxes, Calculator, Plus, Trash2 } from "lucide-react";
 import { Modal } from "./Modal";
 import { CategorySelectWithCreate } from "./CategorySelectWithCreate";
+import { DecimalInput } from "./DecimalInput";
 import {
   useAppSettings,
   useCreateItem,
@@ -101,16 +102,20 @@ function ItemModalForm({
   const [newPkgName, setNewPkgName] = useState("");
   const [newPkgQty, setNewPkgQty] = useState("");
   const [stagedPackages, setStagedPackages] = useState<StagedPackage[]>([]);
+  const [pendingDeletePkgIds, setPendingDeletePkgIds] = useState<number[]>([]);
 
   const isEdit = Boolean(item);
   const isUtility = itemType === "utility";
   const sym = settings?.currency_symbol || "$";
   const currentUnit = unitPreset === "__custom" ? customUnit.trim() : unitPreset;
   const itemPackages = item ? existingPackages.filter((p) => p.item_id === item.id) : [];
+  const visibleExistingPackages = itemPackages.filter(
+    (p) => !pendingDeletePkgIds.includes(p.id),
+  );
   const initialStockStr = item ? String(item.current_stock) : "0";
   const initialPurchaseStr = item ? String(item.purchase_price) : "0";
 
-  const handleAddInlinePackage = async () => {
+  const handleAddInlinePackage = () => {
     const cleaned = newPkgName.trim();
     const qtyVal = Number(newPkgQty);
     if (!cleaned) {
@@ -121,41 +126,26 @@ function ItemModalForm({
       pushToast(t("val.positiveQty"), "error");
       return;
     }
-    if (isEdit && item) {
-      try {
-        await createPackage.mutateAsync({
-          item_id: item.id,
-          name: cleaned,
-          quantity_in_base: qtyVal,
-        });
-        setNewPkgName("");
-        setNewPkgQty("");
-        pushToast(t("toast.saved"), "success");
-      } catch (err) {
-        pushToast(err instanceof Error ? err.message : String(err), "error");
-      }
-    } else {
-      if (stagedPackages.some((p) => p.name.toLowerCase() === cleaned.toLowerCase())) {
-        pushToast(t("val.duplicatePackName"), "error");
-        return;
-      }
-      setStagedPackages((prev) => [
-        ...prev,
-        { key: stagedPkgSeq++, name: cleaned, quantity_in_base: qtyVal },
-      ]);
-      setNewPkgName("");
-      setNewPkgQty("");
+    const lower = cleaned.toLowerCase();
+    const isDuplicate =
+      visibleExistingPackages.some((p) => p.name.toLowerCase() === lower) ||
+      stagedPackages.some((p) => p.name.toLowerCase() === lower);
+    if (isDuplicate) {
+      pushToast(t("val.duplicatePackName"), "error");
+      return;
     }
+    setStagedPackages((prev) => [
+      ...prev,
+      { key: stagedPkgSeq++, name: cleaned, quantity_in_base: qtyVal },
+    ]);
+    setNewPkgName("");
+    setNewPkgQty("");
   };
 
-  const handleRemoveExistingPackage = async (pkgId: number) => {
-    if (!window.confirm(t("pkg.confirmDelete"))) return;
-    try {
-      await deletePackage.mutateAsync(pkgId);
-      pushToast(t("toast.deleted"), "success");
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
-    }
+  const handleMarkRemoveExistingPackage = (pkgId: number) => {
+    setPendingDeletePkgIds((prev) =>
+      prev.includes(pkgId) ? prev : [...prev, pkgId],
+    );
   };
 
   const handleApplyPack = () => {
@@ -229,21 +219,33 @@ function ItemModalForm({
           sale_price: saleNum,
           notes: notes.trim(),
         });
-        if (!isUtility && stagedPackages.length > 0) {
-          for (const sp of stagedPackages) {
-            try {
-              await createPackage.mutateAsync({
-                item_id: saved.id,
-                name: sp.name,
-                quantity_in_base: sp.quantity_in_base,
-              });
-            } catch (pkgErr) {
-              pkgFailed = true;
-              pushToast(
-                pkgErr instanceof Error ? pkgErr.message : String(pkgErr),
-                "error",
-              );
-            }
+      }
+      // Apply staged package deletions & additions atomically after item save (Cancel discards all)
+      if (!isUtility) {
+        for (const pkgId of pendingDeletePkgIds) {
+          try {
+            await deletePackage.mutateAsync(pkgId);
+          } catch (pkgErr) {
+            pkgFailed = true;
+            pushToast(
+              pkgErr instanceof Error ? pkgErr.message : String(pkgErr),
+              "error",
+            );
+          }
+        }
+        for (const sp of stagedPackages) {
+          try {
+            await createPackage.mutateAsync({
+              item_id: saved.id,
+              name: sp.name,
+              quantity_in_base: sp.quantity_in_base,
+            });
+          } catch (pkgErr) {
+            pkgFailed = true;
+            pushToast(
+              pkgErr instanceof Error ? pkgErr.message : String(pkgErr),
+              "error",
+            );
           }
         }
       }
@@ -354,7 +356,7 @@ function ItemModalForm({
                 />
               )}
             </div>
-            {isEdit && item && itemPackages.length > 0 && currentUnit && currentUnit !== item.unit && (
+            {isEdit && item && visibleExistingPackages.length > 0 && currentUnit && currentUnit !== item.unit && (
               <p className="mt-1.5 text-[11px] font-medium text-amber-700">
                 {t("itemModal.unitChangeWarn")}
               </p>
@@ -364,7 +366,7 @@ function ItemModalForm({
           {isUtility ? (
             <div className="space-y-1.5 rounded-lg border border-purple-200 bg-purple-50 px-3 py-2 text-xs text-purple-900 sm:col-span-2">
               <div>{t("itemModal.utilityHint")}</div>
-              {isEdit && itemPackages.length > 0 && (
+              {isEdit && visibleExistingPackages.length > 0 && (
                 <div className="font-medium text-amber-800">
                   {t("itemModal.utilityDropPkgs")}
                 </div>
@@ -376,12 +378,10 @@ function ItemModalForm({
                 <label className="mb-1 block text-xs font-semibold text-stone-600">
                   {t("itemModal.stock")}
                 </label>
-                <input
-                  type="number"
-                  step="any"
-                  min={isEdit && item && item.current_stock < 0 && currentStock.trim() === initialStockStr ? undefined : "0"}
+                <DecimalInput
+                  allowNegative={Boolean(isEdit && item && item.current_stock < 0)}
                   value={currentStock}
-                  onChange={(e) => setCurrentStock(e.target.value)}
+                  onValueChange={setCurrentStock}
                   className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
                 />
               </div>
@@ -390,12 +390,9 @@ function ItemModalForm({
                 <label className="mb-1 block text-xs font-semibold text-stone-600">
                   {t("itemModal.minStock")}
                 </label>
-                <input
-                  type="number"
-                  step="any"
-                  min="0"
+                <DecimalInput
                   value={minStock}
-                  onChange={(e) => setMinStock(e.target.value)}
+                  onValueChange={setMinStock}
                   className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
                 />
               </div>
@@ -406,13 +403,10 @@ function ItemModalForm({
             <label className="mb-1 block text-xs font-semibold text-stone-600">
               {t("itemModal.purchasePrice")} ({sym})
             </label>
-            <input
-              type="number"
-              step="any"
-              min="0"
+            <DecimalInput
               required
               value={purchasePrice}
-              onChange={(e) => setPurchasePrice(e.target.value)}
+              onValueChange={setPurchasePrice}
               className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
             />
           </div>
@@ -421,12 +415,9 @@ function ItemModalForm({
             <label className="mb-1 block text-xs font-semibold text-stone-600">
               {t("itemModal.salePrice")} ({sym})
             </label>
-            <input
-              type="number"
-              step="any"
-              min="0"
+            <DecimalInput
               value={salePrice}
-              onChange={(e) => setSalePrice(e.target.value)}
+              onValueChange={setSalePrice}
               className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
             />
           </div>
@@ -442,55 +433,56 @@ function ItemModalForm({
                 {t("pkg.sectionHint")}
               </p>
 
-              {/* Existing or staged package chips */}
-              {(isEdit ? itemPackages : stagedPackages).length > 0 && (
+              {/* Existing and staged package chips */}
+              {visibleExistingPackages.length + stagedPackages.length > 0 && (
                 <div className="mb-2.5 flex flex-wrap gap-1.5">
-                  {isEdit && item
-                    ? itemPackages.map((pkg) => (
-                        <span
-                          key={pkg.id}
-                          className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 bg-white px-2.5 py-1 text-xs font-medium text-stone-800"
-                        >
-                          <span>{pkg.name}</span>
-                          <span className="text-stone-400">
-                            = {formatNumber(pkg.quantity_in_base, lang)}{" "}
-                            {unitLabel(item.unit)}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveExistingPackage(pkg.id)}
-                            disabled={deletePackage.isPending}
-                            className="text-stone-400 hover:text-red-600"
-                            title={t("wh.deleteBtn")}
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
+                  {isEdit &&
+                    item &&
+                    visibleExistingPackages.map((pkg) => (
+                      <span
+                        key={pkg.id}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 bg-white px-2.5 py-1 text-xs font-medium text-stone-800"
+                      >
+                        <span>{pkg.name}</span>
+                        <span className="text-stone-400">
+                          = {formatNumber(pkg.quantity_in_base, lang)}{" "}
+                          {unitLabel(item.unit)}
                         </span>
-                      ))
-                    : stagedPackages.map((pkg) => (
-                        <span
-                          key={pkg.key}
-                          className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 bg-white px-2.5 py-1 text-xs font-medium text-stone-800"
+                        <button
+                          type="button"
+                          onClick={() => handleMarkRemoveExistingPackage(pkg.id)}
+                          disabled={isPending}
+                          className="text-stone-400 hover:text-red-600"
+                          title={t("wh.deleteBtn")}
                         >
-                          <span>{pkg.name}</span>
-                          <span className="text-stone-400">
-                            = {formatNumber(pkg.quantity_in_base, lang)}{" "}
-                            {currentUnit ? unitLabel(currentUnit) : ""}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setStagedPackages((prev) =>
-                                prev.filter((p) => p.key !== pkg.key),
-                              )
-                            }
-                            className="text-stone-400 hover:text-red-600"
-                            title={t("wh.deleteBtn")}
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </span>
-                      ))}
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  {stagedPackages.map((pkg) => (
+                    <span
+                      key={pkg.key}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-dashed border-espresso-400 bg-white px-2.5 py-1 text-xs font-medium text-stone-800"
+                    >
+                      <span>{pkg.name}</span>
+                      <span className="text-stone-400">
+                        = {formatNumber(pkg.quantity_in_base, lang)}{" "}
+                        {currentUnit ? unitLabel(currentUnit) : ""}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setStagedPackages((prev) =>
+                            prev.filter((p) => p.key !== pkg.key),
+                          )
+                        }
+                        className="text-stone-400 hover:text-red-600"
+                        title={t("wh.deleteBtn")}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
                 </div>
               )}
 
@@ -501,19 +493,16 @@ function ItemModalForm({
                   placeholder={t("pkg.namePlaceholder")}
                   className="h-8 min-w-[160px] flex-1 rounded-lg border border-stone-300 bg-white px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
                 />
-                <input
-                  type="number"
-                  step="any"
-                  min="0.0001"
+                <DecimalInput
                   value={newPkgQty}
-                  onChange={(e) => setNewPkgQty(e.target.value)}
+                  onValueChange={setNewPkgQty}
                   placeholder={`${t("pkg.size")} (${currentUnit ? unitLabel(currentUnit) : "ml"})`}
                   className="h-8 w-36 rounded-lg border border-stone-300 bg-white px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
                 />
                 <button
                   type="button"
                   onClick={handleAddInlinePackage}
-                  disabled={createPackage.isPending}
+                  disabled={isPending}
                   className="inline-flex h-8 items-center gap-1 rounded-lg border border-stone-300 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50"
                 >
                   <Plus className="h-3.5 w-3.5" />
@@ -530,21 +519,15 @@ function ItemModalForm({
               <span>{t("itemModal.packHelperTitle")}</span>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="number"
-                step="any"
-                min="0.0001"
+              <DecimalInput
                 value={packQty}
-                onChange={(e) => setPackQty(e.target.value)}
+                onValueChange={setPackQty}
                 placeholder={`${t("itemModal.packQty")} (1000)`}
                 className="h-8 w-40 rounded-lg border border-stone-300 bg-white px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
               />
-              <input
-                type="number"
-                step="any"
-                min="0"
+              <DecimalInput
                 value={packTotal}
-                onChange={(e) => setPackTotal(e.target.value)}
+                onValueChange={setPackTotal}
                 placeholder={`${t("itemModal.packTotal")} (${sym})`}
                 className="h-8 w-36 rounded-lg border border-stone-300 bg-white px-2.5 text-xs focus:border-espresso-700 focus:outline-none"
               />

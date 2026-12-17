@@ -12,6 +12,7 @@ import { formatNumber } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
 import { SearchableItemSelect } from "../components/SearchableItemSelect";
+import { DecimalInput } from "../components/DecimalInput";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
 import type { ItemPackage, SortDir } from "../types/api";
@@ -211,13 +212,10 @@ export function PackagesPage() {
               {t("pkg.size")}
               {selectedItem ? ` (${unitLabel(selectedItem.unit)})` : ""}
             </label>
-            <input
-              type="number"
-              step="any"
-              min="0.0001"
+            <DecimalInput
               required
               value={quantityInBase}
-              onChange={(e) => setQuantityInBase(e.target.value)}
+              onValueChange={setQuantityInBase}
               placeholder="1000"
               className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
             />

@@ -17,6 +17,8 @@ import {
 import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
+import { DecimalInput } from "../components/DecimalInput";
+import { SearchableItemSelect } from "../components/SearchableItemSelect";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
 import type { SortDir } from "../types/api";
@@ -264,20 +266,13 @@ export function WriteoffsPage() {
                         <label className="mb-1 block text-[11px] font-semibold text-stone-600">
                           {t("rcv.item")}
                         </label>
-                        <select
+                        <SearchableItemSelect
+                          items={stockItems}
                           value={line.item_id}
-                          onChange={(e) =>
-                            updateLine(line.key, "item_id", e.target.value)
-                          }
-                          className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
-                        >
-                          {stockItems.map((i) => (
-                            <option key={i.id} value={i.id}>
-                              {i.name} ({formatNumber(i.current_stock, lang)}{" "}
-                              {unitLabel(i.unit)})
-                            </option>
-                          ))}
-                        </select>
+                          settings={settings}
+                          placeholder={t("pkg.selectItem")}
+                          onChange={(val) => updateLine(line.key, "item_id", val)}
+                        />
                       </div>
 
                       <div>
@@ -307,14 +302,11 @@ export function WriteoffsPage() {
                           {t("rcv.qty")}{" "}
                           {selectedPkg ? `(${selectedPkg.name})` : u ? `(${u})` : ""}
                         </label>
-                        <input
-                          type="number"
-                          step="any"
-                          min="0.0001"
+                        <DecimalInput
                           required
                           value={line.quantity}
-                          onChange={(e) =>
-                            updateLine(line.key, "quantity", e.target.value)
+                          onValueChange={(val) =>
+                            updateLine(line.key, "quantity", val)
                           }
                           className="h-9 w-full rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
                         />

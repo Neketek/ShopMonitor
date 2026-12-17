@@ -64,6 +64,15 @@ def upsert_revenue(payload: DailyRevenueUpsertInput) -> DailyRevenueResponse:
         return finance_service.upsert_daily_revenue(conn, payload)
 
 
+@router.patch("/revenues/{rev_id}", response_model=DailyRevenueResponse)
+def update_revenue(
+    payload: DailyRevenueUpsertInput,
+    rev_id: int = Path(..., ge=1, le=MAX_SQLITE_INT),
+) -> DailyRevenueResponse:
+    with db_session(write=True) as conn:
+        return finance_service.update_daily_revenue(conn, rev_id, payload)
+
+
 @router.delete("/revenues/{rev_id}", status_code=204, response_class=Response)
 def delete_revenue(rev_id: int = Path(..., ge=1, le=MAX_SQLITE_INT)) -> Response:
     with db_session(write=True) as conn:

@@ -481,6 +481,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  updateDailyRevenue: (id: number, body: DailyRevenueUpsertInput) =>
+    request<DailyRevenue>(`/api/finances/revenues/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
   deleteDailyRevenue: (id: number) =>
     request<void>(`/api/finances/revenues/${id}`, { method: "DELETE" }),
 

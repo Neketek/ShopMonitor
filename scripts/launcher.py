@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -32,6 +34,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from scripts.updater import (
     check_or_update,
+    find_standalone_python,
     get_app_version,
     get_configured_repo_url,
     get_git_short_commit,
@@ -83,6 +86,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "popupBusyCloseTitle": "Триває операція",
         "popupBusyCloseBody": "Зачекайте завершення встановлення або оновлення перед закриттям лаунчера.",
         "popupStartErrorTitle": "Не вдалося запустити сервер",
+        "popupPortBusyTitle": "Порт уже зайнятий",
+        "popupPortBusyBody": (
+            "Порт {port} уже використовується іншою програмою.\nЗакрийте її або змініть SHOPMONITOR_PORT у файлі .env."
+        ),
         "logTitle": "Журнал",
     },
     "en": {
@@ -126,6 +133,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "popupBusyCloseTitle": "Operation in Progress",
         "popupBusyCloseBody": "Please wait for the current install or update to finish before closing the launcher.",
         "popupStartErrorTitle": "Failed to Start Server",
+        "popupPortBusyTitle": "Port Already in Use",
+        "popupPortBusyBody": (
+            "Port {port} is already in use by another program.\nClose that program or set SHOPMONITOR_PORT in .env."
+        ),
         "logTitle": "Log",
     },
 }
@@ -677,10 +688,23 @@ class ShopMonitorLauncher:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(f"{url}/api/health", timeout=0.35) as resp:
                 if resp.status == 200:
-                    self._log(f"ShopMonitor is already running on {url} -> opening browser.")
-                    webbrowser.open(url)
-                    return
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if isinstance(payload, dict) and payload.get("status") == "ok":
+                        self._log(f"ShopMonitor is already running on {url} -> opening browser.")
+                        webbrowser.open(url)
+                        return
         except Exception:
+            pass
+
+        # Detect unrelated process already bound to host:port before spawning uvicorn
+        probe_host = "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host
+        try:
+            with socket.create_connection((probe_host, self.port), timeout=0.25):
+                msg = self.t("popupPortBusyBody").format(port=self.port)
+                self._log(f"ERROR: Port {self.port} is already in use by another application.")
+                messagebox.showerror(self.t("popupPortBusyTitle"), msg, parent=self.root)
+                return
+        except OSError:
             pass
 
         self._log(f"Starting ShopMonitor on {url} ...")
@@ -890,7 +914,28 @@ class ShopMonitorLauncher:
         self.root.mainloop()
 
 
+def _reexec_outside_venv_if_possible() -> None:
+    """Re-launch outside `.venv` via `.tools/python` on Windows so updates never lock `.venv`."""
+    if os.name != "nt" or os.environ.get("SHOPMONITOR_REEXEC") == "1":
+        return
+    try:
+        exe_path = Path(sys.executable).resolve()
+        venv_dir = (ROOT_DIR / ".venv").resolve()
+        if venv_dir not in exe_path.parents:
+            return
+        standalone = find_standalone_python(ROOT_DIR, gui=exe_path.name.lower() == "pythonw.exe")
+        if standalone is None or standalone.resolve() == exe_path:
+            return
+        env = os.environ.copy()
+        env["SHOPMONITOR_REEXEC"] = "1"
+        subprocess.Popen([str(standalone), *sys.argv], cwd=str(ROOT_DIR), env=env)
+        sys.exit(0)
+    except Exception:
+        return
+
+
 def main() -> None:
+    _reexec_outside_venv_if_possible()
     app = ShopMonitorLauncher()
     app.run()
 

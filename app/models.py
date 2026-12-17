@@ -59,6 +59,7 @@ class ItemModel(Base):
         CheckConstraint("is_active IN (0, 1)", name="is_active"),
         Index("idx_items_type", "item_type"),
         Index("idx_items_category", "category_id"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -102,6 +103,7 @@ class RecipeModel(Base):
         CheckConstraint("sale_price >= 0", name="sale_price"),
         CheckConstraint("is_active IN (0, 1)", name="is_active"),
         Index("idx_recipes_category", "category_id"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

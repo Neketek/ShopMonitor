@@ -6,7 +6,7 @@ from datetime import date
 
 from fastapi import HTTPException
 
-from app.db import date_to_utc_noon_iso, utc_now_iso
+from app.db import date_to_utc_noon_iso, escape_like, utc_now_iso
 from app.schemas import (
     ExcelImportPreviewResponse,
     PaginatedResponse,
@@ -28,6 +28,23 @@ SALES_SORT_COLUMNS: dict[str, str] = {
     "total_revenue": "total_revenue",
     "total_cogs": "total_cogs",
     "gross_profit": "(total_revenue - total_cogs)",
+}
+
+_MAPPING_TARGET_NAME_SQL = "CASE WHEN m.target_type = 'recipe' THEN r.name ELSE i.name END"
+_MAPPING_JOIN_SQL = """
+    FROM pos_name_mappings m
+    LEFT JOIN recipes r ON m.target_type = 'recipe' AND r.id = m.target_id
+    LEFT JOIN items i ON m.target_type = 'item' AND i.id = m.target_id
+"""
+_MAPPING_VALID_WHERE_SQL = (
+    "((m.target_type = 'recipe' AND r.id IS NOT NULL) OR (m.target_type = 'item' AND i.id IS NOT NULL))"
+)
+
+MAPPINGS_SORT_COLUMNS: dict[str, str] = {
+    "pos_name": "PY_LOWER(m.pos_name)",
+    "target_name": f"PY_LOWER({_MAPPING_TARGET_NAME_SQL})",
+    "target_type": "m.target_type",
+    "created_at": "m.created_at",
 }
 
 
@@ -223,29 +240,26 @@ def rematch_pos_names(conn: sqlite3.Connection, pos_names: list[str]) -> list[Po
 
 
 def list_mappings(conn: sqlite3.Connection) -> list[PosNameMappingResponse]:
-    recipes_by_id, items_by_id, _, _ = _load_target_lookups(conn)
-    rows = conn.execute("SELECT * FROM pos_name_mappings ORDER BY PY_LOWER(pos_name) ASC").fetchall()
-    result: list[PosNameMappingResponse] = []
-    for r in rows:
-        t_type = r["target_type"]
-        t_id = int(r["target_id"])
-        if t_type == "recipe" and t_id in recipes_by_id:
-            t_name = recipes_by_id[t_id]["name"]
-        elif t_type == "item" and t_id in items_by_id:
-            t_name = items_by_id[t_id]["name"]
-        else:
-            continue
-        result.append(
-            PosNameMappingResponse(
-                id=r["id"],
-                pos_name=r["pos_name"],
-                target_type=t_type,
-                target_id=t_id,
-                target_name=t_name,
-                created_at=r["created_at"],
-            )
+    rows = conn.execute(
+        f"""
+        SELECT m.id, m.pos_name, m.target_type, m.target_id, m.created_at,
+               {_MAPPING_TARGET_NAME_SQL} AS target_name
+        {_MAPPING_JOIN_SQL}
+        WHERE {_MAPPING_VALID_WHERE_SQL}
+        ORDER BY PY_LOWER(m.pos_name) ASC, m.id ASC
+        """
+    ).fetchall()
+    return [
+        PosNameMappingResponse(
+            id=int(r["id"]),
+            pos_name=r["pos_name"],
+            target_type=r["target_type"],
+            target_id=int(r["target_id"]),
+            target_name=r["target_name"],
+            created_at=r["created_at"],
         )
-    return result
+        for r in rows
+    ]
 
 
 def list_mappings_paged(
@@ -256,30 +270,56 @@ def list_mappings_paged(
     sort_dir: str = "asc",
     search: str | None = None,
 ) -> PaginatedResponse[PosNameMappingResponse]:
-    all_valid = list_mappings(conn)
+    clauses = [_MAPPING_VALID_WHERE_SQL]
+    params: list[object] = []
+
     if search and search.strip():
-        q = search.strip().lower()
-        all_valid = [m for m in all_valid if q in m.pos_name.lower() or q in m.target_name.lower()]
+        like = f"%{escape_like(search.strip())}%"
+        clauses.append(
+            f"(PY_LOWER(m.pos_name) LIKE ? ESCAPE '\\' OR PY_LOWER({_MAPPING_TARGET_NAME_SQL}) LIKE ? ESCAPE '\\')"
+        )
+        params.extend([like, like])
 
-    reverse = sort_dir.lower() == "desc"
-    if sort_by == "target_name":
-        all_valid.sort(key=lambda m: m.target_name.lower(), reverse=reverse)
-    elif sort_by == "target_type":
-        all_valid.sort(key=lambda m: (m.target_type, m.pos_name.lower()), reverse=reverse)
-    elif sort_by == "created_at":
-        all_valid.sort(key=lambda m: m.created_at, reverse=reverse)
-    else:
-        all_valid.sort(key=lambda m: m.pos_name.lower(), reverse=reverse)
+    where_sql = f"WHERE {' AND '.join(clauses)}"
+    total = int(
+        conn.execute(
+            f"SELECT COUNT(*) AS cnt {_MAPPING_JOIN_SQL} {where_sql}",
+            params,
+        ).fetchone()["cnt"]
+    )
 
-    total = len(all_valid)
     page = max(1, page)
     page_size = max(1, min(page_size, 200))
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
     page = min(page, total_pages)
-    start = (page - 1) * page_size
+    offset = (page - 1) * page_size
+
+    sort_expr = MAPPINGS_SORT_COLUMNS.get(sort_by, "PY_LOWER(m.pos_name)")
+    direction = "DESC" if sort_dir.lower() == "desc" else "ASC"
+    rows = conn.execute(
+        f"""
+        SELECT m.id, m.pos_name, m.target_type, m.target_id, m.created_at,
+               {_MAPPING_TARGET_NAME_SQL} AS target_name
+        {_MAPPING_JOIN_SQL}
+        {where_sql}
+        ORDER BY {sort_expr} {direction}, PY_LOWER(m.pos_name) ASC, m.id ASC
+        LIMIT ? OFFSET ?
+        """,
+        [*params, page_size, offset],
+    ).fetchall()
 
     return PaginatedResponse(
-        items=all_valid[start : start + page_size],
+        items=[
+            PosNameMappingResponse(
+                id=int(r["id"]),
+                pos_name=r["pos_name"],
+                target_type=r["target_type"],
+                target_id=int(r["target_id"]),
+                target_name=r["target_name"],
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ],
         total=total,
         page=page,
         page_size=page_size,

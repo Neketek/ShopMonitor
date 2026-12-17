@@ -50,6 +50,8 @@ $WINGET_PYTHON_ID      = "Python.Python.3.12"
 # ==============================================================================
 
 $explicitInstallDir = $PSBoundParameters.ContainsKey("InstallDir") -and (-not [string]::IsNullOrWhiteSpace($InstallDir))
+$explicitRepoUrl    = $PSBoundParameters.ContainsKey("RepoUrl") -and (-not [string]::IsNullOrWhiteSpace($RepoUrl))
+$explicitBranch     = $PSBoundParameters.ContainsKey("Branch") -and (-not [string]::IsNullOrWhiteSpace($Branch))
 
 if ([string]::IsNullOrWhiteSpace($RepoUrl)) {
     if ($env:SHOPMONITOR_REPO_URL) {
@@ -314,11 +316,14 @@ $projectRoot = $null
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $parentOfScript = Split-Path -Parent $scriptDir
 
+$usedExistingCheckout = $false
 if (-not $explicitInstallDir -and (Test-IsShopMonitorRoot $parentOfScript)) {
     $projectRoot = $parentOfScript
+    $usedExistingCheckout = $true
     Write-Info "Detected existing checkout at $projectRoot"
 } elseif (-not $explicitInstallDir -and (Test-IsShopMonitorRoot (Get-Location).Path)) {
     $projectRoot = (Get-Location).Path
+    $usedExistingCheckout = $true
     Write-Info "Detected existing checkout at $projectRoot"
 } else {
     if ($RepoUrl -like "*YOUR_USERNAME*") {
@@ -329,6 +334,7 @@ if (-not $explicitInstallDir -and (Test-IsShopMonitorRoot $parentOfScript)) {
     }
     if (Test-IsShopMonitorRoot $InstallDir) {
         $projectRoot = (Resolve-Path -LiteralPath $InstallDir).Path
+        $usedExistingCheckout = $true
         Write-Info "Using existing checkout at $projectRoot"
     } else {
         Write-Info "Cloning $RepoUrl (branch: $Branch) into $InstallDir ..."
@@ -341,6 +347,29 @@ if (-not $explicitInstallDir -and (Test-IsShopMonitorRoot $parentOfScript)) {
 }
 
 Set-Location -LiteralPath $projectRoot
+
+if ($usedExistingCheckout) {
+    if ($explicitRepoUrl) {
+        $originUrl = (& git remote get-url origin 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $originUrl -and ($originUrl.ToString().Trim() -ne $RepoUrl)) {
+            Write-Warn "Existing checkout remote 'origin' ($($originUrl.ToString().Trim())) differs from -RepoUrl ($RepoUrl). Pass -InstallDir to clone separately or update origin manually."
+        }
+    }
+    if ($explicitBranch) {
+        $curBranch = (& git rev-parse --abbrev-ref HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $curBranch -and ($curBranch.ToString().Trim() -ne $Branch)) {
+            $dirtyTracked = (& git status --porcelain --untracked-files=no 2>$null)
+            if ($dirtyTracked) {
+                throw "Cannot switch existing checkout to branch '$Branch': uncommitted changes present."
+            }
+            Write-Info "Switching existing checkout to branch '$Branch'..."
+            $swCode = Invoke-Native -FilePath "git" -Arguments @("checkout", $Branch)
+            if ($swCode -ne 0) {
+                throw "git checkout $Branch failed with exit code $swCode."
+            }
+        }
+    }
+}
 
 # ==============================================================================
 # Step 3: Ensure Node.js & npm are installed

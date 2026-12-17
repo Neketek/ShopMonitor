@@ -33,6 +33,7 @@ import {
 import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
+import { DecimalInput } from "../components/DecimalInput";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
 import type { Item, ItemType, SortDir, StocktakeLineInput } from "../types/api";
@@ -910,14 +911,11 @@ export function StocktakePage() {
                                             >
                                               <Minus className="h-4 w-4" />
                                             </button>
-                                            <input
-                                              type="number"
-                                              step="any"
-                                              min="0"
+                                            <DecimalInput
                                               placeholder="0"
                                               value={rawPkg}
-                                              onChange={(e) =>
-                                                setPackCount(item.id, pkg.id, e.target.value)
+                                              onValueChange={(val) =>
+                                                setPackCount(item.id, pkg.id, val)
                                               }
                                               className={`h-9 min-w-0 flex-1 rounded-lg border bg-white px-2.5 text-center text-sm font-semibold focus:outline-none ${
                                                 pkgInvalid
@@ -959,18 +957,15 @@ export function StocktakePage() {
                                       </div>
                                     </div>
                                     <div className="mt-2.5 flex items-center gap-2">
-                                      <input
-                                        type="number"
-                                        step="any"
-                                        min="0"
+                                      <DecimalInput
                                         placeholder={
                                           hasPackages
                                             ? "0"
                                             : String(Math.max(0, item.current_stock))
                                         }
                                         value={draft?.loose ?? ""}
-                                        onChange={(e) =>
-                                          setLooseCount(item.id, e.target.value)
+                                        onValueChange={(val) =>
+                                          setLooseCount(item.id, val)
                                         }
                                         className={`h-9 min-w-0 flex-1 rounded-lg border bg-white px-3 text-right text-sm font-semibold focus:outline-none ${
                                           ev.isLooseInvalid

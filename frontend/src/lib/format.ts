@@ -87,3 +87,24 @@ export function localDateTimeInputToIso(value: string | null | undefined): strin
   const offM = pad(absOffset % 60);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${sign}${offH}:${offM}`;
 }
+
+/**
+ * Normalize locale-formatted decimal input (supports both Ukrainian comma `1,5` and dot `1.5`,
+ * plus space/thousands separators). Returns null if the candidate is not a valid in-progress number.
+ */
+export function normalizeDecimalInput(
+  raw: string,
+  allowNegative = false,
+): string | null {
+  let cleaned = raw.replace(/[\s\u00a0\u202f']/g, "");
+  if (cleaned.includes(",") && cleaned.includes(".")) {
+    cleaned =
+      cleaned.lastIndexOf(",") > cleaned.lastIndexOf(".")
+        ? cleaned.replace(/\./g, "").replace(/,/g, ".")
+        : cleaned.replace(/,/g, "");
+  } else {
+    cleaned = cleaned.replace(/,/g, ".");
+  }
+  const pattern = allowNegative ? /^-?\d*\.?\d*$/ : /^\d*\.?\d*$/;
+  return pattern.test(cleaned) ? cleaned : null;
+}

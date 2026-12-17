@@ -595,6 +595,19 @@ export function useUpsertDailyRevenue() {
   });
 }
 
+export function useUpdateDailyRevenue() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: number; body: DailyRevenueUpsertInput }) =>
+      api.updateDailyRevenue(id, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: queryKeys.dailyRevenues });
+      qc.invalidateQueries({ queryKey: queryKeys.financeSummary });
+      qc.invalidateQueries({ queryKey: queryKeys.inventoryReport });
+    },
+  });
+}
+
 export function useDeleteDailyRevenue() {
   const qc = useQueryClient();
   return useMutation({
