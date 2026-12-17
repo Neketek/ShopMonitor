@@ -34,6 +34,9 @@ import type {
   StockReceiptBatchInput,
   Stocktake,
   StocktakeCreateInput,
+  Supplier,
+  SupplierCreateInput,
+  SupplierUpdateInput,
   WriteoffBatchInput,
 } from "../types/api";
 
@@ -172,6 +175,36 @@ export const api = {
   deleteCategory: (id: number) =>
     request<void>(`/api/categories/${id}`, { method: "DELETE" }),
 
+  listSuppliers: () => request<Supplier[]>("/api/suppliers"),
+  listSuppliersPaged: (params: {
+    page: number;
+    page_size: number;
+    sort_by: string;
+    sort_dir: SortDir;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams({
+      page: String(params.page),
+      page_size: String(params.page_size),
+      sort_by: params.sort_by,
+      sort_dir: params.sort_dir,
+    });
+    if (params.search?.trim()) qs.set("search", params.search.trim());
+    return request<PaginatedResponse<Supplier>>(`/api/suppliers/paged?${qs}`);
+  },
+  createSupplier: (body: SupplierCreateInput) =>
+    request<Supplier>("/api/suppliers", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateSupplier: (id: number, body: SupplierUpdateInput) =>
+    request<Supplier>(`/api/suppliers/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteSupplier: (id: number) =>
+    request<void>(`/api/suppliers/${id}`, { method: "DELETE" }),
+
   listPackages: (params: { item_id?: number; search?: string } = {}) => {
     const qs = new URLSearchParams();
     if (params.item_id != null) qs.set("item_id", String(params.item_id));
@@ -267,10 +300,11 @@ export const api = {
   deleteRecipe: (id: number) =>
     request<void>(`/api/recipes/${id}`, { method: "DELETE" }),
 
-  listMovements: (params: { limit?: number; movement_type?: string } = {}) => {
+  listMovements: (params: { limit?: number; movement_type?: string; supplier_id?: number } = {}) => {
     const qs = new URLSearchParams();
     qs.set("limit", String(params.limit ?? 100));
     if (params.movement_type) qs.set("movement_type", params.movement_type);
+    if (params.supplier_id != null) qs.set("supplier_id", String(params.supplier_id));
     return request<StockMovement[]>(`/api/stock/movements?${qs}`);
   },
   listMovementsPaged: (params: {
@@ -280,6 +314,7 @@ export const api = {
     sort_dir: SortDir;
     item_id?: number;
     movement_type?: string;
+    supplier_id?: number;
   }) => {
     const qs = new URLSearchParams({
       page: String(params.page),
@@ -289,6 +324,7 @@ export const api = {
     });
     if (params.item_id != null) qs.set("item_id", String(params.item_id));
     if (params.movement_type) qs.set("movement_type", params.movement_type);
+    if (params.supplier_id != null) qs.set("supplier_id", String(params.supplier_id));
     return request<PaginatedResponse<StockMovement>>(
       `/api/stock/movements/paged?${qs}`,
     );

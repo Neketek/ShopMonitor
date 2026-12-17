@@ -306,11 +306,21 @@ def test_launcher_start_server_streams_logs_and_handles_port_collision(monkeypat
     inst.root = None  # type: ignore[assignment]
     inst.status_lbl = type("FakeLbl", (), {"config": lambda self, **kw: None})()  # type: ignore[assignment]
 
+    import threading
+
     logged: list[str] = []
     popups: list[tuple[str, str]] = []
+    exit_done = threading.Event()
     inst._log = logged.append  # type: ignore[method-assign]
     inst._refresh_texts = lambda: None  # type: ignore[method-assign]
-    inst._ui_call = lambda fn: fn()  # type: ignore[method-assign]
+
+    def run_ui_cb(fn: object) -> None:
+        assert callable(fn)
+        fn()
+        if inst.server_proc is None:
+            exit_done.set()
+
+    inst._ui_call = run_ui_cb  # type: ignore[method-assign]
 
     monkeypatch.setattr(launcher_mod, "is_environment_ready", lambda: True)
     monkeypatch.setattr(launcher_mod.messagebox, "showerror", lambda title, msg, **kw: popups.append((title, msg)))
@@ -346,17 +356,13 @@ def test_launcher_start_server_streams_logs_and_handles_port_collision(monkeypat
         child_code = "import sys; print('server boot line'); print('fatal boot err', file=sys.stderr); sys.exit(2)"
         return real_popen([sys.executable, "-u", "-c", child_code], **kwargs)  # type: ignore[arg-type]
 
+    exit_done.clear()
     monkeypatch.setattr(launcher_mod.subprocess, "Popen", fake_popen)
     inst._start_server()
     proc = inst.server_proc
     assert proc is not None
     proc.wait(timeout=10)
-    # Wait briefly for reader thread to flush exit callback
-    import time
-
-    deadline = time.monotonic() + 5.0
-    while inst.server_proc is not None and time.monotonic() < deadline:
-        time.sleep(0.05)
+    assert exit_done.wait(timeout=5.0)
 
     assert "server boot line" in logged
     assert "fatal boot err" in logged
@@ -396,16 +402,18 @@ def test_database_status_detection_and_launcher_labels(tmp_path: Path) -> None:
     assert st_missing.head_revision == HEAD_REVISION
     assert not missing_db.exists()
 
-    # 2. Outdated Alembic revision (0002 -> 0004) -> upgrade_required (pending_count=2)
+    # 2. Outdated Alembic revision (0002 -> HEAD) -> upgrade_required
     old_db = tmp_path / "old.db"
     cfg = make_alembic_config(old_db)
     cfg.attributes["backup_done"] = True
     command.upgrade(cfg, "0002_integrity_hardening")
     st_old = get_database_status(ROOT_DIR, db_path=old_db)
+    head_short = HEAD_REVISION.split("_", 1)[0]
+    expected_pending = int(head_short) - 2
     assert st_old.state == "upgrade_required"
     assert st_old.current_revision == "0002_integrity_hardening"
     assert st_old.head_revision == HEAD_REVISION
-    assert st_old.pending_count == 2
+    assert st_old.pending_count == expected_pending
 
     # 3. Upgraded to HEAD -> up_to_date
     init_db(old_db)
@@ -449,11 +457,11 @@ def test_database_status_detection_and_launcher_labels(tmp_path: Path) -> None:
     inst.lang = "en"
     inst._db_status = st_old
     inst._apply_db_status()
-    assert "0002 → 0004" in str(recorded["title"]["text"])
-    assert "Upgrade required (2)" in str(recorded["status"]["text"])
+    assert f"0002 → {head_short}" in str(recorded["title"]["text"])
+    assert f"Upgrade required ({expected_pending})" in str(recorded["status"]["text"])
 
     inst.lang = "uk"
     inst._db_status = st_ok
     inst._apply_db_status()
-    assert str(recorded["title"]["text"]) == "База даних (0004)"
+    assert str(recorded["title"]["text"]) == f"База даних ({head_short})"
     assert "Актуальна" in str(recorded["status"]["text"])

@@ -298,6 +298,64 @@ def test_recipe_rejects_unset_zero_and_negative_ingredient_quantities(client: Te
         assert res.status_code == 422
 
 
+def test_empty_placeholder_recipe_lifecycle_and_sales(client: TestClient) -> None:
+    # Create empty recipe (0 components) by omitting ingredients or passing []
+    r1 = client.post("/api/recipes", json={"name": "Future Matcha", "sale_price": 4.5})
+    assert r1.status_code == 201
+    rec = r1.json()
+    assert rec["ingredients"] == []
+    assert rec["cost_price"] == 0.0
+    assert rec["margin"] == 4.5
+    assert rec["margin_percent"] == 100.0
+
+    # Edit metadata without touching ingredients -> remains empty
+    upd_meta = client.patch(f"/api/recipes/{rec['id']}", json={"notes": "TBD seasonal drink", "sale_price": 5.0})
+    assert upd_meta.status_code == 200
+    assert upd_meta.json()["ingredients"] == []
+    assert upd_meta.json()["sale_price"] == 5.0
+
+    # Recording and reversing a sale against a 0-component recipe works cleanly
+    sale = client.post(
+        "/api/sales",
+        json={
+            "source": "manual",
+            "lines": [
+                {
+                    "pos_name": "Future Matcha",
+                    "quantity": 2,
+                    "unit_price": 5.0,
+                    "target_type": "recipe",
+                    "target_id": rec["id"],
+                }
+            ],
+        },
+    )
+    assert sale.status_code == 201
+    sale_data = sale.json()
+    assert sale_data["total_revenue"] == 10.0
+    assert sale_data["total_cogs"] == 0.0
+    rev = client.post(f"/api/sales/{sale_data['id']}/reverse")
+    assert rev.status_code == 200
+    assert rev.json()["is_reversed"] is True
+
+    # Populate components later, then clear back to empty []
+    milk = client.post(
+        "/api/items",
+        json={"name": "Oat Milk", "item_type": "ingredient", "unit": "ml", "purchase_price": 0.01},
+    ).json()
+    filled = client.patch(
+        f"/api/recipes/{rec['id']}",
+        json={"ingredients": [{"item_id": milk["id"], "quantity": 200}]},
+    )
+    assert filled.status_code == 200
+    assert filled.json()["cost_price"] == 2.0
+
+    cleared = client.patch(f"/api/recipes/{rec['id']}", json={"ingredients": []})
+    assert cleared.status_code == 200
+    assert cleared.json()["ingredients"] == []
+    assert cleared.json()["cost_price"] == 0.0
+
+
 def test_shop_logo_upload_serve_validation_and_delete(client: TestClient) -> None:
     # Initially no logo
     s0 = client.get("/api/settings").json()

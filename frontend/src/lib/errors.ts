@@ -13,6 +13,7 @@ const EXACT_UK: Record<string, string> = {
   "Excel file is empty": "Excel-файл порожній.",
   "Excel file contains no worksheets": "Excel-файл не містить жодного аркуша.",
   "Category not found": "Категорію не знайдено.",
+  "Supplier not found": "Постачальника не знайдено.",
   "Package not found": "Упаковку не знайдено.",
   "Package quantity in base units must be greater than zero":
     "Кількість базових одиниць в упаковці має бути більшою за 0.",
@@ -99,6 +100,10 @@ const PATTERN_UK: PatternRule[] = [
     (_, name) => `Категорія «${name}» вже існує.`,
   ],
   [
+    /^Supplier '(.+)' already exists$/,
+    (_, name) => `Постачальник «${name}» вже існує.`,
+  ],
+  [
     /^Package '(.+)' already exists for this item$/,
     (_, name) => `Упаковка «${name}» вже існує для цього товару.`,
   ],
@@ -154,6 +159,7 @@ const PATTERN_UK: PatternRule[] = [
   ],
   [/^Ingredient item\(s\) not found/, () => "Один або кілька інгредієнтів не знайдено на складі."],
   [/^Category \d+ not found$/, () => "Обрану категорію не знайдено."],
+  [/^Supplier \d+ not found$/, () => "Обраного постачальника не знайдено."],
   [/^Item \d+ not found$/, () => "Обрану позицію складу не знайдено."],
   [/^Recipe \d+ not found$/, () => "Обрану техкарту не знайдено."],
   [/Input should be greater than 0/, () => "Значення має бути більшим за 0."],

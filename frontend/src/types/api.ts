@@ -52,6 +52,28 @@ export interface CategoryUpdateInput {
   notes?: string;
 }
 
+export interface Supplier {
+  id: number;
+  name: string;
+  contact: string;
+  notes: string;
+  receipts_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SupplierCreateInput {
+  name: string;
+  contact?: string;
+  notes?: string;
+}
+
+export interface SupplierUpdateInput {
+  name?: string;
+  contact?: string;
+  notes?: string;
+}
+
 export interface ItemPackageSummary {
   id: number;
   item_id: number;
@@ -199,7 +221,9 @@ export interface StockReceiptLineInput {
 
 export interface StockReceiptBatchInput {
   occurred_at?: string | null;
+  supplier_id?: number | null;
   note?: string;
+  comment?: string;
   lines: StockReceiptLineInput[];
 }
 
@@ -217,6 +241,8 @@ export interface StockMovement {
   package_name_snapshot: string | null;
   package_quantity: number | null;
   package_size_snapshot: number | null;
+  supplier_id: number | null;
+  supplier_name: string | null;
   reason: string;
   is_reversed: boolean;
   occurred_at: string;

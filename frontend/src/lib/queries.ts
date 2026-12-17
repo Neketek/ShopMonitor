@@ -22,6 +22,8 @@ import type {
   SortDir,
   StockReceiptBatchInput,
   StocktakeCreateInput,
+  SupplierCreateInput,
+  SupplierUpdateInput,
   WriteoffBatchInput,
 } from "../types/api";
 
@@ -29,6 +31,7 @@ export const queryKeys = {
   settings: ["settings"] as const,
   dashboard: ["dashboard"] as const,
   categories: ["categories"] as const,
+  suppliers: ["suppliers"] as const,
   packages: ["packages"] as const,
   items: ["items"] as const,
   recipes: ["recipes"] as const,
@@ -130,6 +133,60 @@ export function useDeleteCategory() {
       qc.invalidateQueries({ queryKey: queryKeys.categories });
       qc.invalidateQueries({ queryKey: queryKeys.items });
       qc.invalidateQueries({ queryKey: queryKeys.recipes });
+    },
+  });
+}
+
+export function useSuppliers() {
+  return useQuery({
+    queryKey: queryKeys.suppliers,
+    queryFn: api.listSuppliers,
+  });
+}
+
+export function useSuppliersPaged(params: {
+  page: number;
+  page_size: number;
+  sort_by: string;
+  sort_dir: SortDir;
+  search?: string;
+}) {
+  return useQuery({
+    queryKey: [...queryKeys.suppliers, "paged", params],
+    queryFn: () => api.listSuppliersPaged(params),
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useCreateSupplier() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: SupplierCreateInput) => api.createSupplier(body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: queryKeys.suppliers });
+    },
+  });
+}
+
+export function useUpdateSupplier() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: number; body: SupplierUpdateInput }) =>
+      api.updateSupplier(id, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: queryKeys.suppliers });
+      qc.invalidateQueries({ queryKey: queryKeys.movements });
+    },
+  });
+}
+
+export function useDeleteSupplier() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: number) => api.deleteSupplier(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: queryKeys.suppliers });
+      qc.invalidateQueries({ queryKey: queryKeys.movements });
     },
   });
 }
@@ -394,6 +451,7 @@ export function useCreateReceipts() {
       qc.invalidateQueries({ queryKey: queryKeys.items });
       qc.invalidateQueries({ queryKey: queryKeys.recipes });
       qc.invalidateQueries({ queryKey: queryKeys.movements });
+      qc.invalidateQueries({ queryKey: queryKeys.suppliers });
       qc.invalidateQueries({ queryKey: queryKeys.dashboard });
     },
   });
@@ -420,6 +478,7 @@ export function useReverseMovement() {
       qc.invalidateQueries({ queryKey: queryKeys.items });
       qc.invalidateQueries({ queryKey: queryKeys.recipes });
       qc.invalidateQueries({ queryKey: queryKeys.movements });
+      qc.invalidateQueries({ queryKey: queryKeys.suppliers });
       qc.invalidateQueries({ queryKey: queryKeys.inventoryReport });
       qc.invalidateQueries({ queryKey: queryKeys.dashboard });
     },

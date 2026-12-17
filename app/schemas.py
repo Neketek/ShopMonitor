@@ -137,6 +137,38 @@ class CategoryResponse(BaseModel):
     updated_at: str
 
 
+class SupplierCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    contact: str = Field(default="", max_length=120)
+    notes: str = Field(default="", max_length=300)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, v: str) -> str:
+        return _strip_non_empty(v)
+
+
+class SupplierUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    contact: str | None = Field(default=None, max_length=120)
+    notes: str | None = Field(default=None, max_length=300)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, v: str | None) -> str | None:
+        return _strip_optional_non_empty(v)
+
+
+class SupplierResponse(BaseModel):
+    id: int
+    name: str
+    contact: str
+    notes: str
+    receipts_count: int = 0
+    created_at: str
+    updated_at: str
+
+
 class ItemCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     item_type: ItemType
@@ -309,12 +341,14 @@ class StockReceiptLineInput(BaseModel):
     unit_cost: NonNegFloat | None = None
     total_cost: NonNegFloat | None = None
     sale_price: NonNegFloat | None = None
-    reason: str = Field(default="", max_length=300)
+    reason: str = Field(default="", max_length=255)
 
 
 class StockReceiptBatchInput(BaseModel):
     occurred_at: str | None = None
-    note: str = Field(default="", max_length=300)
+    supplier_id: PosInt | None = None
+    note: str = Field(default="", max_length=255)
+    comment: str | None = Field(default=None, max_length=255)
     lines: list[StockReceiptLineInput] = Field(..., min_length=1, max_length=500)
 
     @field_validator("occurred_at")
@@ -337,6 +371,8 @@ class StockMovementResponse(BaseModel):
     package_name_snapshot: str | None = None
     package_quantity: float | None = None
     package_size_snapshot: float | None = None
+    supplier_id: int | None = None
+    supplier_name: str | None = None
     reason: str
     is_reversed: bool
     occurred_at: str

@@ -79,13 +79,13 @@ function RecipeModalForm({
   );
   const [notes, setNotes] = useState(recipe ? recipe.notes : "");
   const [rows, setRows] = useState<DraftRow[]>(() =>
-    recipe && recipe.ingredients.length > 0
+    recipe
       ? recipe.ingredients.map((ing) => ({
           key: rowSeq++,
           item_id: String(ing.item_id),
           quantity: String(ing.quantity),
         }))
-      : [{ key: rowSeq++, item_id: "", quantity: "" }],
+      : [],
   );
   const [validationError, setValidationError] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState(false);
@@ -306,55 +306,61 @@ function RecipeModalForm({
             </button>
           </div>
 
-          <div className="space-y-2">
-            {rows.map((row) => {
-              const selected = itemById.get(Number(row.item_id));
-              const qty = Number(row.quantity);
-              const lineCost =
-                selected && qty > 0 ? qty * selected.purchase_price : null;
-              const qtyEnteredInvalid =
-                row.quantity.trim() !== "" && isQtyInvalid(row.quantity);
-              const showQtyError =
-                qtyEnteredInvalid || (submitted && isQtyInvalid(row.quantity));
-              return (
-                <div
-                  key={row.key}
-                  className="grid grid-cols-[1fr_95px_34px] items-center gap-2 sm:grid-cols-[1fr_105px_85px_34px]"
-                >
-                  <SearchableItemSelect
-                    items={selectableItems}
-                    value={row.item_id}
-                    disabledIds={disabledIds}
-                    settings={settings}
-                    placeholder={t("recModal.selectItem")}
-                    onChange={(val) => updateRow(row.key, "item_id", val)}
-                  />
-                  <DecimalInput
-                    required
-                    value={row.quantity}
-                    onValueChange={(val) => updateRow(row.key, "quantity", val)}
-                    placeholder={t("recModal.qty")}
-                    className={`h-9 rounded-lg border bg-white px-2.5 text-sm focus:outline-none ${
-                      showQtyError
-                        ? "border-red-500 ring-2 ring-red-500/15 focus:border-red-600"
-                        : "border-stone-300 focus:border-espresso-700"
-                    }`}
-                  />
-                  <div className="hidden text-right text-xs font-medium text-stone-500 sm:block">
-                    {lineCost != null ? formatMoney(lineCost, settings, lang) : "—"}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => removeRow(row.key)}
-                    aria-label="Remove ingredient"
-                    className="grid h-9 w-9 place-items-center rounded-lg border border-stone-200 text-stone-500 hover:bg-red-50 hover:text-red-700"
+          {rows.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-stone-300 bg-stone-50/70 px-3 py-3 text-center text-xs text-stone-500">
+              {t("recModal.emptyIngredientsHint")}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {rows.map((row) => {
+                const selected = itemById.get(Number(row.item_id));
+                const qty = Number(row.quantity);
+                const lineCost =
+                  selected && qty > 0 ? qty * selected.purchase_price : null;
+                const qtyEnteredInvalid =
+                  row.quantity.trim() !== "" && isQtyInvalid(row.quantity);
+                const showQtyError =
+                  qtyEnteredInvalid || (submitted && isQtyInvalid(row.quantity));
+                return (
+                  <div
+                    key={row.key}
+                    className="grid grid-cols-[1fr_95px_34px] items-center gap-2 sm:grid-cols-[1fr_105px_85px_34px]"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
+                    <SearchableItemSelect
+                      items={selectableItems}
+                      value={row.item_id}
+                      disabledIds={disabledIds}
+                      settings={settings}
+                      placeholder={t("recModal.selectItem")}
+                      onChange={(val) => updateRow(row.key, "item_id", val)}
+                    />
+                    <DecimalInput
+                      required
+                      value={row.quantity}
+                      onValueChange={(val) => updateRow(row.key, "quantity", val)}
+                      placeholder={t("recModal.qty")}
+                      className={`h-9 rounded-lg border bg-white px-2.5 text-sm focus:outline-none ${
+                        showQtyError
+                          ? "border-red-500 ring-2 ring-red-500/15 focus:border-red-600"
+                          : "border-stone-300 focus:border-espresso-700"
+                      }`}
+                    />
+                    <div className="hidden text-right text-xs font-medium text-stone-500 sm:block">
+                      {lineCost != null ? formatMoney(lineCost, settings, lang) : "—"}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removeRow(row.key)}
+                      aria-label="Remove ingredient"
+                      className="grid h-9 w-9 place-items-center rounded-lg border border-stone-200 text-stone-500 hover:bg-red-50 hover:text-red-700"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           {validationError && (
             <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">

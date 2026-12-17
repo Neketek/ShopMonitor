@@ -20,6 +20,7 @@ import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
 import { DecimalInput } from "../components/DecimalInput";
 import { SearchableItemSelect } from "../components/SearchableItemSelect";
+import { SupplierSelectWithCreate } from "../components/SupplierSelectWithCreate";
 import { PaginationBar, SortableTh } from "../components/TableControls";
 import { toggleSort } from "../lib/table";
 import type { SortDir, StockReceiptLineInput } from "../types/api";
@@ -88,7 +89,8 @@ export function ReceivingPage() {
   );
 
   const [occurredAt, setOccurredAt] = useState(currentLocalDateTimeInput);
-  const [note, setNote] = useState("");
+  const [supplierId, setSupplierId] = useState("");
+  const [comment, setComment] = useState("");
   const [rawLines, setRawLines] = useState<ReceiptDraftLine[]>(() => [
     {
       key: lineSeq++,
@@ -257,15 +259,23 @@ export function ReceivingPage() {
       payloadLines.push(entry);
     }
 
+    const cleanedComment = comment.trim();
+    if (cleanedComment.length > 255) {
+      pushToast(t("val.commentTooLong"), "error");
+      return;
+    }
+
     try {
       const isoOccurredAt = localDateTimeInputToIso(occurredAt);
       await createReceipts.mutateAsync({
         occurred_at: isoOccurredAt,
-        note: note.trim(),
+        supplier_id: supplierId ? Number(supplierId) : null,
+        comment: cleanedComment,
         lines: payloadLines,
       });
       setOccurredAt(currentLocalDateTimeInput());
-      setNote("");
+      setSupplierId("");
+      setComment("");
       setRawLines([
         {
           key: lineSeq++,
@@ -328,15 +338,35 @@ export function ReceivingPage() {
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-semibold text-stone-600">
-                    {t("rcv.note")}
+                    {t("rcv.supplier")}
                   </label>
-                  <input
-                    value={note}
-                    onChange={(e) => setNote(e.target.value)}
-                    placeholder={t("rcv.notePlaceholder")}
-                    className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:outline-none"
+                  <SupplierSelectWithCreate
+                    value={supplierId}
+                    onChange={setSupplierId}
                   />
                 </div>
+              </div>
+
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="block text-xs font-semibold text-stone-600">
+                    {t("rcv.comment")}
+                  </label>
+                  <span
+                    className={`text-[11px] ${
+                      comment.length >= 255 ? "font-semibold text-amber-700" : "text-stone-400"
+                    }`}
+                  >
+                    {comment.length} / 255
+                  </span>
+                </div>
+                <input
+                  maxLength={255}
+                  value={comment}
+                  onChange={(e) => setComment(e.target.value)}
+                  placeholder={t("rcv.commentPlaceholder")}
+                  className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:outline-none"
+                />
               </div>
 
               <div className="space-y-2.5">
@@ -656,6 +686,13 @@ export function ReceivingPage() {
                     onSort={handleSort}
                   />
                   <SortableTh
+                    label={t("rcv.colSupplier")}
+                    field="supplier_name"
+                    sortBy={sortBy}
+                    sortDir={sortDir}
+                    onSort={handleSort}
+                  />
+                  <SortableTh
                     label={t("rcv.colQty")}
                     field="quantity_delta"
                     sortBy={sortBy}
@@ -722,6 +759,9 @@ export function ReceivingPage() {
                       <td className="px-4 py-3 font-medium text-stone-900">
                         {m.item_name}
                       </td>
+                      <td className="px-4 py-3 text-xs text-stone-600">
+                        {m.supplier_name || "—"}
+                      </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         <div>
                           {m.quantity_delta >= 0 ? "+" : ""}
@@ -765,7 +805,7 @@ export function ReceivingPage() {
                       <td className="px-4 py-3 text-right whitespace-nowrap font-medium">
                         {formatMoney(m.total_cost, settings, lang)}
                       </td>
-                      <td className="px-4 py-3 text-xs text-stone-500">
+                      <td className="max-w-xs px-4 py-3 text-xs break-words text-stone-500">
                         {m.reason || "—"}
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">

@@ -20,6 +20,7 @@ from app.routers import (
     recipes,
     sales,
     stock,
+    suppliers,
 )
 from app.routers import settings as settings_router
 
@@ -63,6 +64,7 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(categories.router)
+    app.include_router(suppliers.router)
     app.include_router(items.router)
     app.include_router(packages.router)
     app.include_router(recipes.router)

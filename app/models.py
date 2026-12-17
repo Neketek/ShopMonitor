@@ -45,6 +45,18 @@ class CategoryModel(Base):
     updated_at: Mapped[str] = mapped_column(Text, nullable=False)
 
 
+class SupplierModel(Base):
+    __tablename__ = "suppliers"
+    __table_args__ = ({"sqlite_autoincrement": True},)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(120, collation="NOCASE"), nullable=False, unique=True)
+    contact: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    notes: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    created_at: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class ItemModel(Base):
     __tablename__ = "items"
     __table_args__ = (
@@ -155,6 +167,7 @@ class StockMovementModel(Base):
         Index("idx_stock_movements_item", "item_id"),
         Index("idx_stock_movements_type_date", "movement_type", "occurred_at"),
         Index("idx_stock_movements_ref", "reference_type", "reference_id"),
+        Index("idx_stock_movements_supplier", "supplier_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -173,6 +186,10 @@ class StockMovementModel(Base):
     package_name_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
     package_quantity: Mapped[float | None] = mapped_column(Float, nullable=True)
     package_size_snapshot: Mapped[float | None] = mapped_column(Float, nullable=True)
+    supplier_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("suppliers.id", ondelete="SET NULL"), nullable=True
+    )
+    supplier_name_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
     reference_type: Mapped[str | None] = mapped_column(Text, nullable=True)
     reference_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     reason: Mapped[str] = mapped_column(Text, nullable=False, server_default="")

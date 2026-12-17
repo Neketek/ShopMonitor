@@ -13,11 +13,13 @@ from app.schemas import (
     WriteoffBatchInput,
 )
 from app.services.packages import get_package_for_item
+from app.services.suppliers import get_supplier_row
 
 MOVEMENT_SORT_COLUMNS: dict[str, str] = {
     "occurred_at": "m.occurred_at",
     "movement_type": "m.movement_type",
     "item_name": "PY_LOWER(i.name)",
+    "supplier_name": "PY_LOWER(COALESCE(s.name, m.supplier_name_snapshot, ''))",
     "quantity_delta": "m.quantity_delta",
     "unit_cost": "m.unit_cost",
     "total_cost": "m.total_cost",
@@ -49,6 +51,8 @@ def _row_to_movement(row: sqlite3.Row) -> StockMovementResponse:
         package_size_snapshot=(
             round(float(row["package_size_snapshot"]), 4) if row["package_size_snapshot"] is not None else None
         ),
+        supplier_id=row["supplier_id"],
+        supplier_name=row["supplier_name"],
         reason=row["reason"],
         is_reversed=bool(row["is_reversed"]),
         occurred_at=row["occurred_at"],
@@ -60,6 +64,7 @@ def list_movements(
     conn: sqlite3.Connection,
     item_id: int | None = None,
     movement_type: str | None = None,
+    supplier_id: int | None = None,
     limit: int = 100,
 ) -> list[StockMovementResponse]:
     clauses: list[str] = []
@@ -71,15 +76,20 @@ def list_movements(
     if movement_type:
         clauses.append("m.movement_type = ?")
         params.append(movement_type)
+    if supplier_id is not None:
+        clauses.append("m.supplier_id = ?")
+        params.append(supplier_id)
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(max(1, min(limit, 500)))
 
     rows = conn.execute(
         f"""
-        SELECT m.*, i.name AS item_name, i.unit AS item_unit
+        SELECT m.*, i.name AS item_name, i.unit AS item_unit,
+               COALESCE(s.name, m.supplier_name_snapshot) AS supplier_name
         FROM stock_movements m
         JOIN items i ON i.id = m.item_id
+        LEFT JOIN suppliers s ON s.id = m.supplier_id
         {where_sql}
         ORDER BY m.occurred_at DESC, m.id DESC
         LIMIT ?
@@ -98,6 +108,7 @@ def list_movements_paged(
     sort_dir: str = "desc",
     item_id: int | None = None,
     movement_type: str | None = None,
+    supplier_id: int | None = None,
 ) -> PaginatedResponse[StockMovementResponse]:
     clauses: list[str] = []
     params: list[object] = []
@@ -108,6 +119,9 @@ def list_movements_paged(
     if movement_type:
         clauses.append("m.movement_type = ?")
         params.append(movement_type)
+    if supplier_id is not None:
+        clauses.append("m.supplier_id = ?")
+        params.append(supplier_id)
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     total = int(
@@ -127,9 +141,11 @@ def list_movements_paged(
 
     rows = conn.execute(
         f"""
-        SELECT m.*, i.name AS item_name, i.unit AS item_unit
+        SELECT m.*, i.name AS item_name, i.unit AS item_unit,
+               COALESCE(s.name, m.supplier_name_snapshot) AS supplier_name
         FROM stock_movements m
         JOIN items i ON i.id = m.item_id
+        LEFT JOIN suppliers s ON s.id = m.supplier_id
         {where_sql}
         ORDER BY {sort_expr} {direction}, m.id DESC
         LIMIT ? OFFSET ?
@@ -187,6 +203,13 @@ def ensure_no_newer_stocktake(
 def create_receipt_batch(conn: sqlite3.Connection, payload: StockReceiptBatchInput) -> list[StockMovementResponse]:
     now = utc_now_iso()
     occurred_at = (payload.occurred_at or "").strip() or now
+    supplier_id: int | None = None
+    supplier_name_snapshot: str | None = None
+    if payload.supplier_id is not None:
+        sup = get_supplier_row(conn, payload.supplier_id)
+        supplier_id = int(sup["id"])
+        supplier_name_snapshot = str(sup["name"])
+    batch_comment = (payload.comment if payload.comment is not None else payload.note).strip()
     created_ids: list[int] = []
 
     for line in payload.lines:
@@ -298,16 +321,17 @@ def create_receipt_batch(conn: sqlite3.Connection, payload: StockReceiptBatchInp
             (qty, new_purchase, new_sale, now, line.item_id),
         )
 
-        reason = line.reason.strip() or payload.note.strip()
+        reason = line.reason.strip() or batch_comment
         cursor = conn.execute(
             """
             INSERT INTO stock_movements (
                 item_id, movement_type, quantity_delta, unit_cost, total_cost,
                 previous_unit_cost, sale_price_snapshot, previous_sale_price, sale_price_applied,
                 package_id, package_name_snapshot, package_quantity, package_size_snapshot,
+                supplier_id, supplier_name_snapshot,
                 reference_type, reason, is_reversed, occurred_at, created_at
             )
-            VALUES (?, 'receipt', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'receipt', ?, 0, ?, ?)
+            VALUES (?, 'receipt', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'receipt', ?, 0, ?, ?)
             """,
             (
                 line.item_id,
@@ -322,6 +346,8 @@ def create_receipt_batch(conn: sqlite3.Connection, payload: StockReceiptBatchInp
                 package_name_snapshot,
                 package_quantity,
                 package_size_snapshot,
+                supplier_id,
+                supplier_name_snapshot,
                 reason,
                 occurred_at,
                 now,
@@ -332,9 +358,11 @@ def create_receipt_batch(conn: sqlite3.Connection, payload: StockReceiptBatchInp
     placeholders = ",".join("?" for _ in created_ids)
     rows = conn.execute(
         f"""
-        SELECT m.*, i.name AS item_name, i.unit AS item_unit
+        SELECT m.*, i.name AS item_name, i.unit AS item_unit,
+               COALESCE(s.name, m.supplier_name_snapshot) AS supplier_name
         FROM stock_movements m
         JOIN items i ON i.id = m.item_id
+        LEFT JOIN suppliers s ON s.id = m.supplier_id
         WHERE m.id IN ({placeholders})
         ORDER BY m.id ASC
         """,
@@ -423,9 +451,11 @@ def create_writeoff_batch(conn: sqlite3.Connection, payload: WriteoffBatchInput)
     placeholders = ",".join("?" for _ in created_ids)
     rows = conn.execute(
         f"""
-        SELECT m.*, i.name AS item_name, i.unit AS item_unit
+        SELECT m.*, i.name AS item_name, i.unit AS item_unit,
+               COALESCE(s.name, m.supplier_name_snapshot) AS supplier_name
         FROM stock_movements m
         JOIN items i ON i.id = m.item_id
+        LEFT JOIN suppliers s ON s.id = m.supplier_id
         WHERE m.id IN ({placeholders})
         ORDER BY m.id ASC
         """,
@@ -624,9 +654,11 @@ def reverse_receipt(conn: sqlite3.Connection, movement_id: int) -> StockMovement
     rev_id = int(cursor.lastrowid)
     row = conn.execute(
         """
-        SELECT m.*, i.name AS item_name, i.unit AS item_unit
+        SELECT m.*, i.name AS item_name, i.unit AS item_unit,
+               COALESCE(s.name, m.supplier_name_snapshot) AS supplier_name
         FROM stock_movements m
         JOIN items i ON i.id = m.item_id
+        LEFT JOIN suppliers s ON s.id = m.supplier_id
         WHERE m.id = ?
         """,
         (rev_id,),
