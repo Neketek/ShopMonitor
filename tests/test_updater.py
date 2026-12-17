@@ -378,3 +378,82 @@ def test_launcher_start_server_streams_logs_and_handles_port_collision(monkeypat
     assert any("Unhandled UI exception: boom callback" in line for line in logged)
     assert any("ValueError: boom callback" in line for line in logged)
     assert len(popups) == 1
+
+
+def test_database_status_detection_and_launcher_labels(tmp_path: Path) -> None:
+    import sqlite3
+
+    from alembic import command
+
+    import scripts.launcher as launcher_mod
+    from app.db import HEAD_REVISION, make_alembic_config
+    from scripts.updater import get_database_status
+
+    # 1. Missing DB -> not_initialized
+    missing_db = tmp_path / "missing.db"
+    st_missing = get_database_status(ROOT_DIR, db_path=missing_db)
+    assert st_missing.state == "not_initialized"
+    assert st_missing.head_revision == HEAD_REVISION
+    assert not missing_db.exists()
+
+    # 2. Outdated Alembic revision (0002 -> 0004) -> upgrade_required (pending_count=2)
+    old_db = tmp_path / "old.db"
+    cfg = make_alembic_config(old_db)
+    cfg.attributes["backup_done"] = True
+    command.upgrade(cfg, "0002_integrity_hardening")
+    st_old = get_database_status(ROOT_DIR, db_path=old_db)
+    assert st_old.state == "upgrade_required"
+    assert st_old.current_revision == "0002_integrity_hardening"
+    assert st_old.head_revision == HEAD_REVISION
+    assert st_old.pending_count == 2
+
+    # 3. Upgraded to HEAD -> up_to_date
+    init_db(old_db)
+    st_ok = get_database_status(ROOT_DIR, db_path=old_db)
+    assert st_ok.state == "up_to_date"
+    assert st_ok.current_revision == HEAD_REVISION
+    assert st_ok.pending_count == 0
+
+    # 4. Legacy pre-Alembic DB -> upgrade_required
+    legacy_db = tmp_path / "legacy_status.db"
+    conn = sqlite3.connect(str(legacy_db))
+    try:
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        conn.commit()
+    finally:
+        conn.close()
+    st_legacy = get_database_status(ROOT_DIR, db_path=legacy_db)
+    assert st_legacy.state == "upgrade_required"
+    assert st_legacy.current_revision == "legacy"
+
+    # 5. Corrupt non-SQLite file -> error
+    bad_db = tmp_path / "corrupt.db"
+    bad_db.write_bytes(b"not a sqlite database file at all")
+    st_bad = get_database_status(ROOT_DIR, db_path=bad_db)
+    assert st_bad.state == "error"
+
+    # 6. Launcher _apply_db_status renders both EN and UK strings cleanly
+    recorded: dict[str, dict[str, object]] = {"title": {}, "status": {}}
+
+    class _CapLbl:
+        def __init__(self, slot: str) -> None:
+            self.slot = slot
+
+        def config(self, **kw: object) -> None:
+            recorded[self.slot].update(kw)
+
+    inst = launcher_mod.ShopMonitorLauncher.__new__(launcher_mod.ShopMonitorLauncher)
+    inst.db_title_lbl = _CapLbl("title")  # type: ignore[assignment]
+    inst.db_status_lbl = _CapLbl("status")  # type: ignore[assignment]
+
+    inst.lang = "en"
+    inst._db_status = st_old
+    inst._apply_db_status()
+    assert "0002 → 0004" in str(recorded["title"]["text"])
+    assert "Upgrade required (2)" in str(recorded["status"]["text"])
+
+    inst.lang = "uk"
+    inst._db_status = st_ok
+    inst._apply_db_status()
+    assert str(recorded["title"]["text"]) == "База даних (0004)"
+    assert "Актуальна" in str(recorded["status"]["text"])

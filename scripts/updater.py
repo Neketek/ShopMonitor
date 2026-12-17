@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import json
 import os
@@ -70,6 +71,16 @@ class UpdateResult:
     backup_path: Path | None = None
     remote_commit: str = ""
     update_available: bool = False
+
+
+@dataclass
+class DatabaseStatus:
+    state: str  # "up_to_date" | "upgrade_required" | "not_initialized" | "error"
+    db_path: Path
+    current_revision: str = ""
+    head_revision: str = ""
+    pending_count: int = 0
+    error: str = ""
 
 
 _ANSI_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
@@ -399,6 +410,179 @@ def _resolve_db_path(root_dir: Path = ROOT_DIR) -> Path:
         p = Path(env_path)
         return p if p.is_absolute() else (root_dir / p).resolve()
     return root_dir / "data" / "shopmonitor.db"
+
+
+def _load_migration_graph(root_dir: Path = ROOT_DIR) -> tuple[dict[str, set[str]], list[str]]:
+    """Parse Alembic revision/down_revision metadata using stdlib ast only."""
+    versions_dir = root_dir / "alembic" / "versions"
+    graph: dict[str, set[str]] = {}
+    if not versions_dir.exists():
+        return graph, []
+
+    for path in sorted(versions_dir.glob("*.py")):
+        if path.name.startswith("__"):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except (OSError, SyntaxError):
+            continue
+        rev: str | None = None
+        down_raw: object = None
+        for node in tree.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                name = node.target.id
+                if name in ("revision", "down_revision"):
+                    with contextlib.suppress(ValueError):
+                        val = ast.literal_eval(node.value)
+                        if name == "revision" and isinstance(val, str):
+                            rev = val
+                        elif name == "down_revision":
+                            down_raw = val
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id in ("revision", "down_revision"):
+                        with contextlib.suppress(ValueError):
+                            val = ast.literal_eval(node.value)
+                            if target.id == "revision" and isinstance(val, str):
+                                rev = val
+                            elif target.id == "down_revision":
+                                down_raw = val
+        if not rev:
+            continue
+        parents: set[str] = set()
+        if isinstance(down_raw, str) and down_raw:
+            parents.add(down_raw)
+        elif isinstance(down_raw, (tuple, list)):
+            parents.update(p for p in down_raw if isinstance(p, str) and p)
+        graph[rev] = parents
+
+    all_parents = {p for ps in graph.values() for p in ps}
+    heads = sorted(rev for rev in graph if rev not in all_parents)
+    return graph, heads
+
+
+def _collect_ancestors(starts: set[str], graph: dict[str, set[str]]) -> set[str]:
+    visited: set[str] = set()
+    stack = list(starts)
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        stack.extend(graph.get(cur, ()))
+    return visited
+
+
+def _db_missing_prelive_extensions(conn: sqlite3.Connection, tables: set[str]) -> bool:
+    if "items" not in tables:
+        return False
+    if any(t not in tables for t in ("categories", "item_packages")):
+        return True
+    item_cols = {row[1] for row in conn.execute("PRAGMA table_info(items)").fetchall()}
+    if "category_id" not in item_cols:
+        return True
+    if "recipes" in tables:
+        rec_cols = {row[1] for row in conn.execute("PRAGMA table_info(recipes)").fetchall()}
+        if "category_id" not in rec_cols:
+            return True
+    if "stock_movements" in tables:
+        sm_cols = {row[1] for row in conn.execute("PRAGMA table_info(stock_movements)").fetchall()}
+        if any(
+            c not in sm_cols
+            for c in ("package_id", "package_name_snapshot", "package_quantity", "package_size_snapshot")
+        ):
+            return True
+    if "stocktake_lines" in tables:
+        st_cols = {row[1] for row in conn.execute("PRAGMA table_info(stocktake_lines)").fetchall()}
+        if "count_breakdown" not in st_cols:
+            return True
+    return False
+
+
+def get_database_status(root_dir: Path = ROOT_DIR, db_path: Path | None = None) -> DatabaseStatus:
+    """Inspect SQLite database migration status using Python stdlib only."""
+    target = (db_path or _resolve_db_path(root_dir)).resolve()
+    graph, heads = _load_migration_graph(root_dir)
+    head_label = ", ".join(heads)
+
+    if not target.exists() or target.stat().st_size == 0:
+        return DatabaseStatus(
+            state="not_initialized",
+            db_path=target,
+            head_revision=head_label,
+            pending_count=len(graph),
+        )
+
+    try:
+        conn = sqlite3.connect(str(target), timeout=1.5)
+        try:
+            conn.execute("PRAGMA busy_timeout=1500;")
+            tables = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            user_tables = tables - {"alembic_version"}
+            if not user_tables:
+                return DatabaseStatus(
+                    state="not_initialized",
+                    db_path=target,
+                    head_revision=head_label,
+                    pending_count=len(graph),
+                )
+
+            if "alembic_version" not in tables:
+                head_anc = _collect_ancestors(set(heads), graph)
+                pending = max(1, len(head_anc - {"0001_initial_schema"}))
+                return DatabaseStatus(
+                    state="upgrade_required",
+                    db_path=target,
+                    current_revision="legacy",
+                    head_revision=head_label,
+                    pending_count=pending,
+                )
+
+            current_revs = {str(row[0]) for row in conn.execute("SELECT version_num FROM alembic_version").fetchall()}
+            current_label = ", ".join(sorted(current_revs))
+            head_set = set(heads)
+            if current_revs != head_set:
+                head_anc = _collect_ancestors(head_set, graph)
+                cur_anc = _collect_ancestors(current_revs, graph)
+                pending = len(head_anc - cur_anc)
+                return DatabaseStatus(
+                    state="upgrade_required",
+                    db_path=target,
+                    current_revision=current_label or "none",
+                    head_revision=head_label,
+                    pending_count=pending,
+                )
+
+            if _db_missing_prelive_extensions(conn, tables):
+                return DatabaseStatus(
+                    state="upgrade_required",
+                    db_path=target,
+                    current_revision=current_label,
+                    head_revision=head_label,
+                    pending_count=1,
+                )
+
+            return DatabaseStatus(
+                state="up_to_date",
+                db_path=target,
+                current_revision=current_label,
+                head_revision=head_label,
+                pending_count=0,
+            )
+        finally:
+            conn.close()
+    except Exception as exc:
+        return DatabaseStatus(
+            state="error",
+            db_path=target,
+            head_revision=head_label,
+            error=str(exc),
+        )
 
 
 def backup_database(log: LogFn = print, root_dir: Path = ROOT_DIR) -> Path | None:

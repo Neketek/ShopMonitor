@@ -37,12 +37,14 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from scripts.updater import (
+    DatabaseStatus,
     _format_cmd_for_log,
     _strip_ansi,
     check_or_update,
     find_standalone_python,
     get_app_version,
     get_configured_repo_url,
+    get_database_status,
     get_git_short_commit,
     get_venv_python,
     install_environment,
@@ -54,6 +56,11 @@ STRINGS: dict[str, dict[str, str]] = {
     "uk": {
         "subtitle": "Облік кав’ярні · Запуск та оновлення",
         "version": "Версія",
+        "dbLabel": "База даних",
+        "dbUpToDate": "Актуальна",
+        "dbUpgradeRequired": "Потрібне оновлення",
+        "dbNotInitialized": "Не ініціалізована",
+        "dbError": "Помилка перевірки БД",
         "run": "Запустити",
         "stop": "Зупинити сервер",
         "open": "Відкрити в браузері",
@@ -103,6 +110,11 @@ STRINGS: dict[str, dict[str, str]] = {
     "en": {
         "subtitle": "Coffee Shop Accounting · Launcher & Updater",
         "version": "Version",
+        "dbLabel": "Database",
+        "dbUpToDate": "Up to date",
+        "dbUpgradeRequired": "Upgrade required",
+        "dbNotInitialized": "Not initialized",
+        "dbError": "DB check error",
         "run": "Run",
         "stop": "Stop Server",
         "open": "Open in Browser",
@@ -340,11 +352,12 @@ class ShopMonitorLauncher:
         self.ssh_remote: bool = is_ssh_remote_url(self.repo_url)
         self._cached_version: str = get_app_version()
         self._cached_commit: str = get_git_short_commit()
+        self._db_status: DatabaseStatus = get_database_status()
 
         self.root = tk.Tk()
         self.root.title("ShopMonitor")
-        self.root.geometry("540x450")
-        self.root.minsize(480, 380)
+        self.root.geometry("540x485")
+        self.root.minsize(480, 420)
         self.root.configure(bg="#f7f4ef")
 
         ico_path = ROOT_DIR / "assets" / "shopmonitor.ico"
@@ -365,6 +378,7 @@ class ShopMonitorLauncher:
         self._refresh_texts()
         self._log(f"ShopMonitor v{self._cached_version} ({self._cached_commit})")
         self._log(f"Repo: {self.repo_url}")
+        self._log(self._format_db_status_log(self._db_status))
         if not is_environment_ready():
             self._log("Environment incomplete (.venv or frontend build missing) — click Install to set up.")
         elif self.ssh_remote:
@@ -466,8 +480,11 @@ class ShopMonitorLauncher:
         )
         info.pack(fill="x", pady=(0, 12))
 
+        app_row = tk.Frame(info, bg=card_bg)
+        app_row.pack(fill="x")
+
         self.version_lbl = tk.Label(
-            info,
+            app_row,
             text="",
             font=("Segoe UI", 10, "bold"),
             fg=text_dark,
@@ -477,7 +494,7 @@ class ShopMonitorLauncher:
         self.version_lbl.pack(side="left")
 
         self.status_lbl = tk.Label(
-            info,
+            app_row,
             text="",
             font=("Segoe UI", 9, "bold"),
             fg="#734227",
@@ -485,6 +502,31 @@ class ShopMonitorLauncher:
             anchor="e",
         )
         self.status_lbl.pack(side="right")
+
+        tk.Frame(info, bg="#efe8dd", height=1).pack(fill="x", pady=7)
+
+        db_row = tk.Frame(info, bg=card_bg)
+        db_row.pack(fill="x")
+
+        self.db_title_lbl = tk.Label(
+            db_row,
+            text="",
+            font=("Segoe UI", 9, "bold"),
+            fg=text_muted,
+            bg=card_bg,
+            anchor="w",
+        )
+        self.db_title_lbl.pack(side="left")
+
+        self.db_status_lbl = tk.Label(
+            db_row,
+            text="",
+            font=("Segoe UI", 9, "bold"),
+            fg=text_muted,
+            bg=card_bg,
+            anchor="e",
+        )
+        self.db_status_lbl.pack(side="right")
 
         # Primary Action Buttons (Run & Install/Update)
         btn_row = tk.Frame(body, bg=bg)
@@ -605,6 +647,54 @@ class ShopMonitorLauncher:
         else:
             self.status_lbl.config(text=self.t("statusReady"), fg="#734227")
 
+    @staticmethod
+    def _short_rev(rev: str) -> str:
+        if not rev:
+            return ""
+        parts = [p.strip() for p in rev.split(",") if p.strip()]
+        shortened = []
+        for part in parts:
+            prefix = part.split("_", 1)[0]
+            shortened.append(prefix if prefix.isdigit() else part[:12])
+        return ", ".join(shortened)
+
+    @staticmethod
+    def _format_db_status_log(status: DatabaseStatus) -> str:
+        if status.state == "up_to_date":
+            return f"Database: up to date ({status.current_revision})"
+        if status.state == "upgrade_required":
+            return f"Database: upgrade required ({status.current_revision} -> {status.head_revision})"
+        if status.state == "not_initialized":
+            return f"Database: not initialized yet ({status.db_path.name})"
+        return f"Database: status check error ({status.error})"
+
+    def _apply_db_status(self) -> None:
+        st = self._db_status
+        label = self.t("dbLabel")
+        cur_short = self._short_rev(st.current_revision)
+        head_short = self._short_rev(st.head_revision)
+
+        if st.state == "up_to_date":
+            left = f"{label} ({cur_short})" if cur_short else label
+            self.db_title_lbl.config(text=left)
+            self.db_status_lbl.config(text=f"✓ {self.t('dbUpToDate')}", fg="#246c49")
+        elif st.state == "upgrade_required":
+            if cur_short and head_short and cur_short != head_short:
+                left = f"{label} ({cur_short} → {head_short})"
+            elif head_short:
+                left = f"{label} (→ {head_short})"
+            else:
+                left = label
+            suffix = f" ({st.pending_count})" if st.pending_count > 0 else ""
+            self.db_title_lbl.config(text=left)
+            self.db_status_lbl.config(text=f"⬆ {self.t('dbUpgradeRequired')}{suffix}", fg="#b45309")
+        elif st.state == "not_initialized":
+            self.db_title_lbl.config(text=label)
+            self.db_status_lbl.config(text=self.t("dbNotInitialized"), fg="#6e6357")
+        else:
+            self.db_title_lbl.config(text=label)
+            self.db_status_lbl.config(text=self.t("dbError"), fg="#b42318")
+
     def _refresh_texts(self) -> None:
         installed = is_environment_ready()
         is_running = self.server_proc is not None and self.server_proc.poll() is None
@@ -614,6 +704,7 @@ class ShopMonitorLauncher:
         self.lang_btn.config(text="EN" if self.lang == "uk" else "UA")
         self.version_lbl.config(text=f"{self.t('version')}: v{self._cached_version} ({self._cached_commit})")
         self.log_title_lbl.config(text=self.t("logTitle"))
+        self._apply_db_status()
 
         if is_running:
             self.run_btn.config(
@@ -866,9 +957,12 @@ class ShopMonitorLauncher:
                         if self.server_proc is not proc or proc.poll() is not None:
                             return
 
-                        def mark_ready() -> None:
+                        new_db_status = get_database_status()
+
+                        def mark_ready(db_status: DatabaseStatus = new_db_status) -> None:
                             if self.server_proc is proc and proc.poll() is None:
                                 self.server_ready = True
+                                self._db_status = db_status
                                 self._refresh_texts()
 
                         self._ui_call(mark_ready)
@@ -910,6 +1004,7 @@ class ShopMonitorLauncher:
         was_ready = self.server_ready
         self.server_proc = None
         self.server_ready = False
+        self._db_status = get_database_status()
         self.status_lbl.config(text=self.t("statusStopped"), fg="#6e6357")
         self._refresh_texts()
 
@@ -995,11 +1090,13 @@ class ShopMonitorLauncher:
 
             new_ver = get_app_version()
             new_sha = get_git_short_commit()
+            new_db_status = get_database_status()
 
             def finish() -> None:
                 self.busy_mode = None
                 self._cached_version = new_ver
                 self._cached_commit = new_sha
+                self._db_status = new_db_status
                 if error_msg is not None:
                     self.remote_status = "error"
                     self._refresh_texts()
