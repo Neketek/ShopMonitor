@@ -297,6 +297,11 @@ function ItemModalForm({
   };
 
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [removePkgTarget, setRemovePkgTarget] = useState<{
+    id: number;
+    name: string;
+    quantity_in_base: number;
+  } | null>(null);
 
   const handleConfirmDelete = async () => {
     if (!effectiveItem) return;
@@ -500,7 +505,13 @@ function ItemModalForm({
                         </span>
                         <button
                           type="button"
-                          onClick={() => handleMarkRemoveExistingPackage(pkg.id)}
+                          onClick={() =>
+                            setRemovePkgTarget({
+                              id: pkg.id,
+                              name: pkg.name,
+                              quantity_in_base: pkg.quantity_in_base,
+                            })
+                          }
                           disabled={isPending}
                           className="text-stone-400 hover:text-red-600"
                           title={t("wh.deleteBtn")}
@@ -675,6 +686,30 @@ function ItemModalForm({
         isPending={deleteItem.isPending}
         onConfirm={handleConfirmDelete}
         onClose={() => setConfirmDeleteOpen(false)}
+      />
+      <ConfirmModal
+        open={Boolean(removePkgTarget) && Boolean(effectiveItem)}
+        title={t("confirm.deletePackage.title")}
+        subject={
+          removePkgTarget && effectiveItem
+            ? `${removePkgTarget.name} (${formatNumber(removePkgTarget.quantity_in_base, lang)} ${unitLabel(effectiveItem.unit)}) — ${effectiveItem.name}`
+            : undefined
+        }
+        details={[
+          t("confirm.deletePackage.d1"),
+          t("confirm.deletePackage.d2"),
+          t("confirm.deletePackage.d3"),
+        ]}
+        warningNote={t("confirm.applyDeleteOnSaveNote")}
+        confirmLabel={t("wh.deleteBtn")}
+        variant="danger"
+        onConfirm={() => {
+          if (removePkgTarget) {
+            handleMarkRemoveExistingPackage(removePkgTarget.id);
+            setRemovePkgTarget(null);
+          }
+        }}
+        onClose={() => setRemovePkgTarget(null)}
       />
     </>
   );

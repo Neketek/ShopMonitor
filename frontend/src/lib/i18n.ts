@@ -436,6 +436,13 @@ const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
     "confirm.deleteRecipe.d2": "Видалення автоматично блокується, якщо за цим рецептом уже є історія продажів.",
     "confirm.deleteRecipe.d3": "Якщо за рецептом були продажі, скористайтеся кнопкою «В архів» — вона приховає рецепт з активного меню без втрати історії.",
 
+    "confirm.removeRecipeIngredient.title": "Видалити інгредієнт із рецепта?",
+    "confirm.removeRecipeIngredient.d1": "Інгредієнт буде видалено зі складу цього рецепта після натискання «Зберегти» (скасування редагування залишить усе без змін).",
+    "confirm.removeRecipeIngredient.d2": "Собівартість і маржа рецепта перерахуються миттєво, а майбутні продажі більше не списуватимуть цей товар.",
+    "confirm.removeRecipeIngredient.d3": "Минулі продажі та поточний залишок на складі не зміняться, а сам товар залишиться на складі.",
+    "confirm.removeRecipeIngredient.note": "Зміна збережеться лише після натискання «Зберегти» у формі рецепта.",
+    "confirm.applyDeleteOnSaveNote": "Це фасування буде остаточно видалено після натискання «Зберегти» у формі товару (скасування залишить його на місці).",
+
     "confirm.deleteCategory.title": "Видалити категорію?",
     "confirm.deleteCategory.d1": "Категорію буде видалено з довідника.",
     "confirm.deleteCategory.d2": "Усі пов’язані товари та рецепти залишаться на місці — у них просто очиститься поле категорії («Без категорії»).",
@@ -943,6 +950,13 @@ const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
     "confirm.deleteRecipe.d1": "The recipe, its ingredient list, and any saved POS name mappings will be permanently removed.",
     "confirm.deleteRecipe.d2": "Deletion is automatically blocked if this recipe already has sales history.",
     "confirm.deleteRecipe.d3": "If the recipe has sales history, use Archive instead to hide it from the active menu without losing past data.",
+
+    "confirm.removeRecipeIngredient.title": "Remove component from recipe?",
+    "confirm.removeRecipeIngredient.d1": "This component will be removed from the recipe once you click Save (canceling keeps it unchanged).",
+    "confirm.removeRecipeIngredient.d2": "Live recipe COGS and margin recalculate immediately, and future sales will no longer deduct this item.",
+    "confirm.removeRecipeIngredient.d3": "Past sales and current warehouse stock are not affected, and the item itself stays in the warehouse.",
+    "confirm.removeRecipeIngredient.note": "Changes take effect only after clicking Save on the recipe.",
+    "confirm.applyDeleteOnSaveNote": "This package will be permanently deleted once you click Save on the item (canceling keeps it intact).",
 
     "confirm.deleteCategory.title": "Delete category?",
     "confirm.deleteCategory.d1": "The category will be permanently removed from the catalog.",

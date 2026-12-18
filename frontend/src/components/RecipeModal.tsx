@@ -12,7 +12,7 @@ import {
   useItems,
   useUpdateRecipe,
 } from "../lib/queries";
-import { formatMoney, safeFiniteNumber } from "../lib/format";
+import { formatMoney, formatNumber, safeFiniteNumber } from "../lib/format";
 import { localizeErrorMessage } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { useUiStore } from "../store/uiStore";
@@ -53,7 +53,7 @@ function RecipeModalForm({
   onSaved,
   onClose,
 }: RecipeModalProps) {
-  const { t, lang } = useT();
+  const { t, unitLabel, lang } = useT();
   const { data: settings } = useAppSettings();
   const { data: items = [] } = useItems();
   const pushToast = useUiStore((s) => s.pushToast);
@@ -140,6 +140,13 @@ function RecipeModalForm({
       prev.map((r) => (r.key === key ? { ...r, [field]: value } : r)),
     );
   };
+
+  const [removeIngredientTarget, setRemoveIngredientTarget] = useState<{
+    key: number;
+    itemName: string;
+    quantity: string;
+    unit: string;
+  } | null>(null);
 
   const removeRow = (key: number) => {
     setValidationError(null);
@@ -372,8 +379,19 @@ function RecipeModalForm({
                     </div>
                     <button
                       type="button"
-                      onClick={() => removeRow(row.key)}
-                      aria-label="Remove ingredient"
+                      onClick={() => {
+                        if (!selected) {
+                          removeRow(row.key);
+                          return;
+                        }
+                        setRemoveIngredientTarget({
+                          key: row.key,
+                          itemName: selected.name,
+                          quantity: row.quantity,
+                          unit: selected.unit,
+                        });
+                      }}
+                      aria-label={t("wh.deleteBtn")}
                       className="grid h-9 w-9 place-items-center rounded-lg border border-stone-200 text-stone-500 hover:bg-red-50 hover:text-red-700"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -469,6 +487,35 @@ function RecipeModalForm({
         isPending={deleteRecipe.isPending}
         onConfirm={handleConfirmDelete}
         onClose={() => setConfirmDeleteOpen(false)}
+      />
+      <ConfirmModal
+        open={Boolean(removeIngredientTarget)}
+        title={t("confirm.removeRecipeIngredient.title")}
+        subject={
+          removeIngredientTarget
+            ? `${removeIngredientTarget.itemName}${
+                removeIngredientTarget.quantity.trim() !== "" &&
+                Number.isFinite(Number(removeIngredientTarget.quantity))
+                  ? ` (${formatNumber(Number(removeIngredientTarget.quantity), lang)} ${unitLabel(removeIngredientTarget.unit)})`
+                  : ` (${unitLabel(removeIngredientTarget.unit)})`
+              }`
+            : undefined
+        }
+        details={[
+          t("confirm.removeRecipeIngredient.d1"),
+          t("confirm.removeRecipeIngredient.d2"),
+          t("confirm.removeRecipeIngredient.d3"),
+        ]}
+        warningNote={t("confirm.removeRecipeIngredient.note")}
+        confirmLabel={t("wh.deleteBtn")}
+        variant="warning"
+        onConfirm={() => {
+          if (removeIngredientTarget) {
+            removeRow(removeIngredientTarget.key);
+            setRemoveIngredientTarget(null);
+          }
+        }}
+        onClose={() => setRemoveIngredientTarget(null)}
       />
     </>
   );
