@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useMemo, useRef, useState, type FormEvent } from "react";
 import { Plus, Trash2, RotateCcw } from "lucide-react";
 import {
   useAppSettings,
@@ -79,6 +79,8 @@ export function WriteoffsPage() {
   );
 
   const [occurredAt, setOccurredAt] = useState(currentLocalDateTimeInput);
+  const [dateTouched, setDateTouched] = useState(false);
+  const submittingRef = useRef(false);
   const [defaultReason, setDefaultReason] = useState("");
   const [rawLines, setRawLines] = useState<WriteoffDraftLine[]>(() => [
     {
@@ -152,6 +154,7 @@ export function WriteoffsPage() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     const validatedLines = [];
     for (const l of lines) {
       const itemId = Number(l.item_id);
@@ -165,6 +168,10 @@ export function WriteoffsPage() {
         item && l.package_id
           ? item.packages.find((p) => String(p.id) === l.package_id)
           : undefined;
+      if (l.package_id && !validPkg) {
+        pushToast(t("val.packageDeleted"), "error");
+        return;
+      }
       validatedLines.push({
         item_id: itemId,
         quantity: qty,
@@ -173,14 +180,18 @@ export function WriteoffsPage() {
       });
     }
 
+    submittingRef.current = true;
     try {
-      const isoOccurredAt = localDateTimeInputToIso(occurredAt);
+      const isoOccurredAt = dateTouched
+        ? localDateTimeInputToIso(occurredAt)
+        : null;
       await createWriteoffs.mutateAsync({
         occurred_at: isoOccurredAt,
         reason: defaultReason.trim(),
         lines: validatedLines,
       });
       setOccurredAt(currentLocalDateTimeInput());
+      setDateTouched(false);
       setDefaultReason("");
       setRawLines([
         {
@@ -197,6 +208,8 @@ export function WriteoffsPage() {
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
       );
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -240,7 +253,10 @@ export function WriteoffsPage() {
                   <input
                     type="datetime-local"
                     value={occurredAt}
-                    onChange={(e) => setOccurredAt(e.target.value)}
+                    onChange={(e) => {
+                      setOccurredAt(e.target.value);
+                      setDateTouched(true);
+                    }}
                     className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:outline-none"
                   />
                 </div>

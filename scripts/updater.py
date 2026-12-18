@@ -32,7 +32,7 @@ import threading
 import time
 import urllib.request
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -566,11 +566,14 @@ def get_database_status(root_dir: Path = ROOT_DIR, db_path: Path | None = None) 
             head_set = set(heads)
             if not current_revs:
                 return DatabaseStatus(
-                    state="upgrade_required",
+                    state="error",
                     db_path=target,
-                    current_revision="none",
+                    current_revision="empty",
                     head_revision=head_label,
-                    pending_count=len(_collect_ancestors(head_set, graph)),
+                    error=(
+                        "Database has existing tables with empty alembic_version metadata "
+                        "(corrupted or unsupported legacy DB)"
+                    ),
                 )
 
             unknown_revs = current_revs - set(graph.keys())
@@ -641,7 +644,7 @@ def backup_database(log: LogFn = print, root_dir: Path = ROOT_DIR) -> Path | Non
                 raise TimeoutError(f"Timed out backing up database: {db_path}")
 
         src.backup(dst, pages=64, progress=_check_deadline, sleep=0.05)
-    except Exception:
+    except BaseException:
         if dst is not None:
             with contextlib.suppress(Exception):
                 dst.close()
@@ -651,11 +654,14 @@ def backup_database(log: LogFn = print, root_dir: Path = ROOT_DIR) -> Path | Non
         tmp_file.unlink(missing_ok=True)
         raise
     else:
-        dst.close()
-        src.close()
+        try:
+            dst.close()
+        finally:
+            with contextlib.suppress(Exception):
+                src.close()
         try:
             os.replace(tmp_file, backup_file)
-        except Exception:
+        except BaseException:
             tmp_file.unlink(missing_ok=True)
             raise
 
@@ -667,21 +673,94 @@ def backup_database(log: LogFn = print, root_dir: Path = ROOT_DIR) -> Path | Non
     return backup_file
 
 
+@contextlib.contextmanager
+def _migration_lock(db_path: Path, timeout: float = 15.0) -> Iterator[None]:
+    """Acquire the cross-process migration lock file matching app/db.py (stdlib-only)."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = db_path.parent / f"{db_path.name}.migrate.lock"
+    lock_file = lock_path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0)
+            if lock_path.stat().st_size == 0:
+                lock_file.write(b"\0")
+                lock_file.flush()
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for database migration lock: {lock_path}") from None
+                    time.sleep(0.1)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for database migration lock: {lock_path}") from None
+                    time.sleep(0.1)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    finally:
+        lock_file.close()
+
+
 def _restore_database_backup(backup_path: Path, log: LogFn, root_dir: Path = ROOT_DIR) -> None:
-    """Restore a pre-update SQLite backup atomically and drop stale WAL/SHM/journal sidecars."""
+    """Restore a pre-update SQLite backup via the online backup API under the migration lock."""
     if not backup_path.exists():
         return
     db_path = _resolve_db_path(root_dir)
-    tmp_restore = db_path.parent / f".{db_path.name}.restore-{os.getpid()}.tmp"
-    try:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(backup_path, tmp_restore)
-        os.replace(tmp_restore, db_path)
-    except Exception:
-        tmp_restore.unlink(missing_ok=True)
-        raise
-    for suffix in ("-wal", "-shm", "-journal"):
-        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with _migration_lock(db_path, timeout=15.0):
+        deadline = time.monotonic() + 30.0
+        src: sqlite3.Connection | None = None
+        dst: sqlite3.Connection | None = None
+        try:
+            src = sqlite3.connect(str(backup_path), timeout=5.0)
+            src.execute("PRAGMA busy_timeout=5000;")
+            dst = sqlite3.connect(str(db_path), timeout=5.0)
+            dst.execute("PRAGMA busy_timeout=5000;")
+
+            def _check_deadline(_status: int, _remaining: int, _total: int) -> None:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"Timed out restoring database backup: {backup_path}")
+
+            src.backup(dst, pages=64, progress=_check_deadline, sleep=0.05)
+            with contextlib.suppress(sqlite3.OperationalError):
+                dst.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except BaseException:
+            if dst is not None:
+                with contextlib.suppress(Exception):
+                    dst.close()
+            if src is not None:
+                with contextlib.suppress(Exception):
+                    src.close()
+            raise
+        else:
+            try:
+                dst.close()
+            finally:
+                with contextlib.suppress(Exception):
+                    src.close()
     log(f"Restored database from pre-update backup: {backup_path.name}")
 
 
@@ -823,15 +902,17 @@ def _apply_post_pull_steps(
         _sync_python_env(log=log, root_dir=root_dir)
 
     # Build frontend BEFORE mutating the database so a failed npm/Vite build leaves the DB untouched.
+    # Keep .dist.prev until AFTER DB migrations succeed so a migration rollback also restores the previous bundle.
     frontend_dir = root_dir / "frontend"
     frontend_changed = any(f.startswith("frontend/") for f in changed_files)
     dist_dir = frontend_dir / "dist"
     dist_missing = not (dist_dir / "index.html").exists()
 
+    dist_backup: Path | None = None
+    had_dist_backup = False
     if (frontend_changed or dist_missing) and (frontend_dir / "package.json").exists():
         pkg_changed = bool(changed_files & {"frontend/package.json", "frontend/package-lock.json"})
         dist_backup = frontend_dir / ".dist.prev"
-        had_dist_backup = False
         if dist_backup.exists():
             shutil.rmtree(dist_backup, ignore_errors=True)
         if dist_backup.exists():
@@ -846,7 +927,7 @@ def _apply_post_pull_steps(
         try:
             _build_frontend_bundle(log=log, root_dir=root_dir, install_deps=pkg_changed)
         except Exception:
-            if had_dist_backup and dist_backup.exists():
+            if had_dist_backup and dist_backup is not None and dist_backup.exists():
                 if dist_dir.exists():
                     shutil.rmtree(dist_dir, ignore_errors=True)
                 try:
@@ -854,11 +935,21 @@ def _apply_post_pull_steps(
                 except OSError as restore_exc:
                     log(f"WARNING: Could not restore previous frontend/dist ({restore_exc}).")
             raise
-        else:
-            if had_dist_backup and dist_backup.exists():
-                shutil.rmtree(dist_backup, ignore_errors=True)
 
-    _run_migrations(log=log, root_dir=root_dir)
+    try:
+        _run_migrations(log=log, root_dir=root_dir)
+    except Exception:
+        if had_dist_backup and dist_backup is not None and dist_backup.exists():
+            if dist_dir.exists():
+                shutil.rmtree(dist_dir, ignore_errors=True)
+            try:
+                dist_backup.rename(dist_dir)
+            except OSError as restore_exc:
+                log(f"WARNING: Could not restore previous frontend/dist ({restore_exc}).")
+        raise
+    else:
+        if had_dist_backup and dist_backup is not None and dist_backup.exists():
+            shutil.rmtree(dist_backup, ignore_errors=True)
 
     # Best-effort shortcut refresh on Windows when launcher/shortcut/icon files changed
     if (

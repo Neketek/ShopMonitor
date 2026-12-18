@@ -102,9 +102,9 @@ export function normalizeDecimalInput(
       cleaned.lastIndexOf(",") > cleaned.lastIndexOf(".")
         ? cleaned.replace(/\./g, "").replace(/,/g, ".")
         : cleaned.replace(/,/g, "");
-  } else if (/^-?\d{1,3}(,\d{3})+$/.test(cleaned)) {
+  } else if (/^-?[1-9]\d{0,2}(,\d{3}){2,}$/.test(cleaned)) {
     cleaned = cleaned.replace(/,/g, "");
-  } else if (/^-?\d{1,3}(\.\d{3})+$/.test(cleaned)) {
+  } else if (/^-?[1-9]\d{0,2}(\.\d{3}){2,}$/.test(cleaned)) {
     cleaned = cleaned.replace(/\./g, "");
   } else {
     cleaned = cleaned.replace(/,/g, ".");

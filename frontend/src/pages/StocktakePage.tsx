@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState, type FormEvent } from "react";
+import { Fragment, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -181,6 +181,8 @@ export function StocktakePage() {
 
   // New stocktake draft state
   const [countedAt, setCountedAt] = useState(currentLocalDateTimeInput);
+  const [dateTouched, setDateTouched] = useState(false);
+  const submittingRef = useRef(false);
   const [note, setNote] = useState("");
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState<ItemType | "">("");
@@ -354,6 +356,7 @@ export function StocktakePage() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     const lines: StocktakeLineInput[] = [];
     for (const item of stockItems) {
       const ev = evaluateDraft(item, drafts[item.id]);
@@ -375,8 +378,11 @@ export function StocktakePage() {
 
     if (lines.length === 0) return;
 
+    submittingRef.current = true;
     try {
-      const isoCountedAt = localDateTimeInputToIso(countedAt);
+      const isoCountedAt = dateTouched
+        ? localDateTimeInputToIso(countedAt)
+        : null;
       await createStocktake.mutateAsync({
         counted_at: isoCountedAt,
         note: note.trim(),
@@ -388,6 +394,7 @@ export function StocktakePage() {
       setPkgFilters({});
       setNote("");
       setCountedAt(currentLocalDateTimeInput());
+      setDateTouched(false);
       pushToast(t("toast.stocktakeDone"), "success");
       setActiveTab("history");
     } catch (err) {
@@ -395,6 +402,8 @@ export function StocktakePage() {
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
       );
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -494,7 +503,10 @@ export function StocktakePage() {
                 <input
                   type="datetime-local"
                   value={countedAt}
-                  onChange={(e) => setCountedAt(e.target.value)}
+                  onChange={(e) => {
+                    setCountedAt(e.target.value);
+                    setDateTouched(true);
+                  }}
                   className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm"
                 />
               </div>
@@ -1478,6 +1490,24 @@ export function StocktakePage() {
                     )}
                   </span>
                 </div>
+                {Math.abs(periodReport.manual_adjustments_value) > 1e-9 && (
+                  <div className="flex items-center justify-between text-sm">
+                    <span className="text-stone-600">{t("st.reportManualAdjust")}</span>
+                    <span
+                      className={`font-medium ${
+                        periodReport.manual_adjustments_value > 0
+                          ? "text-red-700"
+                          : "text-emerald-700"
+                      }`}
+                    >
+                      {formatMoney(
+                        periodReport.manual_adjustments_value,
+                        settings,
+                        lang,
+                      )}
+                    </span>
+                  </div>
+                )}
                 <div className="flex items-center justify-between border-t border-stone-200 pt-2.5 text-sm font-bold">
                   <span className="text-stone-900">{t("st.reportTotalOut")}</span>
                   <span className="text-base text-stone-900">

@@ -17,7 +17,6 @@ from app.schemas import (
     StocktakeResponse,
 )
 from app.services.packages import get_package_for_item
-from app.services.stock import fetch_reversal_timestamps
 
 STOCKTAKE_SORT_COLUMNS: dict[str, str] = {
     "counted_at": "counted_at",
@@ -51,7 +50,6 @@ def _parse_breakdown(raw: str) -> tuple[list[StocktakePackageCountResponse], flo
 def _build_stocktake_response(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
-    reversed_at: str | None = None,
 ) -> StocktakeResponse:
     line_rows = conn.execute(
         "SELECT * FROM stocktake_lines WHERE stocktake_id = ? ORDER BY PY_LOWER(item_name) ASC",
@@ -75,7 +73,7 @@ def _build_stocktake_response(
                 actual_qty=round(float(lr["actual_qty"]), 4),
                 diff_qty=diff_qty,
                 unit_cost=round(float(lr["unit_cost"]), 6),
-                diff_value=round(float(lr["diff_value"]), 2),
+                diff_value=round(float(lr["diff_value"]), 4),
                 package_counts=pack_counts,
                 loose_qty=loose_qty,
             )
@@ -85,13 +83,13 @@ def _build_stocktake_response(
         id=row["id"],
         counted_at=row["counted_at"],
         note=row["note"],
-        shortage_value=round(float(row["shortage_value"]), 2),
-        surplus_value=round(float(row["surplus_value"]), 2),
-        net_diff_value=round(float(row["net_diff_value"]), 2),
+        shortage_value=round(float(row["shortage_value"]), 4),
+        surplus_value=round(float(row["surplus_value"]), 4),
+        net_diff_value=round(float(row["net_diff_value"]), 4),
         items_counted=len(lines),
         discrepancies_count=discrepancies,
         is_reversed=bool(row["is_reversed"]),
-        reversed_at=reversed_at,
+        reversed_at=row["reversed_at"],
         lines=lines,
         created_at=row["created_at"],
     )
@@ -102,9 +100,7 @@ def list_stocktakes(conn: sqlite3.Connection, limit: int = 50) -> list[Stocktake
         "SELECT * FROM stocktakes ORDER BY counted_at DESC, id DESC LIMIT ?",
         (max(1, min(limit, 200)),),
     ).fetchall()
-    rev_ids = [int(r["id"]) for r in rows if int(r["is_reversed"])]
-    rev_map = fetch_reversal_timestamps(conn, "stocktake", rev_ids)
-    return [_build_stocktake_response(conn, r, reversed_at=rev_map.get(int(r["id"]))) for r in rows]
+    return [_build_stocktake_response(conn, r) for r in rows]
 
 
 def list_stocktakes_paged(
@@ -133,11 +129,8 @@ def list_stocktakes_paged(
         (page_size, offset),
     ).fetchall()
 
-    rev_ids = [int(r["id"]) for r in rows if int(r["is_reversed"])]
-    rev_map = fetch_reversal_timestamps(conn, "stocktake", rev_ids)
-
     return PaginatedResponse(
-        items=[_build_stocktake_response(conn, r, reversed_at=rev_map.get(int(r["id"]))) for r in rows],
+        items=[_build_stocktake_response(conn, r) for r in rows],
         total=total,
         page=page,
         page_size=page_size,
@@ -226,6 +219,17 @@ def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) ->
 
         expected_qty = round(float(item["current_stock"]), 4)
         breakdown_json = ""
+        if (
+            not line.package_counts
+            and line.actual_qty is not None
+            and line.loose_qty is not None
+            and float(line.loose_qty) > 0
+            and abs(round(float(line.actual_qty), 4) - round(float(line.loose_qty), 4)) > 1e-3
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Contradictory actual_qty and loose_qty for '{item['name']}'",
+            )
         use_breakdown = bool(line.package_counts) or (line.actual_qty is None and line.loose_qty is not None)
         if use_breakdown:
             seen_pkg_ids: set[int] = set()
@@ -276,12 +280,13 @@ def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) ->
         diff_value = round(diff_qty * unit_cost, 4)
         if not math.isfinite(diff_value):
             raise HTTPException(status_code=400, detail=f"Discrepancy value overflow for '{item['name']}'")
+        if diff_value == 0.0:
+            diff_value = 0.0
 
-        line_diff_value = round(diff_value, 2)
-        if line_diff_value < 0:
-            shortage_value += abs(line_diff_value)
-        elif line_diff_value > 0:
-            surplus_value += line_diff_value
+        if diff_value < 0:
+            shortage_value += abs(diff_value)
+        elif diff_value > 0:
+            surplus_value += diff_value
 
         conn.execute(
             """
@@ -301,7 +306,7 @@ def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) ->
                 actual_qty,
                 diff_qty,
                 unit_cost,
-                line_diff_value,
+                diff_value,
                 breakdown_json,
             ),
         )
@@ -332,9 +337,11 @@ def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) ->
                 ),
             )
 
-    shortage_rounded = round(shortage_value, 2)
-    surplus_rounded = round(surplus_value, 2)
-    net_rounded = round(surplus_rounded - shortage_rounded, 2)
+    shortage_stored = round(shortage_value, 4)
+    surplus_stored = round(surplus_value, 4)
+    net_stored = round(surplus_stored - shortage_stored, 4)
+    if net_stored == 0.0:
+        net_stored = 0.0
 
     conn.execute(
         """
@@ -342,7 +349,7 @@ def create_stocktake(conn: sqlite3.Connection, payload: StocktakeCreateInput) ->
         SET shortage_value = ?, surplus_value = ?, net_diff_value = ?
         WHERE id = ?
         """,
-        (shortage_rounded, surplus_rounded, net_rounded, stocktake_id),
+        (shortage_stored, surplus_stored, net_stored, stocktake_id),
     )
 
     st_row = conn.execute("SELECT * FROM stocktakes WHERE id = ?", (stocktake_id,)).fetchone()
@@ -412,19 +419,22 @@ def reverse_stocktake(conn: sqlite3.Connection, stocktake_id: int) -> StocktakeR
                 ),
             )
 
+    now = utc_now_iso()
     # Atomic guard against concurrent double-reversal
     upd_st = conn.execute(
-        "UPDATE stocktakes SET is_reversed = 1 WHERE id = ? AND is_reversed = 0",
-        (stocktake_id,),
+        "UPDATE stocktakes SET is_reversed = 1, reversed_at = ? WHERE id = ? AND is_reversed = 0",
+        (now, stocktake_id),
     )
     if upd_st.rowcount != 1:
         raise HTTPException(status_code=409, detail="Stocktake is already reversed")
 
-    now = utc_now_iso()
     movements = conn.execute(
         """
         SELECT * FROM stock_movements
-        WHERE reference_type = 'stocktake' AND reference_id = ? AND is_reversed = 0
+        WHERE movement_type = 'inventory_adjust'
+          AND reference_type = 'stocktake'
+          AND reference_id = ?
+          AND is_reversed = 0
         """,
         (stocktake_id,),
     ).fetchall()
@@ -463,8 +473,7 @@ def reverse_stocktake(conn: sqlite3.Connection, stocktake_id: int) -> StocktakeR
         )
 
     updated = conn.execute("SELECT * FROM stocktakes WHERE id = ?", (stocktake_id,)).fetchone()
-    reversed_at = fetch_reversal_timestamps(conn, "stocktake", [stocktake_id]).get(stocktake_id)
-    return _build_stocktake_response(conn, updated, reversed_at=reversed_at)
+    return _build_stocktake_response(conn, updated)
 
 
 def get_period_inventory_report(
@@ -534,13 +543,29 @@ def get_period_inventory_report(
         (utc_start, utc_end_excl),
     ).fetchone()
 
+    manual_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(CASE WHEN quantity_delta < 0 THEN total_cost ELSE -total_cost END), 0) AS net_out
+        FROM stock_movements
+        WHERE movement_type = 'inventory_adjust'
+          AND reference_type = 'manual_edit'
+          AND is_reversed = 0
+          AND occurred_at >= ?
+          AND occurred_at < ?
+        """,
+        (utc_start, utc_end_excl),
+    ).fetchone()
+
     sales_rev = round(float(sales_row["rev"] or 0.0), 2)
     sales_cogs = round(float(sales_row["cogs"] or 0.0), 2)
     daily_rev = round(float(daily_rev_row["total"] or 0.0), 2)
     writeoffs_val = round(float(wo_row["total"] or 0.0), 2)
     shortage_val = round(float(st_row["shortage"] or 0.0), 2)
     surplus_val = round(float(st_row["surplus"] or 0.0), 2)
-    total_out = round(sales_cogs + writeoffs_val + shortage_val - surplus_val, 2)
+    manual_val = round(float(manual_row["net_out"] or 0.0), 2)
+    if manual_val == 0.0:
+        manual_val = 0.0
+    total_out = round(sales_cogs + writeoffs_val + shortage_val - surplus_val + manual_val, 2)
 
     return PeriodInventoryReportResponse(
         date_from=d_from,
@@ -551,5 +576,6 @@ def get_period_inventory_report(
         writeoffs_value=writeoffs_val,
         stocktake_shortage_value=shortage_val,
         stocktake_surplus_value=surplus_val,
+        manual_adjustments_value=manual_val,
         total_stock_out_value=total_out,
     )

@@ -73,7 +73,10 @@ export function CategoriesPage() {
       resetForm();
       pushToast(t("toast.saved"), "success");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
+      pushToast(
+        localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
+        "error",
+      );
     }
   };
 
@@ -278,7 +281,7 @@ export function CategoriesPage() {
         title={t("confirm.deleteCategory.title")}
         subject={
           deleteTarget
-            ? `${deleteTarget.name} (${t("cat.colItems")}: ${deleteTarget.items_count}, ${t("cat.colRecipes")}: ${deleteTarget.recipes_count})`
+            ? `${deleteTarget.name} (${deleteTarget.items_count} ${t("cat.itemsCount")}, ${deleteTarget.recipes_count} ${t("cat.recipesCount")})`
             : undefined
         }
         details={[

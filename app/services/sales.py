@@ -6,7 +6,7 @@ from datetime import date
 
 from fastapi import HTTPException
 
-from app.db import date_to_utc_noon_iso, escape_like, utc_now_iso
+from app.db import date_to_utc_noon_iso, escape_like, local_date_range_to_utc_bounds, utc_now_iso
 from app.schemas import (
     ExcelImportPreviewResponse,
     PaginatedResponse,
@@ -19,7 +19,7 @@ from app.schemas import (
     SaleLineResponse,
 )
 from app.services.pos_parser import parse_sales_excel
-from app.services.stock import ensure_no_newer_stocktake, fetch_reversal_timestamps
+from app.services.stock import ensure_no_newer_stocktake
 
 SALES_SORT_COLUMNS: dict[str, str] = {
     "occurred_at": "occurred_at",
@@ -202,6 +202,7 @@ def preview_excel_import(
         format_detected=parsed.format_detected,  # type: ignore[arg-type]
         total_rows_read=parsed.total_rows_read,
         skipped_rows=parsed.skipped_rows,
+        refund_rows_skipped=parsed.refund_rows_skipped,
         date_min=parsed.date_min,
         date_max=parsed.date_max,
         available_dates=parsed.available_dates,
@@ -365,7 +366,6 @@ def _build_batch_response(
     conn: sqlite3.Connection,
     batch_row: sqlite3.Row,
     include_lines: bool = True,
-    reversed_at: str | None = None,
 ) -> SaleBatchResponse:
     line_rows = conn.execute(
         "SELECT * FROM sales_lines WHERE batch_id = ? ORDER BY id ASC",
@@ -389,12 +389,12 @@ def _build_batch_response(
                     unit_price=round(float(lr["unit_price"]), 4),
                     line_total=round(float(lr["line_total"]), 2),
                     unit_cogs=round(float(lr["unit_cogs"]), 4),
-                    total_cogs=round(float(lr["total_cogs"]), 2),
+                    total_cogs=round(float(lr["total_cogs"]), 4),
                 )
             )
 
     rev = round(float(batch_row["total_revenue"]), 2)
-    cogs = round(float(batch_row["total_cogs"]), 2)
+    cogs = round(float(batch_row["total_cogs"]), 4)
     return SaleBatchResponse(
         id=batch_row["id"],
         source=batch_row["source"],
@@ -405,10 +405,10 @@ def _build_batch_response(
         receipt_count=int(batch_row["receipt_count"]),
         total_revenue=rev,
         total_cogs=cogs,
-        gross_profit=round(rev - cogs, 2),
+        gross_profit=round(rev - cogs, 4),
         note=batch_row["note"],
         is_reversed=bool(batch_row["is_reversed"]),
-        reversed_at=reversed_at,
+        reversed_at=batch_row["reversed_at"],
         lines_count=len(line_rows),
         unmapped_count=unmapped,
         lines=lines,
@@ -427,6 +427,39 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
         occurred_at = now
+
+    # For multi-day batches, guard against any stocktake/manual adjustment between date_from and occurred_at
+    barrier_ts = occurred_at
+    if payload.date_from:
+        try:
+            d_from_parsed = date.fromisoformat(payload.date_from)
+            date_from_start_utc, _ = local_date_range_to_utc_bounds(d_from_parsed, d_from_parsed)
+            if date_from_start_utc < barrier_ts:
+                barrier_ts = date_from_start_utc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Server-side fiscal receipt dedupe under BEGIN IMMEDIATE unless caller explicitly confirmed duplicates
+    cleaned_fiscals = list(dict.fromkeys(nf.strip() for nf in payload.fiscal_receipt_ids if nf.strip()))
+    if cleaned_fiscals and not payload.allow_duplicate_receipts:
+        dup_count = 0
+        for start in range(0, len(cleaned_fiscals), 500):
+            chunk = cleaned_fiscals[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            cnt = conn.execute(
+                f"SELECT COUNT(DISTINCT num_fiscal) AS cnt "
+                f"FROM imported_fiscal_receipts WHERE num_fiscal IN ({placeholders})",
+                chunk,
+            ).fetchone()["cnt"]
+            dup_count += int(cnt)
+        if dup_count > 0:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{dup_count} fiscal receipt(s) in this import have already been posted. "
+                    "Confirm duplicate import or reverse the earlier sales batch first."
+                ),
+            )
 
     cursor = conn.execute(
         """
@@ -508,7 +541,7 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
                 raise HTTPException(status_code=400, detail=f"COGS overflow on row '{line.pos_name}'")
 
             if int(item["track_stock"]):
-                ensure_no_newer_stocktake(conn, target_id, target_name, occurred_at, action="record")
+                ensure_no_newer_stocktake(conn, target_id, target_name, barrier_ts, action="record")
                 conn.execute(
                     "UPDATE items SET current_stock = ROUND(current_stock - ?, 4), updated_at = ? WHERE id = ?",
                     (qty, now, target_id),
@@ -558,7 +591,7 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
             ).fetchall()
 
             for ing in ing_rows:
-                if int(ing["track_stock"]) and not int(ing["is_active"]):
+                if not int(ing["is_active"]):
                     raise HTTPException(
                         status_code=400,
                         detail=(
@@ -566,39 +599,41 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
                             "Restore it or remove it from the recipe before recording sales."
                         ),
                     )
-                used_qty = round(qty * float(ing["quantity"]), 4)
+                exact_used_qty = qty * float(ing["quantity"])
+                used_qty = round(exact_used_qty, 4)
                 unit_cost = float(ing["purchase_price"])
-                comp_cost = round(used_qty * unit_cost, 4)
+                comp_cost = round(exact_used_qty * unit_cost, 4)
                 if not math.isfinite(used_qty) or not math.isfinite(comp_cost):
                     raise HTTPException(status_code=400, detail=f"Quantity/COGS overflow on row '{line.pos_name}'")
                 line_total_cogs += comp_cost
 
-                if int(ing["track_stock"]) and used_qty > 0:
-                    ensure_no_newer_stocktake(conn, int(ing["item_id"]), str(ing["name"]), occurred_at, action="record")
-                    conn.execute(
-                        "UPDATE items SET current_stock = ROUND(current_stock - ?, 4), updated_at = ? WHERE id = ?",
-                        (used_qty, now, ing["item_id"]),
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO stock_movements (
-                            item_id, movement_type, quantity_delta, unit_cost, total_cost,
-                            sale_price_snapshot, reference_type, reference_id, reason,
-                            is_reversed, occurred_at, created_at
+                if int(ing["track_stock"]) and exact_used_qty > 0:
+                    ensure_no_newer_stocktake(conn, int(ing["item_id"]), str(ing["name"]), barrier_ts, action="record")
+                    if used_qty > 0:
+                        conn.execute(
+                            "UPDATE items SET current_stock = ROUND(current_stock - ?, 4), updated_at = ? WHERE id = ?",
+                            (used_qty, now, ing["item_id"]),
                         )
-                        VALUES (?, 'sale', ?, ?, ?, NULL, 'sale_batch', ?, ?, 0, ?, ?)
-                        """,
-                        (
-                            ing["item_id"],
-                            -used_qty,
-                            unit_cost,
-                            comp_cost,
-                            batch_id,
-                            f"Sale: {target_name} ×{qty:g}",
-                            occurred_at,
-                            now,
-                        ),
-                    )
+                        conn.execute(
+                            """
+                            INSERT INTO stock_movements (
+                                item_id, movement_type, quantity_delta, unit_cost, total_cost,
+                                sale_price_snapshot, reference_type, reference_id, reason,
+                                is_reversed, occurred_at, created_at
+                            )
+                            VALUES (?, 'sale', ?, ?, ?, NULL, 'sale_batch', ?, ?, 0, ?, ?)
+                            """,
+                            (
+                                ing["item_id"],
+                                -used_qty,
+                                unit_cost,
+                                comp_cost,
+                                batch_id,
+                                f"Sale: {target_name} ×{qty:g}",
+                                occurred_at,
+                                now,
+                            ),
+                        )
 
             line_total_cogs = round(line_total_cogs, 4)
             line_unit_cogs = round(line_total_cogs / qty, 4) if qty > 0 else 0.0
@@ -607,8 +642,8 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
         if line.save_mapping and target_type is not None and target_id is not None:
             _upsert_pos_mapping_row(conn, line.pos_name, target_type, target_id, now)
 
-        line_cogs_rounded = round(line_total_cogs, 2)
-        total_cogs += line_cogs_rounded
+        line_cogs_stored = round(line_total_cogs, 4)
+        total_cogs += line_cogs_stored
 
         conn.execute(
             """
@@ -628,7 +663,7 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
                 unit_price,
                 line_total,
                 line_unit_cogs,
-                line_cogs_rounded,
+                line_cogs_stored,
             ),
         )
 
@@ -637,20 +672,18 @@ def create_sales_batch(conn: sqlite3.Connection, payload: SaleBatchCreateInput) 
 
     conn.execute(
         "UPDATE sales_batches SET total_revenue = ?, total_cogs = ? WHERE id = ?",
-        (round(total_revenue, 2), round(total_cogs, 2), batch_id),
+        (round(total_revenue, 2), round(total_cogs, 4), batch_id),
     )
 
-    if payload.fiscal_receipt_ids:
-        for nf in payload.fiscal_receipt_ids:
-            cleaned = nf.strip()
-            if cleaned:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO imported_fiscal_receipts (num_fiscal, batch_id, created_at)
-                    VALUES (?, ?, ?)
-                    """,
-                    (cleaned, batch_id, now),
-                )
+    if cleaned_fiscals:
+        for cleaned in cleaned_fiscals:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO imported_fiscal_receipts (num_fiscal, batch_id, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (cleaned, batch_id, now),
+            )
 
     batch_row = conn.execute("SELECT * FROM sales_batches WHERE id = ?", (batch_id,)).fetchone()
     return _build_batch_response(conn, batch_row, include_lines=True)
@@ -661,9 +694,7 @@ def list_sales_batches(conn: sqlite3.Connection, limit: int = 50) -> list[SaleBa
         "SELECT * FROM sales_batches ORDER BY occurred_at DESC, id DESC LIMIT ?",
         (max(1, min(limit, 200)),),
     ).fetchall()
-    rev_ids = [int(r["id"]) for r in rows if int(r["is_reversed"])]
-    rev_map = fetch_reversal_timestamps(conn, "sale_batch", rev_ids)
-    return [_build_batch_response(conn, r, include_lines=True, reversed_at=rev_map.get(int(r["id"]))) for r in rows]
+    return [_build_batch_response(conn, r, include_lines=True) for r in rows]
 
 
 def list_sales_batches_paged(
@@ -692,11 +723,8 @@ def list_sales_batches_paged(
         (page_size, offset),
     ).fetchall()
 
-    rev_ids = [int(r["id"]) for r in rows if int(r["is_reversed"])]
-    rev_map = fetch_reversal_timestamps(conn, "sale_batch", rev_ids)
-
     return PaginatedResponse(
-        items=[_build_batch_response(conn, r, include_lines=True, reversed_at=rev_map.get(int(r["id"]))) for r in rows],
+        items=[_build_batch_response(conn, r, include_lines=True) for r in rows],
         total=total,
         page=page,
         page_size=page_size,
@@ -708,10 +736,7 @@ def get_sales_batch(conn: sqlite3.Connection, batch_id: int) -> SaleBatchRespons
     row = conn.execute("SELECT * FROM sales_batches WHERE id = ?", (batch_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Sales batch not found")
-    reversed_at = (
-        fetch_reversal_timestamps(conn, "sale_batch", [batch_id]).get(batch_id) if int(row["is_reversed"]) else None
-    )
-    return _build_batch_response(conn, row, include_lines=True, reversed_at=reversed_at)
+    return _build_batch_response(conn, row, include_lines=True)
 
 
 def reverse_sales_batch(conn: sqlite3.Connection, batch_id: int) -> SaleBatchResponse:
@@ -726,7 +751,10 @@ def reverse_sales_batch(conn: sqlite3.Connection, batch_id: int) -> SaleBatchRes
         SELECT m.*, i.name AS item_name
         FROM stock_movements m
         JOIN items i ON i.id = m.item_id
-        WHERE m.reference_type = 'sale_batch' AND m.reference_id = ? AND m.is_reversed = 0
+        WHERE m.movement_type = 'sale'
+          AND m.reference_type = 'sale_batch'
+          AND m.reference_id = ?
+          AND m.is_reversed = 0
         """,
         (batch_id,),
     ).fetchall()
@@ -740,15 +768,14 @@ def reverse_sales_batch(conn: sqlite3.Connection, batch_id: int) -> SaleBatchRes
             movement_created_at=str(m["created_at"]),
         )
 
+    now = utc_now_iso()
     # Atomic guard against concurrent double-reversal
     upd_batch = conn.execute(
-        "UPDATE sales_batches SET is_reversed = 1 WHERE id = ? AND is_reversed = 0",
-        (batch_id,),
+        "UPDATE sales_batches SET is_reversed = 1, reversed_at = ? WHERE id = ? AND is_reversed = 0",
+        (now, batch_id),
     )
     if upd_batch.rowcount != 1:
         raise HTTPException(status_code=409, detail="Sales batch is already reversed")
-
-    now = utc_now_iso()
 
     for m in movements:
         mv_upd = conn.execute(
@@ -786,5 +813,4 @@ def reverse_sales_batch(conn: sqlite3.Connection, batch_id: int) -> SaleBatchRes
     conn.execute("DELETE FROM imported_fiscal_receipts WHERE batch_id = ?", (batch_id,))
 
     updated = conn.execute("SELECT * FROM sales_batches WHERE id = ?", (batch_id,)).fetchone()
-    reversed_at = fetch_reversal_timestamps(conn, "sale_batch", [batch_id]).get(batch_id)
-    return _build_batch_response(conn, updated, include_lines=True, reversed_at=reversed_at)
+    return _build_batch_response(conn, updated, include_lines=True)

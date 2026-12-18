@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 
@@ -264,6 +265,23 @@ def update_package(conn: sqlite3.Connection, package_id: int, payload: ItemPacka
                 status_code=409,
                 detail="Cannot reassign package to another item after it has been used in stock movements",
             )
+        st_rows = conn.execute(
+            "SELECT count_breakdown FROM stocktake_lines WHERE item_id = ? AND count_breakdown != ''",
+            (old_item_id,),
+        ).fetchall()
+        for sr in st_rows:
+            try:
+                data = json.loads(sr["count_breakdown"] or "")
+            except json.JSONDecodeError:
+                continue
+            packs = data.get("packs") if isinstance(data, dict) else None
+            if isinstance(packs, list) and any(
+                isinstance(p, dict) and p.get("package_id") == package_id for p in packs
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot reassign package to another item after it has been used in stocktakes",
+                )
     _validate_target_item(conn, new_item_id, require_active=(new_item_id != old_item_id))
 
     new_name = payload.name if payload.name is not None else existing["name"]

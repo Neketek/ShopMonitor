@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import sqlite3
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -50,7 +51,7 @@ def _sanitize_json_value(val: Any) -> Any:
 def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
-        version="1.1.3",
+        version="1.2.0",
         lifespan=lifespan,
     )
 
@@ -62,6 +63,16 @@ def create_app() -> FastAPI:
             status_code=422,
             content={"detail": first_msg, "errors": errors},
         )
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def sqlite_operational_error_handler(_request: Request, exc: sqlite3.OperationalError) -> JSONResponse:
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Database is temporarily busy. Please try again in a moment."},
+            )
+        raise exc
 
     app.include_router(categories.router)
     app.include_router(suppliers.router)
@@ -76,7 +87,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "version": "1.1.3"}
+        return {"status": "ok", "version": "1.2.0"}
 
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.exists():

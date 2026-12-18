@@ -21,13 +21,16 @@ class PaginatedResponse[T](BaseModel):
     total_pages: int
 
 
-# Safe finite numeric bounds — prevent float overflow to Infinity and SQLite >64-bit int OverflowError
+# Safe finite numeric bounds — prevent float overflow to Infinity, float64 ULP > 0.0001 drift, and SQLite int overflow
 MAX_SAFE_FLOAT = 1e12
+MAX_SAFE_QTY = 1e9
 MAX_SQLITE_INT = (1 << 63) - 1
 
 FiniteFloat = Annotated[float, Field(ge=-MAX_SAFE_FLOAT, le=MAX_SAFE_FLOAT, allow_inf_nan=False)]
 NonNegFloat = Annotated[float, Field(ge=0.0, le=MAX_SAFE_FLOAT, allow_inf_nan=False)]
 PosFloat = Annotated[float, Field(gt=0.0, le=MAX_SAFE_FLOAT, allow_inf_nan=False)]
+NonNegQty = Annotated[float, Field(ge=0.0, le=MAX_SAFE_QTY, allow_inf_nan=False)]
+PosQty = Annotated[float, Field(gt=0.0, le=MAX_SAFE_QTY, allow_inf_nan=False)]
 PosInt = Annotated[int, Field(gt=0, le=MAX_SQLITE_INT)]
 NonNegInt = Annotated[int, Field(ge=0, le=MAX_SQLITE_INT)]
 
@@ -79,7 +82,7 @@ def _validate_optional_iso_datetime(value: str | None) -> str | None:
     try:
         if parsed.tzinfo is None:
             parsed = parsed.astimezone()
-        return parsed.astimezone(UTC).replace(microsecond=0).isoformat()
+        return parsed.astimezone(UTC).isoformat(timespec="microseconds")
     except (OSError, OverflowError) as exc:
         raise ValueError("Date/time is out of supported range") from exc
 
@@ -174,10 +177,10 @@ class ItemCreate(BaseModel):
     item_type: ItemType
     category_id: PosInt | None = None
     unit: str = Field(..., min_length=1, max_length=24)
-    current_stock: NonNegFloat = 0.0
+    current_stock: NonNegQty = 0.0
     purchase_price: NonNegFloat = 0.0
     sale_price: NonNegFloat | None = None
-    min_stock: NonNegFloat = 0.0
+    min_stock: NonNegQty = 0.0
     notes: str = Field(default="", max_length=500)
 
     @field_validator("name", "unit")
@@ -192,11 +195,11 @@ class ItemUpdate(BaseModel):
     category_id: PosInt | None = None
     clear_category: bool = False
     unit: str | None = Field(default=None, min_length=1, max_length=24)
-    current_stock: NonNegFloat | None = None
+    current_stock: NonNegQty | None = None
     purchase_price: NonNegFloat | None = None
     sale_price: NonNegFloat | None = None
     clear_sale_price: bool = False
-    min_stock: NonNegFloat | None = None
+    min_stock: NonNegQty | None = None
     notes: str | None = Field(default=None, max_length=500)
     is_active: bool | None = None
 
@@ -217,7 +220,7 @@ class ItemPackageSummary(BaseModel):
 class ItemPackageCreate(BaseModel):
     item_id: PosInt
     name: str = Field(..., min_length=1, max_length=80)
-    quantity_in_base: PosFloat
+    quantity_in_base: PosQty
     notes: str = Field(default="", max_length=300)
 
     @field_validator("name")
@@ -229,7 +232,7 @@ class ItemPackageCreate(BaseModel):
 class ItemPackageUpdate(BaseModel):
     item_id: PosInt | None = None
     name: str | None = Field(default=None, min_length=1, max_length=80)
-    quantity_in_base: PosFloat | None = None
+    quantity_in_base: PosQty | None = None
     notes: str | None = Field(default=None, max_length=300)
 
     @field_validator("name")
@@ -277,7 +280,7 @@ class ItemResponse(BaseModel):
 
 class RecipeIngredientInput(BaseModel):
     item_id: PosInt
-    quantity: PosFloat
+    quantity: PosQty
 
 
 class RecipeCreate(BaseModel):
@@ -336,7 +339,7 @@ class RecipeResponse(BaseModel):
 
 class StockReceiptLineInput(BaseModel):
     item_id: PosInt
-    quantity: PosFloat
+    quantity: PosQty
     package_id: PosInt | None = None
     unit_cost: NonNegFloat | None = None
     total_cost: NonNegFloat | None = None
@@ -373,6 +376,7 @@ class StockMovementResponse(BaseModel):
     package_size_snapshot: float | None = None
     supplier_id: int | None = None
     supplier_name: str | None = None
+    reference_type: str | None = None
     reason: str
     is_reversed: bool
     reversed_at: str | None = None
@@ -399,7 +403,7 @@ class DashboardSummaryResponse(BaseModel):
 
 class WriteoffLineInput(BaseModel):
     item_id: PosInt
-    quantity: PosFloat
+    quantity: PosQty
     package_id: PosInt | None = None
     reason: str = Field(default="", max_length=300)
 
@@ -466,6 +470,7 @@ class ExcelImportPreviewResponse(BaseModel):
     format_detected: Literal["ua_prro", "generic"]
     total_rows_read: int
     skipped_rows: int
+    refund_rows_skipped: int = 0
     date_min: str | None = None
     date_max: str | None = None
     available_dates: list[str] = Field(default_factory=list)
@@ -478,7 +483,7 @@ class ExcelImportPreviewResponse(BaseModel):
 
 class SaleLineInput(BaseModel):
     pos_name: str = Field(..., min_length=1, max_length=200)
-    quantity: PosFloat
+    quantity: PosQty
     unit_price: NonNegFloat
     line_total: NonNegFloat | None = None
     target_type: TargetType | None = None
@@ -505,6 +510,7 @@ class SaleBatchCreateInput(BaseModel):
     date_to: str | None = None
     receipt_count: NonNegInt = 0
     fiscal_receipt_ids: list[Annotated[str, Field(max_length=120)]] = Field(default_factory=list, max_length=20000)
+    allow_duplicate_receipts: bool = False
     note: str = Field(default="", max_length=400)
     lines: list[SaleLineInput] = Field(..., min_length=1, max_length=2000)
 
@@ -563,7 +569,7 @@ class SaleBatchResponse(BaseModel):
 
 class StocktakePackageCountInput(BaseModel):
     package_id: PosInt
-    quantity: NonNegFloat
+    quantity: NonNegQty
 
 
 class StocktakePackageCountResponse(BaseModel):
@@ -575,9 +581,9 @@ class StocktakePackageCountResponse(BaseModel):
 
 class StocktakeLineInput(BaseModel):
     item_id: PosInt
-    actual_qty: NonNegFloat | None = None
+    actual_qty: NonNegQty | None = None
     package_counts: list[StocktakePackageCountInput] = Field(default_factory=list, max_length=100)
-    loose_qty: NonNegFloat | None = None
+    loose_qty: NonNegQty | None = None
 
     @model_validator(mode="after")
     def validate_count_provided(self) -> StocktakeLineInput:
@@ -635,6 +641,7 @@ class PeriodInventoryReportResponse(BaseModel):
     writeoffs_value: float
     stocktake_shortage_value: float
     stocktake_surplus_value: float
+    manual_adjustments_value: float = 0.0
     total_stock_out_value: float
 
 
@@ -647,6 +654,7 @@ class DailyRevenueUpsertInput(BaseModel):
     card_amount: NonNegFloat = 0.0
     receipts_count: NonNegInt = 0
     note: str = Field(default="", max_length=300)
+    overwrite: bool = False
 
     @field_validator("revenue_date")
     @classmethod
@@ -710,7 +718,9 @@ class OperatingExpenseUpdateInput(BaseModel):
     @field_validator("expense_date")
     @classmethod
     def validate_expense_date(cls, v: str | None) -> str | None:
-        return _validate_optional_iso_date(v)
+        if v is None:
+            return None
+        return _validate_iso_date(v)
 
     @field_validator("title")
     @classmethod

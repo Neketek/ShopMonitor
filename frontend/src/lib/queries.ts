@@ -409,6 +409,7 @@ export function useUpdateItem() {
       qc.invalidateQueries({ queryKey: queryKeys.movements });
       qc.invalidateQueries({ queryKey: queryKeys.categories });
       qc.invalidateQueries({ queryKey: queryKeys.recipes });
+      qc.invalidateQueries({ queryKey: queryKeys.inventoryReport });
       qc.invalidateQueries({ queryKey: queryKeys.dashboard });
     },
   });

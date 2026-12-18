@@ -81,8 +81,9 @@ function decodeTarget(val: string): {
 export function SalesPage() {
   const { t, lang } = useT();
   const { data: settings } = useAppSettings();
-  const { data: recipes = [] } = useRecipes();
-  const { data: items = [] } = useItems();
+  const { data: recipes = [], isSuccess: recipesLoaded } = useRecipes();
+  const { data: items = [], isSuccess: itemsLoaded } = useItems();
+  const catalogLoaded = recipesLoaded && itemsLoaded;
 
   // Server-side pagination & sorting for History tab
   const [histPage, setHistPage] = useState(1);
@@ -140,11 +141,13 @@ export function SalesPage() {
     appliedDateFrom,
     appliedDateTo,
     occurredAt,
+    dateTouched,
     note,
     rows,
     onlyUnmapped,
   } = staged;
   const effectiveOccurredAt = occurredAt || currentLocalDateTimeInput();
+  const submittingRef = useRef(false);
 
   const [activeTab, setActiveTab] = useState<SalesTab>("new");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -181,9 +184,11 @@ export function SalesPage() {
   );
 
   // Resolve target only if it still exists and is active (prevents stale Zustand targets after delete/archive)
+  // While catalog queries are still loading, keep the staged target intact instead of falsely stripping it.
   const resolveValidTarget = useCallback(
     (encoded: string): string => {
       if (!encoded) return "";
+      if (!catalogLoaded) return encoded;
       const { target_type, target_id } = decodeTarget(encoded);
       if (target_type === "recipe" && target_id && activeRecipeById.has(target_id)) {
         return encoded;
@@ -193,7 +198,7 @@ export function SalesPage() {
       }
       return "";
     },
-    [activeRecipeById, activeStockItemById],
+    [catalogLoaded, activeRecipeById, activeStockItemById],
   );
 
   const applyPreviewResult = (
@@ -217,6 +222,7 @@ export function SalesPage() {
       appliedDateFrom: nextDateFrom,
       appliedDateTo: nextDateTo,
       occurredAt: defaultOccurred,
+      dateTouched: false,
       onlyUnmapped: false,
       rows: res.rows.map((r) => ({
         key: draftSeq++,
@@ -285,7 +291,7 @@ export function SalesPage() {
   };
 
   const handleRefreshMatches = async () => {
-    if (rows.length === 0) return;
+    if (rows.length === 0 || !catalogLoaded) return;
     const unmappedNames = Array.from(
       new Set(
         rows
@@ -610,7 +616,7 @@ export function SalesPage() {
   };
 
   const submitSales = async (skipDupConfirm: boolean) => {
-    if (rows.length === 0) return;
+    if (rows.length === 0 || !catalogLoaded || submittingRef.current) return;
 
     if (appliedDateFrom && appliedDateTo && appliedDateFrom > appliedDateTo) {
       pushToast(t("val.invalidDateRange"), "error");
@@ -666,8 +672,11 @@ export function SalesPage() {
       return;
     }
 
+    submittingRef.current = true;
     try {
-      const isoOccurredAt = localDateTimeInputToIso(effectiveOccurredAt);
+      const isoOccurredAt = dateTouched
+        ? localDateTimeInputToIso(occurredAt)
+        : null;
       await createSale.mutateAsync({
         source: previewMeta ? "excel" : "manual",
         source_filename: previewMeta?.filename || "",
@@ -676,6 +685,7 @@ export function SalesPage() {
         date_to: previewMeta ? appliedDateTo || null : null,
         receipt_count: previewMeta?.receipt_count || 0,
         fiscal_receipt_ids: previewMeta?.fiscal_receipt_ids || [],
+        allow_duplicate_receipts: skipDupConfirm,
         note: note.trim(),
         lines,
       });
@@ -689,6 +699,8 @@ export function SalesPage() {
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
       );
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -833,6 +845,18 @@ export function SalesPage() {
                   </div>
                 )}
 
+                {previewMeta.refund_rows_skipped > 0 && (
+                  <div className="flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-900">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                    <span>
+                      {t("sales.refundWarning").replace(
+                        "{count}",
+                        String(previewMeta.refund_rows_skipped),
+                      )}
+                    </span>
+                  </div>
+                )}
+
                 {previewMeta.available_dates.length > 1 && (
                   <div className="flex flex-wrap items-end gap-2.5 rounded-lg border border-stone-200 bg-stone-50 p-3">
                     <div>
@@ -895,7 +919,7 @@ export function SalesPage() {
                     type="datetime-local"
                     value={effectiveOccurredAt}
                     onChange={(e) =>
-                      setStagedSales({ occurredAt: e.target.value })
+                      setStagedSales({ occurredAt: e.target.value, dateTouched: true })
                     }
                     className="h-9 rounded-lg border border-stone-300 bg-white px-2.5 text-sm"
                   />
@@ -950,7 +974,7 @@ export function SalesPage() {
                     <button
                       type="button"
                       onClick={handleRefreshMatches}
-                      disabled={rematchPos.isPending}
+                      disabled={rematchPos.isPending || !catalogLoaded}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50"
                     >
                       <RefreshCw
@@ -1212,7 +1236,7 @@ export function SalesPage() {
 
                   <button
                     type="submit"
-                    disabled={createSale.isPending}
+                    disabled={createSale.isPending || !catalogLoaded}
                     className="rounded-lg bg-espresso-700 px-5 py-2.5 text-xs font-semibold text-white shadow-xs hover:bg-espresso-800 disabled:opacity-50"
                   >
                     {t("sales.postBtn")}

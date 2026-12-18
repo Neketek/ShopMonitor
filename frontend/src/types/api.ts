@@ -243,6 +243,7 @@ export interface StockMovement {
   package_size_snapshot: number | null;
   supplier_id: number | null;
   supplier_name: string | null;
+  reference_type: string | null;
   reason: string;
   is_reversed: boolean;
   reversed_at: string | null;
@@ -312,6 +313,7 @@ export interface ExcelImportPreview {
   format_detected: "ua_prro" | "generic";
   total_rows_read: number;
   skipped_rows: number;
+  refund_rows_skipped: number;
   date_min: string | null;
   date_max: string | null;
   available_dates: string[];
@@ -340,6 +342,7 @@ export interface SaleBatchCreateInput {
   date_to?: string | null;
   receipt_count?: number;
   fiscal_receipt_ids?: string[];
+  allow_duplicate_receipts?: boolean;
   note?: string;
   lines: SaleLineInput[];
 }
@@ -440,6 +443,7 @@ export interface PeriodInventoryReport {
   writeoffs_value: number;
   stocktake_shortage_value: number;
   stocktake_surplus_value: number;
+  manual_adjustments_value: number;
   total_stock_out_value: number;
 }
 
@@ -451,6 +455,7 @@ export interface DailyRevenueUpsertInput {
   card_amount: number;
   receipts_count: number;
   note?: string;
+  overwrite?: boolean;
 }
 
 export interface DailyRevenue {

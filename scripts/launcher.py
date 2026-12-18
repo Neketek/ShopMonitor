@@ -17,6 +17,7 @@ import errno
 import json
 import os
 import queue
+import signal
 import socket
 import subprocess
 import sys
@@ -107,6 +108,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "popupPortBusyBody": (
             "Порт {port} уже використовується іншою програмою.\nЗакрийте її або змініть SHOPMONITOR_PORT у файлі .env."
         ),
+        "popupExternalServerTitle": "Сервер уже запущено",
+        "popupExternalServerBody": (
+            "На {url} уже працює зовнішній екземпляр ShopMonitor.\n"
+            "Спочатку зупиніть його, щоб безпечно оновити базу даних і застосунок."
+        ),
         "logTitle": "Журнал",
     },
     "en": {
@@ -162,6 +168,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "popupPortBusyTitle": "Port Already in Use",
         "popupPortBusyBody": (
             "Port {port} is already in use by another program.\nClose that program or set SHOPMONITOR_PORT in .env."
+        ),
+        "popupExternalServerTitle": "External Server Running",
+        "popupExternalServerBody": (
+            "Another ShopMonitor server is already running at {url}.\n"
+            "Stop it first before updating to protect the database."
         ),
         "logTitle": "Log",
     },
@@ -222,6 +233,22 @@ def _is_port_in_use(host: str, port: int) -> bool:
             return True
     except OSError:
         return False
+
+
+def _is_external_shopmonitor_running(host: str, port: int) -> bool:
+    """Return True if an existing ShopMonitor server responds to /api/health on host:port."""
+    if not _is_port_in_use(host, port):
+        return False
+    url = f"http://[{host}]:{port}" if (":" in host and not host.startswith("[")) else f"http://{host}:{port}"
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"{url}/api/health", timeout=0.5) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                return isinstance(payload, dict) and payload.get("status") == "ok"
+    except Exception:
+        return False
+    return False
 
 
 def _truncate_popup_error(text: str, max_lines: int = 25, max_chars: int = 1800) -> str:
@@ -956,7 +983,9 @@ class ShopMonitorLauncher:
             "bufsize": 1,
         }
         if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
 
         self.server_ready = False
         self._stopped_by_user = False
@@ -1089,8 +1118,27 @@ class ShopMonitorLauncher:
             stopped_active = True
             self._stopping_procs.add(proc)
             self._log("Stopping server...")
+            # Try graceful shutdown first so Uvicorn finishes in-flight requests and closes SQLite cleanly
+            graceful_sent = False
             if os.name == "nt":
-                # Terminate full process tree (handles uvicorn --reload grandchildren too)
+                ctrl_break = getattr(signal, "CTRL_BREAK_EVENT", None)
+                if ctrl_break is not None:
+                    try:
+                        proc.send_signal(ctrl_break)
+                        graceful_sent = True
+                    except Exception:
+                        graceful_sent = False
+            else:
+                with contextlib.suppress(Exception):
+                    proc.terminate()
+                    graceful_sent = True
+
+            if graceful_sent:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=3.0)
+
+            if proc.poll() is None and os.name == "nt":
+                # Fallback: terminate full process tree (handles uvicorn --reload grandchildren too)
                 with contextlib.suppress(Exception):
                     kill_res = subprocess.run(
                         ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
@@ -1128,6 +1176,16 @@ class ShopMonitorLauncher:
 
         mode = "install" if not is_environment_ready() else "update"
         if mode == "update" and self.ssh_remote:
+            return
+        host, port = _get_host_and_port()
+        if _is_external_shopmonitor_running(host, port):
+            url = self._browser_url(host, port)
+            self._log(f"ERROR: External ShopMonitor server is running at {url}. Stop it before updating.")
+            messagebox.showerror(
+                self.t("popupExternalServerTitle"),
+                self.t("popupExternalServerBody").format(url=url),
+                parent=self.root,
+            )
             return
         self._stopped_by_user = False
         self.busy_mode = mode

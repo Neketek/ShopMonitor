@@ -96,6 +96,8 @@ export function ReceivingPage() {
   );
 
   const [occurredAt, setOccurredAt] = useState(currentLocalDateTimeInput);
+  const [dateTouched, setDateTouched] = useState(false);
+  const submittingRef = useRef(false);
   const [supplierId, setSupplierId] = useState("");
   const effectiveSupplierId = useMemo(() => {
     if (!supplierId) return "";
@@ -240,6 +242,7 @@ export function ReceivingPage() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     const payloadLines: StockReceiptLineInput[] = [];
     for (const l of lines) {
       const itemId = Number(l.item_id);
@@ -253,6 +256,10 @@ export function ReceivingPage() {
         item && l.package_id
           ? item.packages.find((p) => String(p.id) === l.package_id)
           : undefined;
+      if (l.package_id && !validPkg) {
+        pushToast(t("val.packageDeleted"), "error");
+        return;
+      }
       const entry: StockReceiptLineInput = {
         item_id: itemId,
         quantity: qty,
@@ -284,8 +291,11 @@ export function ReceivingPage() {
       return;
     }
 
+    submittingRef.current = true;
     try {
-      const isoOccurredAt = localDateTimeInputToIso(occurredAt);
+      const isoOccurredAt = dateTouched
+        ? localDateTimeInputToIso(occurredAt)
+        : null;
       await createReceipts.mutateAsync({
         occurred_at: isoOccurredAt,
         supplier_id: effectiveSupplierId ? Number(effectiveSupplierId) : null,
@@ -293,6 +303,7 @@ export function ReceivingPage() {
         lines: payloadLines,
       });
       setOccurredAt(currentLocalDateTimeInput());
+      setDateTouched(false);
       setSupplierId("");
       setComment("");
       setRawLines([
@@ -312,6 +323,8 @@ export function ReceivingPage() {
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
       );
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -358,7 +371,10 @@ export function ReceivingPage() {
                   <input
                     type="datetime-local"
                     value={occurredAt}
-                    onChange={(e) => setOccurredAt(e.target.value)}
+                    onChange={(e) => {
+                      setOccurredAt(e.target.value);
+                      setDateTouched(true);
+                    }}
                     className="h-9 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm focus:border-espresso-700 focus:outline-none"
                   />
                 </div>
@@ -770,7 +786,9 @@ export function ReceivingPage() {
                         : m.movement_type === "writeoff"
                           ? { cls: "bg-amber-50 text-amber-800", label: t("rcv.typeWriteoff") }
                           : m.movement_type === "inventory_adjust"
-                            ? { cls: "bg-purple-50 text-purple-800", label: t("rcv.typeAdjust") }
+                            ? m.reference_type === "manual_edit"
+                              ? { cls: "bg-indigo-50 text-indigo-800", label: t("rcv.typeManualEdit") }
+                              : { cls: "bg-purple-50 text-purple-800", label: t("rcv.typeAdjust") }
                             : { cls: "bg-red-50 text-red-700", label: t("rcv.typeReversal") };
                   return (
                     <tr
@@ -850,7 +868,10 @@ export function ReceivingPage() {
                         {m.reason || "—"}
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
-                        {m.movement_type === "receipt" && !m.is_reversed && (
+                        {!m.is_reversed &&
+                          (m.movement_type === "receipt" ||
+                            (m.movement_type === "inventory_adjust" &&
+                              m.reference_type === "manual_edit")) && (
                           <button
                             type="button"
                             onClick={() => setReverseTarget(m)}
@@ -887,18 +908,30 @@ export function ReceivingPage() {
 
       <ConfirmModal
         open={Boolean(reverseTarget)}
-        title={t("confirm.reverseReceipt.title")}
+        title={
+          reverseTarget?.movement_type === "inventory_adjust"
+            ? t("confirm.reverseManualEdit.title")
+            : t("confirm.reverseReceipt.title")
+        }
         subject={
           reverseTarget
-            ? `${reverseTarget.item_name} · +${formatNumber(reverseTarget.quantity_delta, lang)} ${unitLabel(reverseTarget.item_unit)} · ${formatMoney(reverseTarget.total_cost, settings, lang)} · ${formatDateTime(reverseTarget.occurred_at, lang)}`
+            ? `${reverseTarget.item_name} · ${reverseTarget.quantity_delta >= 0 ? "+" : ""}${formatNumber(reverseTarget.quantity_delta, lang)} ${unitLabel(reverseTarget.item_unit)} · ${formatMoney(reverseTarget.total_cost, settings, lang)} · ${formatDateTime(reverseTarget.occurred_at, lang)}`
             : undefined
         }
-        details={[
-          t("confirm.reverseReceipt.d1"),
-          t("confirm.reverseReceipt.d2"),
-          t("confirm.reverseReceipt.d3"),
-          t("confirm.reverseReceipt.d4"),
-        ]}
+        details={
+          reverseTarget?.movement_type === "inventory_adjust"
+            ? [
+                t("confirm.reverseManualEdit.d1"),
+                t("confirm.reverseManualEdit.d2"),
+                t("confirm.reverseManualEdit.d3"),
+              ]
+            : [
+                t("confirm.reverseReceipt.d1"),
+                t("confirm.reverseReceipt.d2"),
+                t("confirm.reverseReceipt.d3"),
+                t("confirm.reverseReceipt.d4"),
+              ]
+        }
         warningNote={t("confirm.oneWayReverseNote")}
         confirmLabel={t("rcv.reverseBtn")}
         variant="warning"

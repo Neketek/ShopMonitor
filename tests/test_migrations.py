@@ -328,3 +328,172 @@ def test_automatic_pre_migration_backup_behavior(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="missing Alembic revision metadata"):
         init_db(untracked_db)
     assert list(backups_dir.glob("untracked_auto-pre-migration-*.db")) == []
+
+
+def test_migration_0007_hardening_triggers_orphan_drop_and_transactional_ddl(tmp_path: Path) -> None:
+    from app.db import db_session
+
+    # 1. Upgrade from 0006 with orphan item_packages.current_packs column, unnormalized timestamps,
+    #    and reversed stocktake/sale -> 0007 cleans everything and passes alembic check
+    db_file = tmp_path / "live_like_0006.db"
+    cfg = make_alembic_config(db_file)
+    cfg.attributes["backup_done"] = True
+    command.upgrade(cfg, "0006_schema_integrity_repair")
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute("PRAGMA foreign_keys=ON;")
+        # Simulate orphaned column from live DB
+        conn.execute("ALTER TABLE item_packages ADD COLUMN current_packs REAL NOT NULL DEFAULT 0")
+        conn.execute(
+            "INSERT INTO items (name, item_type, unit, track_stock, current_stock, purchase_price, "
+            "min_stock, notes, is_active, created_at, updated_at) "
+            "VALUES ('Live Milk', 'ingredient', 'ml', 1, 1000, 0.05, 0, '', 1, '2026-01-01', '2026-01-01')"
+        )
+        item_id = conn.execute("SELECT id FROM items WHERE name='Live Milk'").fetchone()[0]
+        conn.execute(
+            "INSERT INTO item_packages (item_id, name, quantity_in_base, current_packs, created_at, updated_at) "
+            "VALUES (?, 'Carton 1L', 1000, 2.0, '2026-01-01', '2026-01-01')",
+            (item_id,),
+        )
+        # Reversed stocktake and sales batch with non-microsecond timestamps + reversal ledger rows
+        conn.execute(
+            "INSERT INTO stocktakes (counted_at, note, shortage_value, surplus_value, net_diff_value, "
+            "is_reversed, created_at) VALUES ('2026-05-01T10:00:00+00:00', '', 0, 0, 0, 1, '2026-05-01T10:00:00Z')"
+        )
+        st_id = conn.execute("SELECT id FROM stocktakes").fetchone()[0]
+        conn.execute(
+            "INSERT INTO sales_batches (source, source_filename, occurred_at, receipt_count, "
+            "total_revenue, total_cogs, note, is_reversed, created_at) "
+            "VALUES ('manual', '', '2026-05-01T11:00:00+00:00', 0, 10, 2, '', 1, '2026-05-01T11:00:00Z')"
+        )
+        sb_id_seed = conn.execute("SELECT id FROM sales_batches").fetchone()[0]
+        conn.execute(
+            "INSERT INTO stock_movements (item_id, movement_type, quantity_delta, unit_cost, total_cost, "
+            "reason, is_reversed, occurred_at, created_at) "
+            "VALUES (?, 'receipt', 500, 0.05, 25.0, '', 0, '2026-05-01T09:00:00+00:00', '2026-05-01T09:00:00Z')",
+            (item_id,),
+        )
+        conn.execute(
+            "INSERT INTO stock_movements (item_id, movement_type, quantity_delta, unit_cost, total_cost, "
+            "reference_type, reference_id, reason, is_reversed, occurred_at, created_at) "
+            "VALUES (?, 'reversal', 10, 0.05, 0.5, 'stocktake', ?, 'Reversal', 0, "
+            "'2026-05-01T10:30:00+00:00', '2026-05-01T10:30:00Z')",
+            (item_id, st_id),
+        )
+        conn.execute(
+            "INSERT INTO stock_movements (item_id, movement_type, quantity_delta, unit_cost, total_cost, "
+            "reference_type, reference_id, reason, is_reversed, occurred_at, created_at) "
+            "VALUES (?, 'reversal', 5, 0.05, 0.25, 'sale_batch', ?, 'Reversal', 0, "
+            "'2026-05-01T11:30:00+00:00', '2026-05-01T11:30:00Z')",
+            (item_id, sb_id_seed),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    init_db(db_file)
+    command.check(make_alembic_config(db_file))
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute("PRAGMA foreign_keys=ON;")
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+        pkg_cols = {r[1] for r in conn.execute("PRAGMA table_info(item_packages)").fetchall()}
+        assert "current_packs" not in pkg_cols
+
+        # Timestamps normalized to 6-microsecond fixed-width UTC & reversed_at backfilled from reversal movements
+        mv_ts = conn.execute("SELECT occurred_at FROM stock_movements WHERE movement_type = 'receipt'").fetchone()[0]
+        assert mv_ts == "2026-05-01T09:00:00.000000+00:00"
+        st_row = conn.execute("SELECT counted_at, reversed_at FROM stocktakes").fetchone()
+        assert st_row[0] == "2026-05-01T10:00:00.000000+00:00"
+        assert st_row[1] == "2026-05-01T10:30:00.000000+00:00"
+        sb_row = conn.execute("SELECT occurred_at, reversed_at FROM sales_batches").fetchone()
+        assert sb_row[0] == "2026-05-01T11:00:00.000000+00:00"
+        assert sb_row[1] == "2026-05-01T11:30:00.000000+00:00"
+
+        # CHECK constraints enforced: utility with track_stock=1, zero quantity_delta, duplicate stocktake line
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO items (name, item_type, unit, track_stock, current_stock, purchase_price, "
+                "min_stock, notes, is_active, created_at, updated_at) "
+                "VALUES ('Bad Util', 'utility', 'portion', 1, 0, 1, 0, '', 1, '2026-01-01', '2026-01-01')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO stock_movements (item_id, movement_type, quantity_delta, unit_cost, total_cost, "
+                "reason, is_reversed, occurred_at, created_at) "
+                "VALUES (?, 'receipt', 0, 0.05, 0, '', 0, '2026-05-02T09:00:00.000000+00:00', '2026-05-02')",
+                (item_id,),
+            )
+
+        # Polymorphic BEFORE DELETE trigger blocks deleting referenced sales_batch
+        sb_id = conn.execute("SELECT id FROM sales_batches").fetchone()[0]
+        conn.execute(
+            "INSERT INTO stock_movements (item_id, movement_type, quantity_delta, unit_cost, total_cost, "
+            "reference_type, reference_id, reason, is_reversed, occurred_at, created_at) "
+            "VALUES (?, 'sale', -10, 0.05, 0.5, 'sale_batch', ?, '', 0, "
+            "'2026-05-02T10:00:00.000000+00:00', '2026-05-02')",
+            (item_id, sb_id),
+        )
+        conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="referenced by stock_movements"):
+            conn.execute("DELETE FROM sales_batches WHERE id = ?", (sb_id,))
+    finally:
+        conn.close()
+
+    # 2. M11: Read-only db_session(write=False) enforces PRAGMA query_only=ON
+    with db_session(db_file, write=False) as ro_conn, pytest.raises(sqlite3.OperationalError):
+        ro_conn.execute("UPDATE app_settings SET value = 'hacked' WHERE key = 'shop_name'")
+
+    # 3. C2: Failed migration mid-batch-alter rolls back atomically with ZERO orphaned _alembic_tmp_* tables
+    fail_db = tmp_path / "transactional_rollback.db"
+    cfg_fail = make_alembic_config(fail_db)
+    cfg_fail.attributes["backup_done"] = True
+    command.upgrade(cfg_fail, "0005_suppliers_and_receipt_comments")
+    conn = sqlite3.connect(str(fail_db))
+    try:
+        # Insert two case-insensitively colliding recipes so 0006's COLLATE NOCASE index creation fails mid-migration
+        conn.execute(
+            "INSERT INTO recipes (name, sale_price, notes, is_active, created_at, updated_at) "
+            "VALUES ('Latte', 5.0, '', 1, '2026-01-01', '2026-01-01'), "
+            "('latte', 5.0, '', 1, '2026-01-01', '2026-01-01')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(Exception):  # noqa: B017
+        init_db(fail_db)
+
+    # Zero orphaned _alembic_tmp_* tables left behind and revision stayed at 0005
+    tables_after_fail = _get_tables(fail_db)
+    assert not [t for t in tables_after_fail if t.startswith("_alembic_tmp_")]
+    conn = sqlite3.connect(str(fail_db))
+    try:
+        assert (
+            conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+            == "0005_suppliers_and_receipt_comments"
+        )
+        conn.execute("DELETE FROM recipes WHERE name = 'latte'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Retrying after fixing data conflict succeeds cleanly!
+    init_db(fail_db)
+    command.check(make_alembic_config(fail_db))
+
+    # 4. M13: Direct CLI alembic upgrade rejects unknown/future revision without creating backups
+    future_db = tmp_path / "future_cli.db"
+    init_db(future_db)
+    fconn = sqlite3.connect(str(future_db))
+    try:
+        fconn.execute("UPDATE alembic_version SET version_num = '9999_future'")
+        fconn.commit()
+    finally:
+        fconn.close()
+    with pytest.raises(RuntimeError, match="newer or unknown"):
+        command.upgrade(make_alembic_config(future_db), "head")

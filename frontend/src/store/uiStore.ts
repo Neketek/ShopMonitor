@@ -20,6 +20,7 @@ export interface StagedSalesDraft {
   appliedDateFrom: string;
   appliedDateTo: string;
   occurredAt: string;
+  dateTouched: boolean;
   note: string;
   rows: DraftSaleRow[];
   onlyUnmapped: boolean;
@@ -87,6 +88,7 @@ const emptyStagedSales = (): StagedSalesDraft => ({
   appliedDateFrom: "",
   appliedDateTo: "",
   occurredAt: "",
+  dateTouched: false,
   note: "",
   rows: [],
   onlyUnmapped: false,

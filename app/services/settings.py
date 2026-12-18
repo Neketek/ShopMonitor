@@ -447,16 +447,18 @@ def get_dashboard_summary(conn: sqlite3.Connection) -> DashboardSummaryResponse:
     margins = [r.margin_percent for r in recipes if r.ingredients and r.margin_percent is not None]
     avg_margin = round(sum(margins) / len(margins), 1) if margins else None
 
-    since = (datetime.now(UTC) - timedelta(days=30)).replace(microsecond=0).isoformat()
+    now_dt = datetime.now(UTC)
+    now_iso = now_dt.isoformat(timespec="microseconds")
+    since = (now_dt - timedelta(days=30)).isoformat(timespec="microseconds")
     receipt_stats = conn.execute(
         """
         SELECT COUNT(*) AS cnt, COALESCE(SUM(total_cost), 0) AS total
         FROM stock_movements
         WHERE movement_type = 'receipt' AND is_reversed = 0
           AND COALESCE(reference_type, '') != 'initial'
-          AND occurred_at >= ?
+          AND occurred_at >= ? AND occurred_at <= ?
         """,
-        (since,),
+        (since, now_iso),
     ).fetchone()
 
     sales_stats = conn.execute(
@@ -464,18 +466,19 @@ def get_dashboard_summary(conn: sqlite3.Connection) -> DashboardSummaryResponse:
         SELECT COALESCE(SUM(total_revenue), 0) AS revenue,
                COALESCE(SUM(total_cogs), 0) AS cogs
         FROM sales_batches
-        WHERE is_reversed = 0 AND occurred_at >= ?
+        WHERE is_reversed = 0 AND occurred_at >= ? AND occurred_at <= ?
         """,
-        (since,),
+        (since, now_iso),
     ).fetchone()
 
     writeoff_stats = conn.execute(
         """
         SELECT COALESCE(SUM(total_cost), 0) AS total
         FROM stock_movements
-        WHERE movement_type = 'writeoff' AND is_reversed = 0 AND occurred_at >= ?
+        WHERE movement_type = 'writeoff' AND is_reversed = 0
+          AND occurred_at >= ? AND occurred_at <= ?
         """,
-        (since,),
+        (since, now_iso),
     ).fetchone()
 
     return DashboardSummaryResponse(

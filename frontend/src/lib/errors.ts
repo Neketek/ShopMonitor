@@ -21,6 +21,8 @@ const EXACT_UK: Record<string, string> = {
     "Кількість базових одиниць в упаковці має бути більшою за 0.",
   "Cannot reassign package to another item after it has been used in stock movements":
     "Не можна перепризначити упаковку іншому товару після використання в операціях.",
+  "Cannot reassign package to another item after it has been used in stock movements or stocktakes":
+    "Не можна перепризначити упаковку іншому товару після використання в операціях або переобліках.",
   "Quantity in base units must be greater than zero": "Кількість у базових одиницях має бути більшою за 0.",
   "Quantity must be greater than zero": "Кількість має бути більшою за 0.",
   "Contradictory unit_cost and total_cost provided on receipt line":
@@ -45,6 +47,8 @@ const EXACT_UK: Record<string, string> = {
   "Movement is already reversed": "Цю операцію вже скасовано.",
   "Only receipt or write-off movements can be reversed individually":
     "Окремо можна скасувати лише прихід або ручне списання.",
+  "Only receipt, write-off, or manual adjustment movements can be reversed individually":
+    "Окремо можна скасувати лише прихід, ручне списання або ручне редагування залишку.",
   "Stocktake not found": "Переоблік не знайдено.",
   "Stocktake is already reversed": "Цей переоблік вже скасовано.",
   "Duplicate item in stocktake submission": "У переобліку є дублікат товару.",
@@ -56,6 +60,12 @@ const EXACT_UK: Record<string, string> = {
     "Цей товар має історію руху на складі. Замість видалення перемістіть його в архів.",
   "Cannot switch between utility and stock-tracked types after stock movements exist.":
     "Не можна змінювати тип між умовним ресурсом і складським товаром після появи руху на складі.",
+  "Cannot switch between utility and stock-tracked types after history, packages, or stock exist.":
+    "Не можна змінювати тип між умовним ресурсом і складським товаром після появи історії, упаковок або залишку.",
+  "Database is temporarily busy. Please try again in a moment.":
+    "База даних тимчасово зайнята. Спробуйте ще раз за мить.",
+  "Database backup timed out because another write is in progress. Please try again.":
+    "Не вдалося завершити резервне копіювання: триває інший запис у базу даних. Спробуйте ще раз.",
   "POS name must not be blank": "Назва з каси не може бути порожньою.",
   "Invalid date format (expected YYYY-MM-DD)":
     "Некоректний формат дати (очікується РРРР-ММ-ДД).",
@@ -92,8 +102,28 @@ type PatternRule = [RegExp, (...args: string[]) => string];
 
 const PATTERN_UK: PatternRule[] = [
   [
+    /^A daily revenue record for (.+) already exists\. Confirm overwrite or update the existing record\.$/,
+    (_, dateStr) =>
+      `Запис денного виторгу за ${dateStr} вже існує. Підтвердьте перезапис або відредагуйте існуючий запис.`,
+  ],
+  [
     /^A daily revenue record for (.+) already exists$/,
     (_, dateStr) => `Запис денного виторгу за ${dateStr} вже існує.`,
+  ],
+  [
+    /^(\d+) fiscal receipt\(s\) in this import have already been posted\./,
+    (_, count) =>
+      `${count} фіскальних чеків із цього файлу вже було проведено раніше. Підтвердьте повторний імпорт або спочатку скасуйте попередній продаж.`,
+  ],
+  [
+    /^Cannot change base unit of '(.+)' because /,
+    (_, name) =>
+      `Не можна змінити базову одиницю виміру для «${name}», оскільки товар уже використовується в рецептах, упаковках, залишках або історії операцій.`,
+  ],
+  [
+    /^Cannot edit stock of archived item '(.+)'\. Restore it first\.$/,
+    (_, name) =>
+      `Не можна редагувати залишок архівного товару «${name}». Спочатку відновіть його.`,
   ],
   [
     /^Category '(.+)' already exists$/,
@@ -207,6 +237,16 @@ const PATTERN_UK: PatternRule[] = [
       `Не можна провести операцію для «${name}» датою раніше існуючого переобліку #${stId}. Спочатку скасуйте новіший переоблік.`,
   ],
   [
+    /^Cannot record movement for '(.+)' before manual stock adjustment #(\d+)\./,
+    (_, name, mvId) =>
+      `Не можна провести операцію для «${name}» датою раніше ручного коригування залишку #${mvId}. Спочатку скасуйте новіше коригування.`,
+  ],
+  [
+    /^Cannot reverse movement for '(.+)' from before manual stock adjustment #(\d+)\./,
+    (_, name, mvId) =>
+      `Не можна скасувати операцію для «${name}», проведену до ручного коригування залишку #${mvId}. Спочатку скасуйте новіше коригування.`,
+  ],
+  [
     /^Cannot reverse movement for '(.+)' from before stocktake #(\d+)\./,
     (_, name, stId) =>
       `Не можна скасувати операцію для «${name}», проведену до переобліку #${stId}. Спочатку скасуйте новіший переоблік.`,
@@ -230,6 +270,10 @@ const PATTERN_UK: PatternRule[] = [
   [
     /^Contradictory actual_qty and package_counts for '(.+)'$/,
     (_, name) => `Фактична кількість та кількість упаковок для «${name}» суперечать одна одній.`,
+  ],
+  [
+    /^Contradictory actual_qty and loose_qty for '(.+)'$/,
+    (_, name) => `Фактична кількість та розсипний залишок для «${name}» суперечать одне одному.`,
   ],
   [
     /^Invalid counted quantity for '(.+)'$/,
@@ -258,6 +302,14 @@ const PATTERN_UK: PatternRule[] = [
   [
     /^Excel file exceeds maximum allowed row count \((\d+)\)$/,
     (_, max) => `Excel-файл перевищує максимальну кількість рядків (${max}).`,
+  ],
+  [
+    /^Excel file exceeds maximum (?:allowed |aggregated )?(?:line items|unique product lines) \((\d+)\)$/,
+    (_, max) => `Excel-файл перевищує максимальну кількість позицій (${max}).`,
+  ],
+  [
+    /^Excel file exceeds maximum (?:allowed |unique )?fiscal receipts \((\d+)\)$/,
+    (_, max) => `Excel-файл перевищує максимальну кількість фіскальних чеків (${max}).`,
   ],
   [
     /^Ingredient '(.+)' in recipe '(.+)' is archived\./,

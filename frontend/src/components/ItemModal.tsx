@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { Boxes, Calculator, Plus, Trash2 } from "lucide-react";
 import { Modal } from "./Modal";
 import { ConfirmModal } from "./ConfirmModal";
@@ -66,8 +66,9 @@ function ItemModalForm({
   const deleteItem = useDeleteItem();
   const createPackage = useCreatePackage();
   const deletePackage = useDeletePackage();
-  const [createdItem, setCreatedItem] = useState<Item | null>(null);
-  const effectiveItem = item ?? createdItem;
+  const [savedItem, setSavedItem] = useState<Item | null>(null);
+  const effectiveItem = savedItem ?? item;
+  const submittingRef = useRef(false);
 
   const { data: fetchedPackages } = usePackages(
     effectiveItem ? { item_id: effectiveItem.id } : {},
@@ -120,8 +121,16 @@ function ItemModalForm({
   const visibleExistingPackages = itemPackages.filter(
     (p) => !pendingDeletePkgIds.includes(p.id),
   );
-  const initialStockStr = effectiveItem ? String(effectiveItem.current_stock) : "0";
-  const initialPurchaseStr = effectiveItem ? String(effectiveItem.purchase_price) : "0";
+  const isUnitLocked = Boolean(
+    isEdit &&
+      effectiveItem &&
+      (effectiveItem.used_in_recipes > 0 ||
+        itemPackages.length > 0 ||
+        Math.abs(effectiveItem.current_stock) > 1e-9),
+  );
+  const initialStockNum = effectiveItem ? effectiveItem.current_stock : 0;
+  const initialPurchaseNum = effectiveItem ? effectiveItem.purchase_price : 0;
+  const initialSaleNum = effectiveItem ? effectiveItem.sale_price : null;
 
   const handleAddInlinePackage = () => {
     const cleaned = newPkgName.trim();
@@ -167,8 +176,14 @@ function ItemModalForm({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     const cleanedName = name.trim();
-    const unit = unitPreset === "__custom" ? customUnit.trim() : unitPreset;
+    const unit =
+      isUnitLocked && effectiveItem
+        ? effectiveItem.unit
+        : unitPreset === "__custom"
+          ? customUnit.trim()
+          : unitPreset;
     if (!cleanedName) {
       pushToast(t("val.nonEmptyName"), "error");
       return;
@@ -183,27 +198,41 @@ function ItemModalForm({
       pushToast(t("val.validStock"), "error");
       return;
     }
-    const stockChanged = !isEdit || (!isUtility && stockRaw !== initialStockStr);
-    const purchaseChanged = !isEdit || purchasePrice.trim() !== initialPurchaseStr;
     const stockNum = isUtility ? 0 : stockRaw === "" ? 0 : Number(stockRaw);
     const minStockNum = isUtility ? 0 : Number(minStock || 0);
     const purchaseRaw = purchasePrice.trim();
-    const purchaseNum = purchaseRaw === "" ? NaN : Number(purchaseRaw);
+    const purchaseNum = purchaseRaw === "" ? Number.NaN : Number(purchaseRaw);
     const saleRaw = salePrice.trim();
     const saleNum = saleRaw === "" ? null : Number(saleRaw);
+
+    const stockChanged =
+      !isEdit ||
+      (!isUtility &&
+        (!Number.isFinite(stockNum) || Math.abs(stockNum - initialStockNum) > 1e-9));
+    const purchaseChanged =
+      !isEdit ||
+      !Number.isFinite(purchaseNum) ||
+      Math.abs(purchaseNum - initialPurchaseNum) > 1e-9;
+    const saleChanged =
+      !isEdit ||
+      (saleNum === null) !== (initialSaleNum === null) ||
+      (saleNum !== null &&
+        initialSaleNum !== null &&
+        (!Number.isFinite(saleNum) || Math.abs(saleNum - initialSaleNum) > 1e-9));
 
     if (
       (stockChanged && (!Number.isFinite(stockNum) || stockNum < 0)) ||
       !Number.isFinite(minStockNum) ||
       minStockNum < 0 ||
       (purchaseChanged && (!Number.isFinite(purchaseNum) || purchaseNum < 0)) ||
-      (saleNum !== null && (!Number.isFinite(saleNum) || saleNum < 0))
+      (saleChanged && saleNum !== null && (!Number.isFinite(saleNum) || saleNum < 0))
     ) {
       pushToast(t("val.nonNegativeAmount"), "error");
       return;
     }
 
     const parsedCatId = categoryId ? Number(categoryId) : null;
+    submittingRef.current = true;
     try {
       let saved: Item;
       let pkgFailed = false;
@@ -215,12 +244,15 @@ function ItemModalForm({
             item_type: itemType,
             category_id: parsedCatId,
             clear_category: parsedCatId === null,
-            unit,
+            ...(unit !== effectiveItem.unit ? { unit } : {}),
             ...(stockChanged ? { current_stock: stockNum } : {}),
             min_stock: minStockNum,
             ...(purchaseChanged ? { purchase_price: purchaseNum } : {}),
-            sale_price: saleNum,
-            clear_sale_price: saleNum === null,
+            ...(saleChanged
+              ? saleNum === null
+                ? { clear_sale_price: true }
+                : { sale_price: saleNum }
+              : {}),
             notes: notes.trim(),
           },
         });
@@ -279,9 +311,7 @@ function ItemModalForm({
         setStagedPackages(remainingStaged);
       }
       if (pkgFailed) {
-        if (!item) {
-          setCreatedItem(saved);
-        }
+        setSavedItem(saved);
         pushToast(t("itemModal.pkgSavePartialFail"), "error");
         return;
       }
@@ -293,6 +323,8 @@ function ItemModalForm({
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
       );
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -326,12 +358,16 @@ function ItemModalForm({
     createPackage.isPending ||
     deletePackage.isPending;
 
+  const safeClose = () => {
+    if (!isPending && !submittingRef.current) onClose();
+  };
+
   return (
     <>
       <Modal
         open={open}
         title={isEdit ? t("itemModal.editTitle") : t("itemModal.createTitle")}
-        onClose={onClose}
+        onClose={safeClose}
       >
       <form noValidate onSubmit={handleSubmit} className="space-y-4">
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
@@ -391,8 +427,9 @@ function ItemModalForm({
             <div className="flex gap-2">
               <select
                 value={unitPreset}
+                disabled={isUnitLocked}
                 onChange={(e) => setUnitPreset(e.target.value)}
-                className="h-9 flex-1 rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none"
+                className="h-9 flex-1 rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:ring-2 focus:ring-espresso-700/15 focus:outline-none disabled:cursor-not-allowed disabled:bg-stone-100 disabled:text-stone-500"
               >
                 {PRESET_UNITS.map((u) => (
                   <option key={u} value={u}>
@@ -404,17 +441,28 @@ function ItemModalForm({
               {unitPreset === "__custom" && (
                 <input
                   required
+                  disabled={isUnitLocked}
                   value={customUnit}
                   onChange={(e) => setCustomUnit(e.target.value)}
                   placeholder={t("itemModal.unitPlaceholder")}
-                  className="h-9 w-24 rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none"
+                  className="h-9 w-24 rounded-lg border border-stone-300 bg-white px-2.5 text-sm focus:border-espresso-700 focus:outline-none disabled:cursor-not-allowed disabled:bg-stone-100 disabled:text-stone-500"
                 />
               )}
             </div>
-            {isEdit && effectiveItem && visibleExistingPackages.length > 0 && currentUnit && currentUnit !== effectiveItem.unit && (
-              <p className="mt-1.5 text-[11px] font-medium text-amber-700">
-                {t("itemModal.unitChangeWarn")}
+            {isUnitLocked ? (
+              <p className="mt-1.5 text-[11px] text-stone-500">
+                {t("itemModal.unitLockedHint")}
               </p>
+            ) : (
+              isEdit &&
+              effectiveItem &&
+              visibleExistingPackages.length > 0 &&
+              currentUnit &&
+              currentUnit !== effectiveItem.unit && (
+                <p className="mt-1.5 text-[11px] font-medium text-amber-700">
+                  {t("itemModal.unitChangeWarn")}
+                </p>
+              )
             )}
           </div>
 
@@ -652,8 +700,9 @@ function ItemModalForm({
           )}
           <button
             type="button"
-            onClick={onClose}
-            className="rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+            onClick={safeClose}
+            disabled={isPending}
+            className="rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50"
           >
             {t("common.cancel")}
           </button>

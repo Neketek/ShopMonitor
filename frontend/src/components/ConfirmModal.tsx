@@ -36,7 +36,22 @@ export function ConfirmModal({
   onClose,
 }: ConfirmModalProps) {
   const { t } = useT();
+  const dialogRef = useRef<HTMLDivElement>(null);
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  const isPendingRef = useRef(isPending);
+  const confirmLockRef = useRef(false);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+    isPendingRef.current = isPending;
+  }, [onClose, isPending]);
+
+  useEffect(() => {
+    if (!open || !isPending) {
+      confirmLockRef.current = false;
+    }
+  }, [open, isPending]);
 
   useEffect(() => {
     if (!open) return;
@@ -45,14 +60,55 @@ export function ConfirmModal({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        if (!isPending) onClose();
+        e.stopImmediatePropagation();
+        if (!isPendingRef.current) onCloseRef.current();
+        return;
+      }
+      if (e.key === "Tab" && dialogRef.current) {
+        const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || active === first || !dialogRef.current.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !dialogRef.current.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, isPending, onClose]);
+  }, [open]);
 
   if (!open) return null;
+
+  const handleConfirmClick = () => {
+    if (isPendingRef.current || confirmLockRef.current) return;
+    confirmLockRef.current = true;
+    try {
+      const result = onConfirm() as unknown;
+      if (result && typeof (result as Promise<unknown>).finally === "function") {
+        (result as Promise<unknown>).finally(() => {
+          confirmLockRef.current = false;
+        });
+      } else {
+        requestAnimationFrame(() => {
+          if (!isPendingRef.current) {
+            confirmLockRef.current = false;
+          }
+        });
+      }
+    } catch {
+      confirmLockRef.current = false;
+    }
+  };
 
   const isDanger = variant === "danger";
   const IconComp = icon === "reverse" ? RotateCcw : AlertTriangle;
@@ -65,6 +121,7 @@ export function ConfirmModal({
       }}
     >
       <div
+        ref={dialogRef}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="confirm-modal-title"
@@ -148,7 +205,7 @@ export function ConfirmModal({
           </button>
           <button
             type="button"
-            onClick={onConfirm}
+            onClick={handleConfirmClick}
             disabled={isPending}
             className={`rounded-lg px-4 py-2 text-xs font-semibold text-white transition disabled:opacity-50 ${
               isDanger

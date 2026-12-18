@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useMemo, useRef, useState, type FormEvent } from "react";
 import { Pencil, Trash2, X } from "lucide-react";
 import { api } from "../lib/api";
 import {
@@ -149,6 +149,8 @@ export function FinancesPage() {
   const [receiptsCnt, setReceiptsCnt] = useState("");
   const [revNote, setRevNote] = useState("");
   const [isCheckingDup, setIsCheckingDup] = useState(false);
+  const submittingRevRef = useRef(false);
+  const submittingExpRef = useRef(false);
 
   // Expense form state
   const [editingExpId, setEditingExpId] = useState<number | null>(null);
@@ -174,6 +176,7 @@ export function FinancesPage() {
 
   const [pendingRevConfirm, setPendingRevConfirm] = useState<{
     kind: "overwrite" | "zero";
+    editId: number | null;
     payload: {
       revenue_date: string;
       cash_amount: number;
@@ -185,18 +188,24 @@ export function FinancesPage() {
   const [deleteRevTarget, setDeleteRevTarget] = useState<DailyRevenue | null>(null);
   const [deleteExpTarget, setDeleteExpTarget] = useState<OperatingExpense | null>(null);
 
-  const submitRevenuePayload = async (payload: {
-    revenue_date: string;
-    cash_amount: number;
-    card_amount: number;
-    receipts_count: number;
-    note: string;
-  }) => {
+  const submitRevenuePayload = async (
+    payload: {
+      revenue_date: string;
+      cash_amount: number;
+      card_amount: number;
+      receipts_count: number;
+      note: string;
+    },
+    targetEditId: number | null,
+    overwrite = false,
+  ) => {
+    if (submittingRevRef.current) return;
+    submittingRevRef.current = true;
     try {
-      if (editingRevId !== null) {
-        await updateRevenue.mutateAsync({ id: editingRevId, body: payload });
+      if (targetEditId !== null) {
+        await updateRevenue.mutateAsync({ id: targetEditId, body: payload });
       } else {
-        await upsertRevenue.mutateAsync(payload);
+        await upsertRevenue.mutateAsync({ ...payload, overwrite });
       }
       setPendingRevConfirm(null);
       const entryMonth = payload.revenue_date.slice(0, 7);
@@ -214,12 +223,19 @@ export function FinancesPage() {
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
       );
+    } finally {
+      submittingRevRef.current = false;
     }
   };
 
   const handleSaveRevenue = async (e: FormEvent) => {
     e.preventDefault();
-    if (isCheckingDup || upsertRevenue.isPending || updateRevenue.isPending) {
+    if (
+      submittingRevRef.current ||
+      isCheckingDup ||
+      upsertRevenue.isPending ||
+      updateRevenue.isPending
+    ) {
       return;
     }
     if (!revDate) {
@@ -248,32 +264,40 @@ export function FinancesPage() {
       receipts_count: receipts,
       note: revNote.trim(),
     };
-    if (editingRevId === null) {
+    const snapshotEditId = editingRevId;
+    if (snapshotEditId === null) {
       let existsForDate = revenues.some((r) => r.revenue_date === revDate);
       if (!existsForDate && editingRevDate !== revDate) {
         setIsCheckingDup(true);
         try {
           const matches = await api.listDailyRevenues(revDate, revDate);
           existsForDate = matches.some((r) => r.revenue_date === revDate);
-        } catch {
-          // Proceed if lookup fails; server still validates date
+        } catch (lookupErr) {
+          pushToast(
+            localizeErrorMessage(
+              lookupErr instanceof Error ? lookupErr.message : String(lookupErr),
+              lang,
+            ),
+            "error",
+          );
+          return;
         } finally {
           setIsCheckingDup(false);
         }
       }
       if (existsForDate) {
-        setPendingRevConfirm({ kind: "overwrite", payload });
+        setPendingRevConfirm({ kind: "overwrite", editId: null, payload });
         return;
       }
       if (cash === 0 && card === 0) {
-        setPendingRevConfirm({ kind: "zero", payload });
+        setPendingRevConfirm({ kind: "zero", editId: null, payload });
         return;
       }
     } else if (cash === 0 && card === 0) {
-      setPendingRevConfirm({ kind: "zero", payload });
+      setPendingRevConfirm({ kind: "zero", editId: snapshotEditId, payload });
       return;
     }
-    await submitRevenuePayload(payload);
+    await submitRevenuePayload(payload, snapshotEditId, false);
   };
 
   const handleEditRevenue = (rev: DailyRevenue) => {
@@ -315,6 +339,9 @@ export function FinancesPage() {
 
   const handleSaveExpense = async (e: FormEvent) => {
     e.preventDefault();
+    if (submittingExpRef.current || createExpense.isPending || updateExpense.isPending) {
+      return;
+    }
     if (!expDate) {
       pushToast(t("val.invalidDate"), "error");
       return;
@@ -329,6 +356,7 @@ export function FinancesPage() {
       pushToast(t("val.positiveAmount"), "error");
       return;
     }
+    submittingExpRef.current = true;
     try {
       if (editingExpId != null) {
         await updateExpense.mutateAsync({
@@ -364,6 +392,8 @@ export function FinancesPage() {
         localizeErrorMessage(err instanceof Error ? err.message : String(err), lang),
         "error",
       );
+    } finally {
+      submittingExpRef.current = false;
     }
   };
 
@@ -721,8 +751,9 @@ export function FinancesPage() {
                             <button
                               type="button"
                               onClick={() => handleEditRevenue(r)}
+                              disabled={isCheckingDup}
                               aria-label="Edit"
-                              className="rounded-md border border-stone-200 p-1.5 text-stone-600 hover:bg-stone-100"
+                              className="rounded-md border border-stone-200 p-1.5 text-stone-600 hover:bg-stone-100 disabled:opacity-50"
                             >
                               <Pencil className="h-3.5 w-3.5" />
                             </button>
@@ -1055,7 +1086,11 @@ export function FinancesPage() {
         isPending={upsertRevenue.isPending || updateRevenue.isPending}
         onConfirm={() => {
           if (pendingRevConfirm) {
-            void submitRevenuePayload(pendingRevConfirm.payload);
+            void submitRevenuePayload(
+              pendingRevConfirm.payload,
+              pendingRevConfirm.editId,
+              pendingRevConfirm.kind === "overwrite",
+            );
           }
         }}
         onClose={() => setPendingRevConfirm(null)}

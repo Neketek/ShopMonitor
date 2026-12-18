@@ -162,6 +162,17 @@ def upsert_daily_revenue(conn: sqlite3.Connection, payload: DailyRevenueUpsertIn
     if not math.isfinite(total):
         raise HTTPException(status_code=400, detail="Revenue total is out of valid finite range")
 
+    if not payload.overwrite:
+        existing = conn.execute(
+            "SELECT id FROM daily_revenues WHERE revenue_date = ?",
+            (payload.revenue_date,),
+        ).fetchone()
+        if existing is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A daily revenue entry for {payload.revenue_date} already exists",
+            )
+
     conn.execute(
         """
         INSERT INTO daily_revenues (

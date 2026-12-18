@@ -225,6 +225,8 @@ def create_item(conn: sqlite3.Connection, payload: ItemCreate) -> ItemResponse:
     initial_stock = round(float(payload.current_stock), 4) if track_stock else 0.0
     min_stock = round(float(payload.min_stock), 4) if track_stock else 0.0
 
+    purchase_price = round(float(payload.purchase_price), 6)
+    sale_price = round(float(payload.sale_price), 4) if payload.sale_price is not None else None
     try:
         cursor = conn.execute(
             """
@@ -242,8 +244,8 @@ def create_item(conn: sqlite3.Connection, payload: ItemCreate) -> ItemResponse:
                 payload.unit,
                 track_stock,
                 initial_stock,
-                float(payload.purchase_price),
-                payload.sale_price,
+                purchase_price,
+                sale_price,
                 min_stock,
                 payload.notes.strip(),
                 now,
@@ -259,7 +261,7 @@ def create_item(conn: sqlite3.Connection, payload: ItemCreate) -> ItemResponse:
     item_id = int(cursor.lastrowid)
 
     if track_stock and initial_stock > 0:
-        unit_cost = float(payload.purchase_price)
+        unit_cost = purchase_price
         conn.execute(
             """
             INSERT INTO stock_movements (
@@ -274,7 +276,7 @@ def create_item(conn: sqlite3.Connection, payload: ItemCreate) -> ItemResponse:
                 initial_stock,
                 unit_cost,
                 round(initial_stock * unit_cost, 4),
-                payload.sale_price,
+                sale_price,
                 now,
                 now,
             ),
@@ -294,7 +296,7 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
     new_type = payload.item_type if payload.item_type is not None else existing["item_type"]
     track_stock = 0 if new_type == "utility" else 1
 
-    # Prevent flipping between stock-tracked and utility once stock movements or stocktakes exist
+    # Prevent flipping between stock-tracked and utility once history, packages, or stock exist
     if track_stock != int(existing["track_stock"]):
         has_movements = conn.execute(
             "SELECT COUNT(*) AS cnt FROM stock_movements WHERE item_id = ?", (item_id,)
@@ -302,7 +304,30 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
         has_stocktakes = conn.execute(
             "SELECT COUNT(*) AS cnt FROM stocktake_lines WHERE item_id = ?", (item_id,)
         ).fetchone()["cnt"]
-        if has_movements > 0 or has_stocktakes > 0:
+        has_sales = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM sales_lines WHERE target_type = 'item' AND target_id = ?",
+            (item_id,),
+        ).fetchone()["cnt"]
+        has_recipe_sales = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM recipe_ingredients ri
+            JOIN sales_lines sl ON sl.target_type = 'recipe' AND sl.target_id = ri.recipe_id
+            WHERE ri.item_id = ?
+            """,
+            (item_id,),
+        ).fetchone()["cnt"]
+        has_packages = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM item_packages WHERE item_id = ?", (item_id,)
+        ).fetchone()["cnt"]
+        if (
+            has_movements > 0
+            or has_stocktakes > 0
+            or has_sales > 0
+            or has_recipe_sales > 0
+            or has_packages > 0
+            or abs(float(existing["current_stock"])) > 1e-9
+        ):
             raise HTTPException(
                 status_code=409,
                 detail="Cannot switch between utility and stock-tracked types after stock movements exist.",
@@ -329,6 +354,28 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
             )
 
     new_unit = payload.unit if payload.unit is not None else existing["unit"]
+    if new_unit != existing["unit"]:
+        has_unit_deps = (
+            abs(float(existing["current_stock"])) > 1e-9
+            or conn.execute("SELECT 1 FROM stock_movements WHERE item_id = ? LIMIT 1", (item_id,)).fetchone()
+            is not None
+            or conn.execute("SELECT 1 FROM stocktake_lines WHERE item_id = ? LIMIT 1", (item_id,)).fetchone()
+            is not None
+            or conn.execute(
+                "SELECT 1 FROM sales_lines WHERE target_type = 'item' AND target_id = ? LIMIT 1",
+                (item_id,),
+            ).fetchone()
+            is not None
+            or conn.execute("SELECT 1 FROM recipe_ingredients WHERE item_id = ? LIMIT 1", (item_id,)).fetchone()
+            is not None
+            or conn.execute("SELECT 1 FROM item_packages WHERE item_id = ? LIMIT 1", (item_id,)).fetchone() is not None
+        )
+        if has_unit_deps:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot change base unit after item has history, packages, recipes, or non-zero stock.",
+            )
+
     old_stock = float(existing["current_stock"])
     stock_changed = False
     stock_delta = 0.0
@@ -341,15 +388,21 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
     else:
         new_stock = old_stock
 
-    new_purchase = (
-        float(payload.purchase_price) if payload.purchase_price is not None else float(existing["purchase_price"])
-    )
+    old_purchase = round(float(existing["purchase_price"]), 6)
+    new_purchase = round(float(payload.purchase_price), 6) if payload.purchase_price is not None else old_purchase
+    purchase_changed = payload.purchase_price is not None and abs(new_purchase - old_purchase) > 1e-9
+
+    old_sale = round(float(existing["sale_price"]), 4) if existing["sale_price"] is not None else None
     if payload.clear_sale_price:
-        new_sale = None
+        new_sale: float | None = None
     elif payload.sale_price is not None:
-        new_sale = float(payload.sale_price)
+        new_sale = round(float(payload.sale_price), 4)
     else:
-        new_sale = existing["sale_price"]
+        new_sale = old_sale
+    sale_changed = (payload.clear_sale_price or payload.sale_price is not None) and (
+        (new_sale is None) != (old_sale is None)
+        or (new_sale is not None and old_sale is not None and abs(new_sale - old_sale) > 1e-9)
+    )
 
     new_min_stock = (
         0.0
@@ -361,6 +414,11 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
     now = utc_now_iso()
 
     if stock_changed:
+        if not int(existing["is_active"]) or not new_active:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Item '{new_name}' is archived. Restore it before adjusting stock.",
+            )
         ensure_no_newer_stocktake(conn, item_id, new_name, now, action="record")
 
     # Build targeted SET clause so partial edits never overwrite untouched stock/price fields
@@ -370,7 +428,6 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
         "category_id = ?",
         "unit = ?",
         "track_stock = ?",
-        "sale_price = ?",
         "min_stock = ?",
         "notes = ?",
         "is_active = ?",
@@ -382,7 +439,6 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
         new_category_id,
         new_unit,
         track_stock,
-        new_sale,
         new_min_stock,
         new_notes,
         new_active,
@@ -394,6 +450,15 @@ def update_item(conn: sqlite3.Connection, item_id: int, payload: ItemUpdate) -> 
     if payload.purchase_price is not None:
         set_parts.append("purchase_price = ?")
         params.append(new_purchase)
+    if purchase_changed:
+        set_parts.append("manual_purchase_price_at = ?")
+        params.append(now)
+    if payload.clear_sale_price or payload.sale_price is not None:
+        set_parts.append("sale_price = ?")
+        params.append(new_sale)
+    if sale_changed:
+        set_parts.append("manual_sale_price_at = ?")
+        params.append(now)
     params.append(item_id)
 
     try:

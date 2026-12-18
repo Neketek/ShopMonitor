@@ -69,6 +69,11 @@ class ItemModel(Base):
         CheckConstraint("sale_price IS NULL OR sale_price >= 0", name="sale_price"),
         CheckConstraint("min_stock >= 0", name="min_stock"),
         CheckConstraint("is_active IN (0, 1)", name="is_active"),
+        CheckConstraint(
+            "(item_type = 'utility' AND track_stock = 0 AND current_stock = 0 AND min_stock = 0) "
+            "OR (item_type != 'utility' AND track_stock = 1)",
+            name="utility_track_stock",
+        ),
         Index("idx_items_type", "item_type"),
         Index("idx_items_category", "category_id"),
         {"sqlite_autoincrement": True},
@@ -85,6 +90,8 @@ class ItemModel(Base):
     current_stock: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
     purchase_price: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
     sale_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    manual_purchase_price_at: Mapped[str | None] = mapped_column(Text, nullable=True)
+    manual_sale_price_at: Mapped[str | None] = mapped_column(Text, nullable=True)
     min_stock: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
     notes: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
     is_active: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
@@ -98,6 +105,7 @@ class ItemPackageModel(Base):
         CheckConstraint("quantity_in_base > 0", name="quantity_in_base"),
         UniqueConstraint("item_id", "name", name="uq_item_package_name"),
         Index("idx_item_packages_item", "item_id"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -154,6 +162,8 @@ class StockMovementModel(Base):
         ),
         CheckConstraint("unit_cost >= 0", name="unit_cost"),
         CheckConstraint("total_cost >= 0", name="total_cost"),
+        CheckConstraint("previous_unit_cost IS NULL OR previous_unit_cost >= 0", name="previous_unit_cost"),
+        CheckConstraint("quantity_delta != 0", name="quantity_delta_nonzero"),
         CheckConstraint(
             "sale_price_snapshot IS NULL OR sale_price_snapshot >= 0",
             name="sale_price_snapshot",
@@ -163,11 +173,25 @@ class StockMovementModel(Base):
             name="previous_sale_price",
         ),
         CheckConstraint("sale_price_applied IN (0, 1)", name="sale_price_applied"),
+        CheckConstraint("package_quantity IS NULL OR package_quantity > 0", name="package_quantity"),
+        CheckConstraint("package_size_snapshot IS NULL OR package_size_snapshot > 0", name="package_size_snapshot"),
+        CheckConstraint(
+            "reference_type IS NULL OR reference_type IN "
+            "('initial', 'receipt', 'writeoff', 'manual_edit', 'sale_batch', 'stocktake')",
+            name="reference_type",
+        ),
+        CheckConstraint(
+            "movement_type != 'reversal' OR "
+            "(is_reversed = 0 AND reference_type IS NOT NULL AND reference_id IS NOT NULL)",
+            name="reversal_invariants",
+        ),
         CheckConstraint("is_reversed IN (0, 1)", name="is_reversed"),
         Index("idx_stock_movements_item", "item_id"),
         Index("idx_stock_movements_type_date", "movement_type", "occurred_at"),
         Index("idx_stock_movements_ref", "reference_type", "reference_id"),
         Index("idx_stock_movements_supplier", "supplier_id"),
+        Index("idx_stock_movements_package", "package_id"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -200,7 +224,10 @@ class StockMovementModel(Base):
 
 class PosNameMappingModel(Base):
     __tablename__ = "pos_name_mappings"
-    __table_args__ = (CheckConstraint("target_type IN ('recipe', 'item')", name="target_type"),)
+    __table_args__ = (
+        CheckConstraint("target_type IN ('recipe', 'item')", name="target_type"),
+        Index("idx_pos_mappings_target", "target_type", "target_id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     pos_name: Mapped[str] = mapped_column(String(200, collation="NOCASE"), nullable=False, unique=True)
@@ -213,8 +240,13 @@ class SalesBatchModel(Base):
     __tablename__ = "sales_batches"
     __table_args__ = (
         CheckConstraint("source IN ('excel', 'manual')", name="source"),
+        CheckConstraint("receipt_count >= 0", name="receipt_count"),
+        CheckConstraint("total_revenue >= 0", name="total_revenue"),
+        CheckConstraint("total_cogs >= 0", name="total_cogs"),
+        CheckConstraint("date_from IS NULL OR date_to IS NULL OR date_from <= date_to", name="date_range"),
         CheckConstraint("is_reversed IN (0, 1)", name="is_reversed"),
         Index("idx_sales_batches_date", "occurred_at"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -228,6 +260,7 @@ class SalesBatchModel(Base):
     total_cogs: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
     note: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
     is_reversed: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    reversed_at: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[str] = mapped_column(Text, nullable=False)
 
 
@@ -238,10 +271,17 @@ class SalesLineModel(Base):
             "target_type IS NULL OR target_type IN ('recipe', 'item')",
             name="target_type",
         ),
+        CheckConstraint(
+            "(target_type IS NULL AND target_id IS NULL) OR (target_type IS NOT NULL AND target_id IS NOT NULL)",
+            name="target_pair",
+        ),
         CheckConstraint("quantity > 0", name="quantity"),
         CheckConstraint("unit_price >= 0", name="unit_price"),
         CheckConstraint("line_total >= 0", name="line_total"),
+        CheckConstraint("unit_cogs >= 0", name="unit_cogs"),
+        CheckConstraint("total_cogs >= 0", name="total_cogs"),
         Index("idx_sales_lines_batch", "batch_id"),
+        Index("idx_sales_lines_target", "target_type", "target_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -259,7 +299,7 @@ class SalesLineModel(Base):
 
 class ImportedFiscalReceiptModel(Base):
     __tablename__ = "imported_fiscal_receipts"
-    __table_args__ = (Index("idx_imported_fiscal_num", "num_fiscal"),)
+    __table_args__ = (Index("idx_imported_fiscal_batch", "batch_id"),)
 
     num_fiscal: Mapped[str] = mapped_column(Text, primary_key=True)
     batch_id: Mapped[int] = mapped_column(Integer, ForeignKey("sales_batches.id", ondelete="CASCADE"), primary_key=True)
@@ -269,8 +309,11 @@ class ImportedFiscalReceiptModel(Base):
 class StocktakeModel(Base):
     __tablename__ = "stocktakes"
     __table_args__ = (
+        CheckConstraint("shortage_value >= 0", name="shortage_value"),
+        CheckConstraint("surplus_value >= 0", name="surplus_value"),
         CheckConstraint("is_reversed IN (0, 1)", name="is_reversed"),
         Index("idx_stocktakes_date", "counted_at"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -280,12 +323,19 @@ class StocktakeModel(Base):
     surplus_value: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
     net_diff_value: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
     is_reversed: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    reversed_at: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 class StocktakeLineModel(Base):
     __tablename__ = "stocktake_lines"
-    __table_args__ = (Index("idx_stocktake_lines_st", "stocktake_id"),)
+    __table_args__ = (
+        UniqueConstraint("stocktake_id", "item_id", name="uq_stocktake_line_item"),
+        CheckConstraint("actual_qty >= 0", name="actual_qty"),
+        CheckConstraint("unit_cost >= 0", name="unit_cost"),
+        Index("idx_stocktake_lines_st", "stocktake_id"),
+        Index("idx_stocktake_lines_item", "item_id", "stocktake_id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     stocktake_id: Mapped[int] = mapped_column(Integer, ForeignKey("stocktakes.id", ondelete="CASCADE"), nullable=False)
@@ -307,7 +357,6 @@ class DailyRevenueModel(Base):
         CheckConstraint("card_amount >= 0", name="card_amount"),
         CheckConstraint("total_amount >= 0", name="total_amount"),
         CheckConstraint("receipts_count >= 0", name="receipts_count"),
-        Index("idx_daily_revenues_date", "revenue_date"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

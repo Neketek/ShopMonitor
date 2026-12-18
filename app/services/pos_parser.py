@@ -12,10 +12,13 @@ from typing import Any
 from fastapi import HTTPException
 from openpyxl import load_workbook
 
-from app.schemas import MAX_SAFE_FLOAT
+from app.schemas import MAX_SAFE_FLOAT, MAX_SAFE_QTY
 
 MAX_EXCEL_UNCOMPRESSED_BYTES = 50 * 1024 * 1024  # 50 MB zip-bomb guard
 MAX_EXCEL_ROWS = 50_000
+MAX_EXCEL_OUTPUT_LINES = 2_000
+MAX_EXCEL_FISCAL_IDS = 20_000
+MAX_POS_NAME_LEN = 200
 
 EXCEL_EPOCH = datetime(1899, 12, 30)
 _CURRENCY_STRIP_RE = re.compile(
@@ -32,10 +35,32 @@ SUMMARY_LABELS = {
     "підсумок",
     "итого",
     "всего",
+    "итог",
     "total",
     "subtotal",
+    "grand total",
     "sum",
 }
+
+_SUMMARY_PREFIXES = (
+    "разом ",
+    "всього ",
+    "підсумок ",
+    "итого ",
+    "всего ",
+    "total ",
+    "grand total",
+    "subtotal",
+)
+
+
+def _is_summary_label(name: str) -> bool:
+    cleaned = name.strip().lower().rstrip(":. -—–")
+    if not cleaned:
+        return True
+    if cleaned in SUMMARY_LABELS:
+        return True
+    return any(cleaned.startswith(p) for p in _SUMMARY_PREFIXES)
 
 
 @dataclass
@@ -57,6 +82,7 @@ class ParsedExcelResult:
     receipt_count: int
     fiscal_receipt_ids: list[str]
     rows: list[RawAggregatedSale]
+    refund_rows_skipped: int = 0
 
 
 def _to_float(val: Any) -> float | None:
@@ -98,6 +124,33 @@ def _to_str(val: Any) -> str:
     if val is None:
         return ""
     return str(val).strip()
+
+
+def _to_fiscal_str(val: Any) -> str:
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if math.isfinite(val) and val.is_integer():
+            return str(int(val))
+        return ""
+    text = str(val).strip()
+    if text.endswith(".0") and text[:-2].isdigit():
+        return text[:-2]
+    return text[:120]
+
+
+def _clamp_safe_iso_date(iso_str: str | None) -> str | None:
+    if not iso_str:
+        return None
+    try:
+        parsed = date.fromisoformat(iso_str)
+    except ValueError:
+        return None
+    if parsed.year < 1971 or parsed.year > 2998:
+        return None
+    return parsed.isoformat()
 
 
 def _parse_excel_serial(serial: float) -> str | None:
@@ -173,9 +226,15 @@ def _is_truthy_flag(val: Any) -> bool:
     if isinstance(val, bool):
         return val
     if isinstance(val, (int, float)):
-        return val != 0
+        return math.isfinite(val) and val != 0
     text = str(val).strip().lower()
-    return text not in ("", "0", "false", "no", "ні")
+    if text in ("", "0", "0.0", "0,0", "false", "f", "no", "n", "ні", "нет", "-", "—", "none", "null", "nan", "н/д"):
+        return False
+    try:
+        num = float(text.replace(",", "."))
+        return math.isfinite(num) and num != 0.0
+    except ValueError:
+        return True
 
 
 def _ensure_consistent_unit_price(qty: float, unit_price: float, line_total: float) -> float:
@@ -211,6 +270,7 @@ def _parse_ua_prro(
 
     total_read = 0
     skipped = 0
+    refund_skipped = 0
     available_dates_set: set[str] = set()
     fiscal_ids: set[str] = set()
 
@@ -231,24 +291,28 @@ def _parse_ua_prro(
 
         if doc_type != "SaleGoods" or sub_type != "CheckGoods":
             skipped += 1
+            if "return" in doc_type.lower() or "return" in sub_type.lower():
+                refund_skipped += 1
             continue
         if _is_truthy_flag(revoked) or _is_truthy_flag(storned):
             skipped += 1
             continue
 
-        ware_name = _to_str(row[idx_name]) if idx_name < len(row) else ""
+        ware_name = _to_str(row[idx_name])[:MAX_POS_NAME_LEN] if idx_name < len(row) else ""
         qty = _to_float(row[idx_amount]) if idx_amount < len(row) else None
         price = _to_float(row[idx_price]) if idx_price < len(row) else None
         cost = _to_float(row[idx_cost]) if idx_cost is not None and idx_cost < len(row) else None
 
+        if (qty is not None and qty < 0) or (cost is not None and cost < 0):
+            skipped += 1
+            refund_skipped += 1
+            continue
         if not ware_name or qty is None or qty <= 0 or price is None or price < 0:
             skipped += 1
             continue
-        if cost is not None and cost < 0:
-            skipped += 1
-            continue
 
-        row_date = _parse_excel_date(row[idx_date]) if idx_date is not None and idx_date < len(row) else None
+        raw_date = _parse_excel_date(row[idx_date]) if idx_date is not None and idx_date < len(row) else None
+        row_date = _clamp_safe_iso_date(raw_date)
         if row_date:
             available_dates_set.add(row_date)
             if date_from and row_date < date_from:
@@ -263,20 +327,32 @@ def _parse_ua_prro(
             continue
 
         if idx_fiscal is not None and idx_fiscal < len(row):
-            nf = _to_str(row[idx_fiscal])
+            nf = _to_fiscal_str(row[idx_fiscal])
             if nf:
                 fiscal_ids.add(nf)
+                if len(fiscal_ids) > MAX_EXCEL_FISCAL_IDS:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Excel file exceeds maximum unique fiscal receipts ({MAX_EXCEL_FISCAL_IDS})",
+                    )
 
         line_cost = cost if cost is not None else round(qty * price, 4)
         if not math.isfinite(line_cost) or abs(line_cost) > MAX_SAFE_FLOAT:
             raise HTTPException(status_code=400, detail="Excel file contains out-of-range numeric values")
         # Group by effective unit price so discounted vs full-price tiers stay distinct and consistent
         eff_price = round(line_cost / qty, 6) if qty > 0 else round(price, 6)
+        if not math.isfinite(eff_price) or eff_price < 0 or eff_price > MAX_SAFE_FLOAT:
+            raise HTTPException(status_code=400, detail="Excel file contains out-of-range numeric values")
         key = (ware_name.lower(), eff_price)
         canonical_name.setdefault(key, ware_name)
         agg_qty[key] += qty
         agg_total[key] += line_cost
-        if not math.isfinite(agg_qty[key]) or not math.isfinite(agg_total[key]) or abs(agg_total[key]) > MAX_SAFE_FLOAT:
+        if (
+            not math.isfinite(agg_qty[key])
+            or abs(agg_qty[key]) > MAX_SAFE_QTY
+            or not math.isfinite(agg_total[key])
+            or abs(agg_total[key]) > MAX_SAFE_FLOAT
+        ):
             raise HTTPException(status_code=400, detail="Excel file contains out-of-range numeric totals")
 
     available_dates = sorted(available_dates_set)
@@ -287,6 +363,8 @@ def _parse_ua_prro(
             continue
         out_total = round(agg_total[key], 2)
         out_price = _ensure_consistent_unit_price(rounded_qty, key[1], out_total)
+        if not math.isfinite(out_price) or out_price > MAX_SAFE_FLOAT or rounded_qty > MAX_SAFE_QTY:
+            raise HTTPException(status_code=400, detail="Excel file contains out-of-range numeric values")
         rows_out.append(
             RawAggregatedSale(
                 pos_name=canonical_name[key],
@@ -295,11 +373,17 @@ def _parse_ua_prro(
                 line_total=out_total,
             )
         )
+        if len(rows_out) > MAX_EXCEL_OUTPUT_LINES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Excel file exceeds maximum aggregated line items ({MAX_EXCEL_OUTPUT_LINES})",
+            )
 
     return ParsedExcelResult(
         format_detected="ua_prro",
         total_rows_read=total_read,
         skipped_rows=skipped,
+        refund_rows_skipped=refund_skipped,
         date_min=available_dates[0] if available_dates else None,
         date_max=available_dates[-1] if available_dates else None,
         available_dates=available_dates,
@@ -318,15 +402,30 @@ def _find_generic_columns(header_row: tuple[Any, ...]) -> dict[str, int] | None:
             continue
         if _DISCOUNT_HEADER_RE.search(text) or _UNIT_COST_HEADER_RE.search(text):
             continue
-        # Check specific numeric columns before generic "item"/"product" substrings; check qty before "total"
+        # Check specific numeric columns before generic "item"/"product" substrings; bind "amount" to total (not qty)
         if price_idx is None and any(k in text for k in ("ціна", "цена", "price")):
             price_idx = i
         elif qty_idx is None and (
-            any(k in text for k in ("кількість", "к-сть", "кол-во", "qty", "quantity", "amount"))
+            any(k in text for k in ("кількість", "к-сть", "кол-во", "qty", "quantity"))
             or _WORD_COUNT_RE.search(text) is not None
         ):
             qty_idx = i
-        elif total_idx is None and any(k in text for k in ("сума", "сумма", "total", "cost", "виторг", "revenue")):
+        elif total_idx is None and any(
+            k in text
+            for k in (
+                "сума",
+                "сумма",
+                "разом",
+                "всього",
+                "итого",
+                "всего",
+                "total",
+                "amount",
+                "cost",
+                "виторг",
+                "revenue",
+            )
+        ):
             total_idx = i
         elif name_idx is None and any(
             k in text for k in ("найменування", "назва", "товар", "позиція", "name", "product", "item", "ware")
@@ -361,6 +460,7 @@ def _parse_generic(all_rows: list[tuple[Any, ...]]) -> ParsedExcelResult:
 
     total_read = 0
     skipped = 0
+    refund_skipped = 0
     rows_out: list[RawAggregatedSale] = []
 
     for row in all_rows[data_start:]:
@@ -368,8 +468,8 @@ def _parse_generic(all_rows: list[tuple[Any, ...]]) -> ParsedExcelResult:
             continue
         total_read += 1
 
-        name = _to_str(row[col_map["name"]]) if col_map["name"] < len(row) else ""
-        if not name or name.lower() in SUMMARY_LABELS:
+        name = _to_str(row[col_map["name"]])[:MAX_POS_NAME_LEN] if col_map["name"] < len(row) else ""
+        if not name or _is_summary_label(name):
             skipped += 1
             continue
 
@@ -379,12 +479,19 @@ def _parse_generic(all_rows: list[tuple[Any, ...]]) -> ParsedExcelResult:
         price = _to_float(raw_price_cell)
         total = _to_float(raw_total_cell)
 
+        if qty is not None and qty < 0:
+            skipped += 1
+            refund_skipped += 1
+            continue
         if qty is None or qty <= 0 or round(qty, 4) <= 0:
             skipped += 1
             continue
+        if round(qty, 4) > MAX_SAFE_QTY:
+            raise HTTPException(status_code=400, detail="Excel file contains out-of-range numeric values")
         # Skip negative price/total refund rows instead of clamping them into $0 sales
         if (price is not None and price < 0) or (total is not None and total < 0):
             skipped += 1
+            refund_skipped += 1
             continue
         # Do not silently turn unparseable non-empty price/total text into $0 revenue
         has_raw_price = raw_price_cell is not None and str(raw_price_cell).strip() != ""
@@ -402,12 +509,18 @@ def _parse_generic(all_rows: list[tuple[Any, ...]]) -> ParsedExcelResult:
         if total is None:
             total = round(rounded_qty * price, 2)
 
-        if not math.isfinite(price) or not math.isfinite(total) or abs(total) > MAX_SAFE_FLOAT:
-            skipped += 1
-            continue
+        if (
+            not math.isfinite(price)
+            or price > MAX_SAFE_FLOAT
+            or not math.isfinite(total)
+            or abs(total) > MAX_SAFE_FLOAT
+        ):
+            raise HTTPException(status_code=400, detail="Excel file contains out-of-range numeric values")
 
         out_total = round(total, 2)
         out_price = _ensure_consistent_unit_price(rounded_qty, price, out_total)
+        if not math.isfinite(out_price) or out_price > MAX_SAFE_FLOAT:
+            raise HTTPException(status_code=400, detail="Excel file contains out-of-range numeric values")
         rows_out.append(
             RawAggregatedSale(
                 pos_name=name,
@@ -416,11 +529,17 @@ def _parse_generic(all_rows: list[tuple[Any, ...]]) -> ParsedExcelResult:
                 line_total=out_total,
             )
         )
+        if len(rows_out) > MAX_EXCEL_OUTPUT_LINES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Excel file exceeds maximum allowed line items ({MAX_EXCEL_OUTPUT_LINES})",
+            )
 
     return ParsedExcelResult(
         format_detected="generic",
         total_rows_read=total_read,
         skipped_rows=skipped,
+        refund_rows_skipped=refund_skipped,
         date_min=None,
         date_max=None,
         available_dates=[],

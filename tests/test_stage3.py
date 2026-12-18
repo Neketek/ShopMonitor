@@ -162,7 +162,20 @@ def test_daily_revenues_operating_expenses_and_summary(client: TestClient) -> No
     assert r1.json()["total_amount"] == pytest.approx(400.0)
     assert r1.json()["avg_receipt"] == pytest.approx(10.0)
 
-    # Upsert same date updates in place
+    # Duplicate date without explicit overwrite flag is rejected (409)
+    r1_dup = client.post(
+        "/api/finances/revenues",
+        json={
+            "revenue_date": "2026-05-01",
+            "cash_amount": 150.0,
+            "card_amount": 350.0,
+            "receipts_count": 50,
+            "note": "Accidental overwrite",
+        },
+    )
+    assert r1_dup.status_code == 409
+
+    # Upsert same date with overwrite=True updates in place
     r1_upd = client.post(
         "/api/finances/revenues",
         json={
@@ -171,6 +184,7 @@ def test_daily_revenues_operating_expenses_and_summary(client: TestClient) -> No
             "card_amount": 350.0,
             "receipts_count": 50,
             "note": "Corrected",
+            "overwrite": True,
         },
     )
     assert r1_upd.status_code == 201

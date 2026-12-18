@@ -724,3 +724,105 @@ def test_round3_updater_launcher_shortcut_and_set_version_hardening(
     assert '$env:PYTHONUTF8 = "1"' in setup_text
     assert "$origLocation" in setup_text
     assert "$savedUvEnv" in setup_text
+
+
+def test_updater_and_launcher_db_safety_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    import scripts.launcher as launcher_mod
+    from scripts.updater import (
+        _apply_post_pull_steps,
+        _restore_database_backup,
+        get_database_status,
+    )
+
+    # 1. M13: Existing user tables with empty alembic_version -> state="error" (not upgrade_required)
+    empty_ver_db = tmp_path / "empty_ver.db"
+    init_db(empty_ver_db)
+    conn = sqlite3.connect(str(empty_ver_db))
+    try:
+        conn.execute("DELETE FROM alembic_version")
+        conn.commit()
+    finally:
+        conn.close()
+    st_empty = get_database_status(ROOT_DIR, db_path=empty_ver_db)
+    assert st_empty.state == "error"
+    assert st_empty.current_revision == "empty"
+
+    # 2. H10: _apply_post_pull_steps keeps .dist.prev until AFTER migrations succeed and restores it on migration fail
+    mig_fail_root = tmp_path / "dist_rollback"
+    (mig_fail_root / ".venv" / "Scripts").mkdir(parents=True)
+    (mig_fail_root / ".venv" / "Scripts" / "python.exe").write_bytes(b"")
+    (mig_fail_root / "frontend" / "dist").mkdir(parents=True)
+    (mig_fail_root / "frontend" / "package.json").write_text("{}", encoding="utf-8")
+    (mig_fail_root / "frontend" / "dist" / "index.html").write_text("OLD_BUNDLE", encoding="utf-8")
+
+    def succeed_build(*, root_dir: Path, **_kw: object) -> None:
+        (root_dir / "frontend" / "dist").mkdir(parents=True, exist_ok=True)
+        (root_dir / "frontend" / "dist" / "index.html").write_text("NEW_BUNDLE", encoding="utf-8")
+
+    def fail_migrations(**_kw: object) -> None:
+        raise RuntimeError("alembic migration crashed")
+
+    monkeypatch.setattr("scripts.updater._build_frontend_bundle", succeed_build)
+    monkeypatch.setattr("scripts.updater._run_migrations", fail_migrations)
+    with pytest.raises(RuntimeError, match="alembic migration crashed"):
+        _apply_post_pull_steps({"frontend/src/App.tsx"}, log=lambda _: None, root_dir=mig_fail_root)
+    assert (mig_fail_root / "frontend" / "dist" / "index.html").read_text(encoding="utf-8") == "OLD_BUNDLE"
+    assert not (mig_fail_root / "frontend" / ".dist.prev").exists()
+
+    # 3. H10: _restore_database_backup restores a WAL-mode SQLite DB cleanly via online backup API
+    wal_db = tmp_path / "wal_restore.db"
+    monkeypatch.setattr(settings, "db_path", wal_db)
+    init_db(wal_db)
+    wconn = sqlite3.connect(str(wal_db))
+    try:
+        wconn.execute("PRAGMA journal_mode=WAL;")
+        wconn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('wal_marker', 'original') "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        )
+        wconn.commit()
+    finally:
+        wconn.close()
+
+    bkp = backup_database(log=lambda _: None)
+    assert bkp is not None and bkp.exists()
+
+    wconn2 = sqlite3.connect(str(wal_db))
+    try:
+        wconn2.execute("UPDATE app_settings SET value = 'mutated' WHERE key = 'wal_marker'")
+        wconn2.commit()
+    finally:
+        wconn2.close()
+
+    _restore_database_backup(bkp, log=lambda _: None)
+    check_conn = sqlite3.connect(str(wal_db))
+    try:
+        assert check_conn.execute("SELECT value FROM app_settings WHERE key = 'wal_marker'").fetchone()[0] == "original"
+        assert check_conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    finally:
+        check_conn.close()
+
+    # 4. H10: Launcher refuses to start update if an external ShopMonitor server is already listening
+    inst = launcher_mod.ShopMonitorLauncher.__new__(launcher_mod.ShopMonitorLauncher)
+    inst.lang = "en"
+    inst.busy_mode = None
+    inst.remote_status = "available"
+    inst.server_proc = None
+    inst.ssh_remote = False
+    inst.root = None  # type: ignore[assignment]
+    logged: list[str] = []
+    popups: list[tuple[str, str]] = []
+    inst._log = logged.append  # type: ignore[method-assign]
+    inst._refresh_texts = lambda: None  # type: ignore[method-assign]
+    monkeypatch.setattr(launcher_mod, "is_environment_ready", lambda: True)
+    monkeypatch.setattr(launcher_mod, "_get_host_and_port", lambda: ("127.0.0.1", 8123))
+    monkeypatch.setattr(launcher_mod, "_is_external_shopmonitor_running", lambda h, p: True)
+    monkeypatch.setattr(launcher_mod.messagebox, "showerror", lambda title, msg, **kw: popups.append((title, msg)))
+
+    inst._on_install_or_update()
+    assert inst.busy_mode is None
+    assert len(popups) == 1
+    assert "External Server Running" in popups[0][0]
+    assert any("External ShopMonitor server is running" in line for line in logged)

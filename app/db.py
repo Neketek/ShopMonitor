@@ -5,7 +5,7 @@ import os
 import sqlite3
 import time as time_mod
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
@@ -16,7 +16,7 @@ from sqlalchemy.engine import URL
 
 from app.config import BASE_DIR, settings
 
-HEAD_REVISION = "0006_schema_integrity_repair"
+HEAD_REVISION = "0007_integrity_and_history_hardening"
 
 MIN_SAFE_DATE = date(1971, 1, 1)
 MAX_SAFE_DATE = date(2998, 12, 31)
@@ -31,7 +31,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
 
 
 def utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
+    return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
 def local_date_range_to_utc_bounds(d_from: date, d_to: date) -> tuple[str, str]:
@@ -42,8 +42,8 @@ def local_date_range_to_utc_bounds(d_from: date, d_to: date) -> tuple[str, str]:
         start_local = datetime.combine(d_from, time.min).astimezone()
         end_local = datetime.combine(d_to + timedelta(days=1), time.min).astimezone()
         return (
-            start_local.astimezone(UTC).replace(microsecond=0).isoformat(),
-            end_local.astimezone(UTC).replace(microsecond=0).isoformat(),
+            start_local.astimezone(UTC).replace(microsecond=0).isoformat(timespec="microseconds"),
+            end_local.astimezone(UTC).replace(microsecond=0).isoformat(timespec="microseconds"),
         )
     except (OSError, OverflowError) as exc:
         raise ValueError("Date is out of supported local timezone range") from exc
@@ -56,7 +56,7 @@ def date_to_utc_noon_iso(d_str: str) -> str:
         raise ValueError(f"Date must be between {MIN_SAFE_DATE.isoformat()} and {MAX_SAFE_DATE.isoformat()}")
     try:
         noon_local = datetime.combine(parsed, time(12, 0)).astimezone()
-        return noon_local.astimezone(UTC).replace(microsecond=0).isoformat()
+        return noon_local.astimezone(UTC).replace(microsecond=0).isoformat(timespec="microseconds")
     except (OSError, OverflowError) as exc:
         raise ValueError("Date is out of supported local timezone range") from exc
 
@@ -116,16 +116,20 @@ def db_session(db_path: Path | None = None, *, write: bool = False) -> Iterator[
     # without blocking writers; BEGIN IMMEDIATE acquires the write lock up front.
     conn = connect_db(db_path, isolation_level=None)
     try:
+        if not write:
+            conn.execute("PRAGMA query_only=ON;")
         conn.execute("BEGIN IMMEDIATE" if write else "BEGIN DEFERRED")
         yield conn
         if conn.in_transaction:
             conn.commit()
-    except Exception:
+    except BaseException:
         if conn.in_transaction:
-            conn.rollback()
+            with suppress(Exception):
+                conn.rollback()
         raise
     finally:
-        conn.close()
+        with suppress(Exception):
+            conn.close()
 
 
 def _has_user_tables(db_path: Path) -> bool:
@@ -198,12 +202,15 @@ def backup_database_file(
         src.close()
         src = None
         os.replace(tmp_file, backup_file)
-    except Exception:
+    except BaseException:
         if dst is not None:
-            dst.close()
+            with suppress(Exception):
+                dst.close()
         if src is not None:
-            src.close()
-        tmp_file.unlink(missing_ok=True)
+            with suppress(Exception):
+                src.close()
+        with suppress(OSError):
+            tmp_file.unlink(missing_ok=True)
         raise
 
     return backup_file
@@ -219,7 +226,14 @@ def _needs_migration(db_path: Path, cfg: Config) -> tuple[bool, str]:
             f"Database '{db_path}' contains tables but is missing Alembic revision metadata "
             "(alembic_version). Untracked/legacy databases are no longer supported."
         )
-    target_heads = set(ScriptDirectory.from_config(cfg).get_heads())
+    script = ScriptDirectory.from_config(cfg)
+    known_revs = {rev.revision for rev in script.walk_revisions()}
+    unknown_revs = current_revs - known_revs
+    if unknown_revs:
+        raise RuntimeError(
+            f"Database revision ({', '.join(sorted(current_revs))}) is newer or unknown for this app version."
+        )
+    target_heads = set(script.get_heads())
     if current_revs != target_heads:
         return True, ", ".join(sorted(current_revs))
     return False, ", ".join(sorted(current_revs))
@@ -253,8 +267,18 @@ def _migration_file_lock(db_path: Path) -> Iterator[None]:
         else:
             import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            locked = True
+            deadline = time_mod.monotonic() + 30.0
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                        raise
+                    if time_mod.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for migration lock: {lock_path}") from exc
+                    time_mod.sleep(0.05)
         yield
     finally:
         if locked:
@@ -273,54 +297,60 @@ def _migration_file_lock(db_path: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def _run_migrations_locked(target: Path) -> Path | None:
+    cfg = make_alembic_config(target)
+    needs_mig, current_desc = _needs_migration(target, cfg)
+    target_desc = ", ".join(sorted(ScriptDirectory.from_config(cfg).get_heads()))
+    backup_path: Path | None = None
+
+    if needs_mig:
+        backup_path = backup_database_file(target, reason="pre-migration")
+        if backup_path is not None:
+            print(f"Created pre-migration database backup: {backup_path}", flush=True)
+        print(f"Applying database migrations ({current_desc} -> {target_desc})...", flush=True)
+
+    # Mark backup & lock handled so alembic/env.py doesn't re-lock or create a duplicate backup
+    cfg.attributes["backup_done"] = True
+    cfg.attributes["migration_locked"] = True
+
+    try:
+        command.upgrade(cfg, "head")
+    except Exception:
+        if backup_path is not None:
+            print(
+                f"ERROR: Database migration failed. Pre-migration backup saved at: {backup_path}",
+                flush=True,
+            )
+        raise
+
+    if needs_mig:
+        print(f"Database migrations complete ({target_desc}).", flush=True)
+    return backup_path
+
+
 def run_migrations(db_path: Path | None = None) -> Path | None:
     target = (db_path or get_db_path()).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
-    cfg = make_alembic_config(target)
-
     with _migration_file_lock(target):
-        needs_mig, current_desc = _needs_migration(target, cfg)
-        target_desc = ", ".join(sorted(ScriptDirectory.from_config(cfg).get_heads()))
-        backup_path: Path | None = None
-
-        if needs_mig:
-            backup_path = backup_database_file(target, reason="pre-migration")
-            if backup_path is not None:
-                print(f"Created pre-migration database backup: {backup_path}", flush=True)
-            print(f"Applying database migrations ({current_desc} -> {target_desc})...", flush=True)
-
-        # Mark backup & lock handled so alembic/env.py doesn't re-lock or create a duplicate backup
-        cfg.attributes["backup_done"] = True
-        cfg.attributes["migration_locked"] = True
-
-        try:
-            command.upgrade(cfg, "head")
-        except Exception:
-            if backup_path is not None:
-                print(
-                    f"ERROR: Database migration failed. Pre-migration backup saved at: {backup_path}",
-                    flush=True,
-                )
-            raise
-
-        if needs_mig:
-            print(f"Database migrations complete ({target_desc}).", flush=True)
-        return backup_path
+        return _run_migrations_locked(target)
 
 
 def init_db(db_path: Path | None = None) -> None:
     target = (db_path or get_db_path()).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
-    run_migrations(target)
     with _migration_file_lock(target):
+        _run_migrations_locked(target)
         conn = connect_db(target)
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            row = conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+            mode = str(row[0]).lower() if row else ""
+            if mode != "wal":
+                print(f"WARNING: SQLite journal_mode is '{mode or 'unknown'}' instead of 'wal'", flush=True)
         finally:
             conn.close()
-    with db_session(target, write=True) as conn:
-        for key, value in DEFAULT_SETTINGS.items():
-            conn.execute(
-                "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
-                (key, value),
-            )
+        with db_session(target, write=True) as sconn:
+            for key, value in DEFAULT_SETTINGS.items():
+                sconn.execute(
+                    "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
+                    (key, value),
+                )

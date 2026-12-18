@@ -27,6 +27,7 @@ Follow this exact order before every version bump or release tag.
    ```
 
 3. **Bump version consistently across all versioned files:**
+   - **Versioning rule:** Any release that introduces a new Alembic database migration requires at least a **minor** version bump (`X.(Y+1).0`), never a patch bump.
    ```powershell
    .venv\Scripts\python.exe scripts/set_version.py <X.Y.Z>
    .venv\Scripts\python.exe scripts/set_version.py --check

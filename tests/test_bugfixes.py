@@ -284,7 +284,11 @@ def test_overlapping_fiscal_batches_and_past_period_date(client: TestClient) -> 
     # Past-period Excel import defaults occurred_at to local noon of date_to in UTC
     assert b1.json()["occurred_at"] == date_to_utc_noon_iso("2026-04-30")
 
-    b2 = client.post("/api/sales", json=payload)
+    # Duplicate fiscal receipt IDs rejected (409) unless explicitly confirmed
+    b2_blocked = client.post("/api/sales", json=payload)
+    assert b2_blocked.status_code == 409
+
+    b2 = client.post("/api/sales", json={**payload, "allow_duplicate_receipts": True})
     assert b2.status_code == 201
 
     # Reversing Batch #1 must preserve Batch #2's fiscal receipt records
@@ -1511,7 +1515,8 @@ def test_reversals_hidden_by_default_and_reversed_at_attached(client: TestClient
     st_zero_rev_resp = client.post(f"/api/inventory/stocktakes/{st_zero['id']}/reverse")
     assert st_zero_rev_resp.status_code == 200
     assert st_zero_rev_resp.json()["is_reversed"] is True
-    assert st_zero_rev_resp.json()["reversed_at"] is None  # zero-diff stocktake created no ledger rows
+    st_zero_reversed_at = st_zero_rev_resp.json()["reversed_at"]
+    assert st_zero_reversed_at is not None  # persisted directly on stocktakes even when zero-diff
 
     st_rev_resp = client.post(f"/api/inventory/stocktakes/{st_rev['id']}/reverse")
     assert st_rev_resp.status_code == 200
@@ -1521,7 +1526,8 @@ def test_reversals_hidden_by_default_and_reversed_at_attached(client: TestClient
     sale_unmapped_rev = client.post(f"/api/sales/{sale_unmapped['id']}/reverse")
     assert sale_unmapped_rev.status_code == 200
     assert sale_unmapped_rev.json()["is_reversed"] is True
-    assert sale_unmapped_rev.json()["reversed_at"] is None
+    sale_unmapped_reversed_at = sale_unmapped_rev.json()["reversed_at"]
+    assert sale_unmapped_reversed_at is not None
 
     sale_rev_resp = client.post(f"/api/sales/{sale_rev['id']}/reverse")
     assert sale_rev_resp.status_code == 200
@@ -1579,10 +1585,409 @@ def test_reversals_hidden_by_default_and_reversed_at_attached(client: TestClient
     sales_paged = client.get("/api/sales/paged", params={"page": 1, "page_size": 20}).json()["items"]
     sales_by_id = {b["id"]: b for b in sales_paged}
     assert sales_by_id[sale_rev["id"]]["reversed_at"] == sale_reversed_at
-    assert sales_by_id[sale_unmapped["id"]]["reversed_at"] is None
+    assert sales_by_id[sale_unmapped["id"]]["reversed_at"] == sale_unmapped_reversed_at
     assert client.get(f"/api/sales/{sale_rev['id']}").json()["reversed_at"] == sale_reversed_at
 
     st_paged = client.get("/api/inventory/stocktakes/paged", params={"page": 1, "page_size": 20}).json()["items"]
     st_by_id = {s["id"]: s for s in st_paged}
     assert st_by_id[st_rev["id"]]["reversed_at"] == st_reversed_at
-    assert st_by_id[st_zero["id"]]["reversed_at"] is None
+    assert st_by_id[st_zero["id"]]["reversed_at"] == st_zero_reversed_at
+
+
+def test_integrity_unit_lock_utility_flip_and_archived_guards(client: TestClient) -> None:
+    # 1. C3: Fresh item with 0 stock and no history allows unit edit, then locks once used
+    fresh = client.post(
+        "/api/items",
+        json={
+            "name": "Fresh Syrup",
+            "item_type": "ingredient",
+            "unit": "ml",
+            "current_stock": 0,
+            "purchase_price": 0.1,
+        },
+    ).json()
+    assert client.patch(f"/api/items/{fresh['id']}", json={"unit": "g"}).status_code == 200
+
+    # Adding a package locks unit changes
+    pkg = client.post(
+        "/api/packages",
+        json={"item_id": fresh["id"], "name": "Bottle 700g", "quantity_in_base": 700},
+    ).json()
+    assert client.patch(f"/api/items/{fresh['id']}", json={"unit": "ml"}).status_code == 409
+    # Also cannot flip to utility while package exists (M1)
+    assert client.patch(f"/api/items/{fresh['id']}", json={"item_type": "utility"}).status_code == 409
+    assert client.delete(f"/api/packages/{pkg['id']}").status_code == 204
+
+    # Recording a receipt locks unit permanently (even if stock later returns to 0)
+    r = client.post(
+        "/api/stock/receipts",
+        json={"lines": [{"item_id": fresh["id"], "quantity": 100, "unit_cost": 0.1}]},
+    )
+    assert r.status_code == 201
+    assert client.patch(f"/api/items/{fresh['id']}", json={"unit": "ml"}).status_code == 409
+
+    # 2. M1 + L1: Utility item used in a sold recipe cannot flip to tracked; archived utility blocks recipe sale
+    elec = client.post(
+        "/api/items",
+        json={"name": "Grinder Power", "item_type": "utility", "unit": "portion", "purchase_price": 0.25},
+    ).json()
+    latte = client.post(
+        "/api/recipes",
+        json={
+            "name": "Power Latte",
+            "sale_price": 5.0,
+            "ingredients": [{"item_id": elec["id"], "quantity": 1}],
+        },
+    ).json()
+    s = client.post(
+        "/api/sales",
+        json={
+            "source": "manual",
+            "lines": [
+                {
+                    "pos_name": "Power Latte",
+                    "quantity": 1,
+                    "unit_price": 5.0,
+                    "target_type": "recipe",
+                    "target_id": latte["id"],
+                }
+            ],
+        },
+    )
+    assert s.status_code == 201
+    assert client.patch(f"/api/items/{elec['id']}", json={"item_type": "ingredient"}).status_code == 409
+
+    # Archive utility item -> selling recipe containing archived utility item is blocked (400)
+    assert client.patch(f"/api/items/{elec['id']}", json={"is_active": False}).status_code == 200
+    assert (
+        client.post(
+            "/api/sales",
+            json={
+                "source": "manual",
+                "lines": [
+                    {
+                        "pos_name": "Power Latte",
+                        "quantity": 1,
+                        "unit_price": 5.0,
+                        "target_type": "recipe",
+                        "target_id": latte["id"],
+                    }
+                ],
+            },
+        ).status_code
+        == 400
+    )
+
+    # 3. L1: Archived tracked item blocks manual stock edit (400)
+    assert client.patch(f"/api/items/{fresh['id']}", json={"is_active": False}).status_code == 200
+    assert client.patch(f"/api/items/{fresh['id']}", json={"current_stock": 50}).status_code == 400
+
+
+def test_integrity_manual_edit_reversible_barrier_and_period_report(client: TestClient) -> None:
+    milk = client.post(
+        "/api/items",
+        json={
+            "name": "Barrier Milk",
+            "item_type": "ingredient",
+            "unit": "ml",
+            "current_stock": 1000,
+            "purchase_price": 0.05,
+        },
+    ).json()
+
+    # Receipt at T1
+    r1 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-06-01T10:00:00+00:00",
+            "lines": [{"item_id": milk["id"], "quantity": 500, "unit_cost": 0.05}],
+        },
+    ).json()[0]
+    assert client.get(f"/api/items/{milk['id']}").json()["current_stock"] == pytest.approx(1500.0)
+
+    # Manual stock edit at now (drops stock 1500 -> 1300 => loss of 200 * 0.05 = 10.0)
+    assert client.patch(f"/api/items/{milk['id']}", json={"current_stock": 1300}).status_code == 200
+    mvs = client.get("/api/stock/movements", params={"item_id": milk["id"]}).json()
+    manual_mv = next(
+        m for m in mvs if m["movement_type"] == "inventory_adjust" and m["reference_type"] == "manual_edit"
+    )
+    assert manual_mv["quantity_delta"] == pytest.approx(-200.0)
+
+    # H1B: Manual edit acts as chronology barrier against backdated writes AND reversing older receipt
+    assert (
+        client.post(
+            "/api/stock/receipts",
+            json={
+                "occurred_at": "2026-06-02T10:00:00+00:00",
+                "lines": [{"item_id": milk["id"], "quantity": 100, "unit_cost": 0.05}],
+            },
+        ).status_code
+        == 409
+    )
+    assert client.post(f"/api/stock/movements/{r1['id']}/reverse").status_code == 409
+
+    # M15: Period inventory report includes manual_adjustments_value in total_stock_out_value
+    today_str = manual_mv["occurred_at"][:10]
+    report = client.get(
+        "/api/inventory/report",
+        params={"date_from": "2026-01-01", "date_to": "2099-12-31"},
+    ).json()
+    assert report["manual_adjustments_value"] == pytest.approx(10.0)
+    assert report["total_stock_out_value"] == pytest.approx(10.0)
+    assert today_str
+
+    # H1A: Reversing the manual_edit movement restores stock (1300 -> 1500), clears barrier & report value
+    rev_manual = client.post(f"/api/stock/movements/{manual_mv['id']}/reverse")
+    assert rev_manual.status_code == 200
+    assert client.get(f"/api/items/{milk['id']}").json()["current_stock"] == pytest.approx(1500.0)
+    report_after = client.get(
+        "/api/inventory/report",
+        params={"date_from": "2026-01-01", "date_to": "2099-12-31"},
+    ).json()
+    assert report_after["manual_adjustments_value"] == pytest.approx(0.0)
+    assert report_after["total_stock_out_value"] == pytest.approx(0.0)
+
+    # Now r1 can be reversed cleanly
+    assert client.post(f"/api/stock/movements/{r1['id']}/reverse").status_code == 200
+    assert client.get(f"/api/items/{milk['id']}").json()["current_stock"] == pytest.approx(1000.0)
+
+
+def test_integrity_receipt_price_chain_and_cost_precision(client: TestClient) -> None:
+    beans = client.post(
+        "/api/items",
+        json={
+            "name": "Chain Beans",
+            "item_type": "resale",
+            "unit": "g",
+            "current_stock": 0,
+            "purchase_price": 0.10,
+            "sale_price": 0.50,
+        },
+    ).json()
+    pkg = client.post(
+        "/api/packages",
+        json={"item_id": beans["id"], "name": "Bag 300g", "quantity_in_base": 300},
+    ).json()
+
+    # Receipt R2 at May 10 (becomes latest: cost=0.20, sale=0.80)
+    r2 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-05-10T10:00:00+00:00",
+            "lines": [{"item_id": beans["id"], "quantity": 100, "unit_cost": 0.20, "sale_price": 0.80}],
+        },
+    ).json()[0]
+    assert client.get(f"/api/items/{beans['id']}").json()["sale_price"] == pytest.approx(0.80)
+
+    # H4A: Backdated Receipt R1 at May 5 with sale_price=0.60 must NOT overwrite current sale_price (0.80)
+    r1 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-05-05T10:00:00+00:00",
+            "lines": [{"item_id": beans["id"], "quantity": 100, "unit_cost": 0.15, "sale_price": 0.60}],
+        },
+    ).json()[0]
+    cur = client.get(f"/api/items/{beans['id']}").json()
+    assert cur["purchase_price"] == pytest.approx(0.20)
+    assert cur["sale_price"] == pytest.approx(0.80)
+
+    # H4C: Reversing unapplied backdated R1 must NOT corrupt R2's previous_unit_cost / previous_sale_price
+    assert client.post(f"/api/stock/movements/{r1['id']}/reverse").status_code == 200
+    assert client.post(f"/api/stock/movements/{r2['id']}/reverse").status_code == 200
+    cur_after = client.get(f"/api/items/{beans['id']}").json()
+    assert cur_after["purchase_price"] == pytest.approx(0.10)
+    assert cur_after["sale_price"] == pytest.approx(0.50)
+
+    # H4B: Manual purchase/sale price edit between backdated R3 and newer R4 is preserved when R4 is reversed
+    r3 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2026-05-01T10:00:00+00:00",
+            "lines": [{"item_id": beans["id"], "quantity": 100, "unit_cost": 0.12, "sale_price": 0.55}],
+        },
+    ).json()[0]
+    assert r3["id"] > 0
+    # Manual price update to 0.25 / 0.90 (now > 2026-05-01)
+    assert (
+        client.patch(f"/api/items/{beans['id']}", json={"purchase_price": 0.25, "sale_price": 0.90}).status_code == 200
+    )
+    # Newer receipt R4 (after manual edit) sets 0.30 / 1.00
+    r4 = client.post(
+        "/api/stock/receipts",
+        json={
+            "occurred_at": "2099-01-01T10:00:00+00:00",
+            "lines": [{"item_id": beans["id"], "quantity": 100, "unit_cost": 0.30, "sale_price": 1.00}],
+        },
+    ).json()[0]
+    assert client.post(f"/api/stock/movements/{r4['id']}/reverse").status_code == 200
+    restored = client.get(f"/api/items/{beans['id']}").json()
+    assert restored["purchase_price"] == pytest.approx(0.25)
+    assert restored["sale_price"] == pytest.approx(0.90)
+
+    # M14: Packaged unit_cost rounds cleanly to 6 decimals & unpackaged dual-cost uses total_cost/qty
+    r_pkg = client.post(
+        "/api/stock/receipts",
+        json={"lines": [{"item_id": beans["id"], "quantity": 1, "package_id": pkg["id"], "unit_cost": 10.0}]},
+    ).json()[0]
+    assert r_pkg["unit_cost"] == pytest.approx(round(10.0 / 300.0, 6))
+    r_dual = client.post(
+        "/api/stock/receipts",
+        json={"lines": [{"item_id": beans["id"], "quantity": 3, "unit_cost": 0.3333, "total_cost": 1.0}]},
+    ).json()[0]
+    assert r_dual["unit_cost"] == pytest.approx(round(1.0 / 3.0, 6))
+
+
+def test_integrity_multiday_sales_barrier_stocktake_and_package_locks(client: TestClient) -> None:
+    item = client.post(
+        "/api/items",
+        json={
+            "name": "MultiDay Sugar",
+            "item_type": "ingredient",
+            "unit": "g",
+            "current_stock": 1000,
+            "purchase_price": 0.5,
+        },
+    ).json()
+    other = client.post(
+        "/api/items",
+        json={"name": "Other Sugar", "item_type": "ingredient", "unit": "g", "current_stock": 0, "purchase_price": 0.5},
+    ).json()
+    pkg = client.post(
+        "/api/packages",
+        json={"item_id": item["id"], "name": "Pack 500g", "quantity_in_base": 500},
+    ).json()
+
+    # L4: Contradictory actual_qty + non-zero loose_qty rejected (400)
+    assert (
+        client.post(
+            "/api/inventory/stocktakes",
+            json={"lines": [{"item_id": item["id"], "actual_qty": 900, "loose_qty": 300}]},
+        ).status_code
+        == 400
+    )
+
+    # Stocktake on May 10 using package count
+    st = client.post(
+        "/api/inventory/stocktakes",
+        json={
+            "counted_at": "2026-05-10T12:00:00+00:00",
+            "lines": [
+                {
+                    "item_id": item["id"],
+                    "package_counts": [{"package_id": pkg["id"], "quantity": 2}],
+                    "loose_qty": 0,
+                }
+            ],
+        },
+    )
+    assert st.status_code == 201
+
+    # M7: Package used in stocktake count_breakdown cannot be reassigned to another item (409)
+    assert client.put(f"/api/packages/{pkg['id']}", json={"item_id": other["id"]}).status_code == 409
+
+    # H7: Multi-day Excel batch straddling May 10 stocktake (May 1 .. May 15) is blocked (409)
+    straddle = client.post(
+        "/api/sales",
+        json={
+            "source": "excel",
+            "date_from": "2026-05-01",
+            "date_to": "2026-05-15",
+            "occurred_at": "2026-05-15T12:00:00+00:00",
+            "lines": [
+                {
+                    "pos_name": "MultiDay Sugar",
+                    "quantity": 10,
+                    "unit_price": 1.0,
+                    "target_type": "item",
+                    "target_id": item["id"],
+                }
+            ],
+        },
+    )
+    assert straddle.status_code == 409
+
+    # L4: Expense PATCH rejects blank expense_date (422)
+    exp = client.post(
+        "/api/finances/expenses",
+        json={"expense_date": "2026-05-12", "category": "one_off", "title": "Repair", "amount": 50.0},
+    ).json()
+    assert client.patch(f"/api/finances/expenses/{exp['id']}", json={"expense_date": ""}).status_code == 422
+
+
+def test_integrity_pos_parser_summary_refunds_flags_and_bounds() -> None:
+    from fastapi import HTTPException
+
+    from app.services.pos_parser import parse_sales_excel
+
+    # 1. Generic format with "Amount" mapped to total, summary rows with punctuation skipped, refunds counted
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Name", "Qty", "Price", "Amount"])
+    ws.append(["Espresso", 2, 50.0, 100.0])
+    ws.append(["Ітоговий кава", 1, 60.0, 60.0])  # valid product name, must NOT be skipped
+    ws.append(["Latte Refund", -1, 70.0, -70.0])  # negative refund row -> skipped & counted
+    ws.append(["Разом:", 2, 0, 160.0])  # summary row with colon -> skipped
+    ws.append(["Всього за зміну", 2, 0, 160.0])  # summary prefix -> skipped
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    parsed = parse_sales_excel(buf.getvalue())
+    names = {r.pos_name for r in parsed.rows}
+    assert names == {"Espresso", "Ітоговий кава"}
+    assert parsed.refund_rows_skipped == 1
+    assert sum(r.line_total for r in parsed.rows) == pytest.approx(160.0)
+
+    # 2. UA PRRO: falsy Revoked ("0.0", "-", "нет") kept, truthy Revoked skipped, float NumFiscal normalized,
+    #    ReturnGoods skipped & counted
+    wb2 = Workbook()
+    ws2 = wb2.active
+    ws2.append(
+        [
+            "NumFiscal",
+            "OrderDateTime",
+            "DocumentType",
+            "DocumentSubType",
+            "WareName",
+            "Amount",
+            "Price",
+            "Cost",
+            "Revoked",
+        ]
+    )
+    ws2.append([123456.0, "2026-05-01 10:00:00", "SaleGoods", "CheckGoods", "Americano", 1, 45.0, 45.0, "0.0"])
+    ws2.append(["123457", "2026-05-01 10:05:00", "SaleGoods", "CheckGoods", "Americano", 1, 45.0, 45.0, "-"])
+    ws2.append(["123458", "2026-05-01 10:10:00", "SaleGoods", "CheckGoods", "Americano", 1, 45.0, 45.0, "нет"])
+    ws2.append(["123459", "2026-05-01 10:15:00", "SaleGoods", "CheckGoods", "Cancelled", 1, 45.0, 45.0, "true"])
+    ws2.append(["123460", "2026-05-01 10:20:00", "ReturnGoods", "CheckGoods", "Americano", 1, 45.0, 45.0, "0"])
+    buf2 = io.BytesIO()
+    wb2.save(buf2)
+
+    parsed2 = parse_sales_excel(buf2.getvalue())
+    assert parsed2.format_detected == "ua_prro"
+    assert len(parsed2.rows) == 1
+    assert parsed2.rows[0].pos_name == "Americano"
+    assert parsed2.rows[0].quantity == pytest.approx(3.0)
+    assert "123456" in parsed2.fiscal_receipt_ids
+    assert "123456.0" not in parsed2.fiscal_receipt_ids
+    assert parsed2.refund_rows_skipped == 1
+
+    # 3. Quantity > MAX_SAFE_QTY and computed total > MAX_SAFE_FLOAT rejected cleanly with 400
+    wb3 = Workbook()
+    ws3 = wb3.active
+    ws3.append(["Name", "Qty", "Price", "Total"])
+    ws3.append(["OverflowQty", 1e10, 1.0, 1e10])
+    buf3 = io.BytesIO()
+    wb3.save(buf3)
+    with pytest.raises(HTTPException) as exc_info:
+        parse_sales_excel(buf3.getvalue())
+    assert exc_info.value.status_code == 400
+
+    wb4 = Workbook()
+    ws4 = wb4.active
+    ws4.append(["Name", "Qty", "Price"])
+    ws4.append(["OverflowTotal", 1e8, 1e6])
+    buf4 = io.BytesIO()
+    wb4.save(buf4)
+    with pytest.raises(HTTPException) as exc_info2:
+        parse_sales_excel(buf4.getvalue())
+    assert exc_info2.value.status_code == 400
